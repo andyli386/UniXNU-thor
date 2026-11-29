@@ -1,0 +1,261 @@
+{
+ "version": 250,
+ "release": "v250-unified",
+ "checkpoint": "thor-v249",
+ "title": "Thor v250 - the system volume patched as the phone holds it: the keyboard, the wallpaper catalog and Freeform's Metal device",
+ "parent": "images/v249-unified/boot-thor-unixnu-v249-unified.img",
+ "parent_sha256": "57d375bef6299b324058a6a1e7a3b6be8f5ef55d5851ae37f9e74e37a234777e",
+ "wlan": true,
+ "chosen": {},
+ "manifest": {
+  "candidate_change": [
+   "The keyboard, the wallpaper and Freeform, all through the system volume. v249 carried an OS patch made from the userdata image of 2026-11-14 (container transaction 444), but the phone's system window has been at transaction 462 since before v233, so the kernel refused it there ('the first 16 blocks are neither those of the installed image nor those of the new one; nothing is written') and the keyboard resource stayed missing: every Pinyin keyboard made kbd die with SIGSEGV at 0x0 in TextInputCore (five times in the log of 2026-11-29). The patch of v250 is made from the phone's real window, read on 2026-11-29 with TWRP (os-window-kit: the phone hashed its window in 1632 chunks, the 25 that differed from the old base were read and verified; head sha256 5f6d346b..., transaction 462). It changes 4418 blocks of 4096 bytes (18096128 bytes in 231 runs: 4410 data blocks, the newest container superblock, 7 other superblocks; the file is 18669568 bytes).",
+   " What it carries. (1) The phone keyboard resources of the iPhone XR restore of 18.7.10 / 22H374: 8 files, 3255032 bytes, KBLayouts_iPhone.dat new and 7 replacing an iPad file (thor/phone_resources.py).",
+   " (2) The wallpaper of a phone persona. The iPad restore names its packages ~ipad and has no Collections.plist for an iPhone, so PosterBoard died three times with 'WKWallpaperRepresentingCollectionsManager: Collections.plist ... does not contain valid value for keypath: order'. From the XR restore come its four collections (Bokeh, Stripe, Clownfish~iphone, iOS_17~iphone; 69 files, 13201422 bytes), its two picture variants renamed from the XR's class to 402w-874h@3x~iphone (the class WallpaperKit derives here), and the catalog names beside the iPad ones: Collections~iphone.plist and Collections.plist (the XR's order cut to the four: iOS 17, Clownfish, Stripe, Bokeh), DefaultWallpapers~iphone.plist and DefaultWallpapers.plist (the XR's default: iOS 17, wallpaper 7565), Wallpapers~iphone.plist and Wallpapers.plist (thor/wallpaper_resources.py, as upstream's phone_wallpaper_resources). Whether a wallpaper is then drawn also depends on PosterBoard's rendering: not seen yet.",
+   " (3) Freeform. It died 5 s after launch with '-[MTLComputePipelineDescriptorInternal setComputeFunction:] ... computeFunction must not be nil' because PencilKit had no Metal device: the plugin serves only the processes named in /System/Library/Extensions/PongAdrenoMetal.clients. The list now ends with Freeform, and the UI adapter, which turns the GPU desktop on only when the list is exactly the one of v158, reads that old list from PongAdrenoMetal.client0: the adapter is v158 with one byte changed (thor/patch_adapter_clients.py: signed again ad hoc with the same identifier; outside the signature one byte differs; imports, symbols and load commands are v158's). Both files are in the system volume with root as their owner, as the plugin requires (thor/metal_clients.py: the old list keeps its inode under the new name).",
+   " How it reaches the phone is the route of v249: one file in the boot image's FAT volume (/efi/unixnu/os-patch.bin), its place in boot_a named in the device tree, streamed and applied by the storage transport before any window is published; every record must be, on the phone, exactly the original or already the new content. On the Mac the patch was run by the kernel's own code against clones of the phone's window (thor/tests/os_patch_harness.c): applied in one go and equal to the working copy, a second run writes nothing, the old base refused, a changed block refused, interrupted after 200 of 369 writes and resumed, a torn write finished, buffers of 1, 7 and 256 blocks, an unreadable patch writes nothing. Not run on the phone at the time of writing.",
+   "Carried unchanged from v249: the kernel's code (checkpoint thor-v249), every other library, the boot arguments, the rest of the device tree. If the patch is refused again the log says why (THOR OS PATCH V249 lines; the label stayed) and the system volume is left as it is."
+  ],
+  "candidate_parent_kernel_uuid": "FDF153A9-0741-3666-B298-EA428AFE5666",
+  "config_change": {
+   "bootargs_changed": false,
+   "chosen_changed": true,
+   "chosen_selectors": {
+    "thor-adsp-pas1": 1,
+    "thor-bt-probe": 2,
+    "thor-glink-ipcrtr": 1,
+    "thor-glink-version": 1,
+    "thor-panel-power": 1,
+    "thor-pas4-probe": 1,
+    "thor-qrtr-ap-node": 1,
+    "thor-qrtr-pd-state": 1,
+    "thor-qrtr-rx-followup": 1,
+    "thor-qrtr-rx-one": 1,
+    "thor-qrtr-service-window": 1,
+    "thor-qrtr-ssctl-fields": 1,
+    "thor-rmtfs-serve": 1,
+    "thor-wifi": 2
+   },
+   "device_tree_changed": "v249's with /chosen thor-os-patch-offset and thor-os-patch-bytes naming the place and the length of this version's OS patch (18669568 bytes) in boot_a; nothing else changed: no /chosen thor-camera, the root node wlan is kept",
+   "menu_title_changed": true,
+   "removed_inject_targets": [
+    "PosterBoard"
+   ],
+   "restored_boot_args": [
+    "tmlow=1",
+    "tmfull=1"
+   ],
+   "thor_cpu_default": 1,
+   "wifid_start": "launchd starts wifid at boot; a library in it waits until configd has published the marker and listed en0 and a power source is on the registry (or 150 s), then wifid runs; killed and started again when it has not asked the driver within 60 s"
+  },
+  "diagnostic_delta": "new: THOR OS PATCH V249 lines name the patch of v250 ('v250: 4418 blocks of a window of 198000000 bytes', then 'APPLIED: 4418 records written now'), and Freeform gets a Metal device (a 'Pong Metal: real Vulkan-backed device created' line from the Freeform process). Unchanged: THOR PANIC V248 lines on the first page of a panic; PONG DEATH lines; libpong-logcap-v247.dylib in eight processes; libpong-display-v246.dylib in backboardd; the UI adapter in PosterBoard; libpong-wifid-v244.dylib in wifid; libpong-probe-v244.dylib in PosterBoard, configd and wifid; Settings diagnostic as v238; console capture as v232",
+  "kernel_change": "THOR V249: the kernel's code is v249's (checkpoint thor-v249); only the embedded UI adapter differs: the one of v250, which reads its Metal client list from PongAdrenoMetal.client0 (inputs/signed/libpong-ui-v250.dylib); carried: everything of v249 to v239, the v236 GPU hook, the v235 witness",
+  "purpose": "Thor v250 - the system volume patched as the phone holds it: the keyboard, the wallpaper catalog and Freeform's Metal device",
+  "release_variant": "v250-unified",
+  "version": 250,
+  "witness": {
+   "camera": "off: /chosen has no thor-camera, so the inventory of v247 starts nothing (its code is still in the kernel). v247 panicked 43.6 s after boot, when that inventory was due",
+   "console_mirror": "/private/var/logs/PongConsole-kernel-v235.txt",
+   "display": "/private/var/pong/libpong-display-v246.dylib in backboardd (-[CADisplay bounds]: the panel's size for {1206, 2622} when the native bounds are the panel's or empty; boot argument pong_ca_native=0 turns it off)",
+   "gpu_trace": "armed by the kernel at start, read into the panic record",
+   "kernel_source": "osfmk/kern/thor_witness_v235.h (v249 line, the panic note), bsd/kern/thor_os_patch.h (the OS patch applied at boot, included at the end of bsd/kern/kern_exec.c), drivers/NativeUfs/PongUfsTransport.cpp, RootCommands.h and ModemFirmwareBounds.h (the file read from boot_a and the call, before any window is published), bsd/kern/kern_exit.c (PONG DEATH line), bsd/kern/kern_exec.c (staging and injection of the libraries)",
+   "log_capture": "/private/var/pong/libpong-logcap-v247.dylib in SpringBoard, backboardd, PosterBoard, CollectionsPoster, PowerUIAgent, Freeform, kbd and MessagesBlastDoorService",
+   "panic_record": "/private/var/logs/PongPanic-v235-N.bin (256 KiB, raw block writes; origin from the device stack, every block proven, window search as last resort)",
+   "panic_screen": "panic log, then panic extras (fault backtrace, panic backtrace, stack words, GPU trace), on the panel, 15 s per page",
+   "patch": "prepare/logcap/logcap247.c; prepare/display/display246.c (as v246); source changes in v247-intake/patches/apply.py; the OS patch of v250: thor/metal_clients.py, thor/wallpaper_resources.py, thor/phone_resources.py (place_file), thor/patch_adapter_clients.py",
+   "probe": "/private/var/pong/libpong-probe-v244.dylib in PosterBoard, configd and wifid",
+   "report_trigger": "console unread for 3 s, or a touch with no frame for 3 s",
+   "version_line": "THOR WITNESS V249: ...",
+   "wallpaper": "the catalog of the iPhone XR restore in the system volume by the OS patch of v250: Bokeh, Stripe, Clownfish~iphone and iOS_17~iphone with the picture variants renamed to 402w-874h@3x~iphone, Collections~iphone.plist and Collections.plist (iOS 17, Clownfish, Stripe, Bokeh), DefaultWallpapers~iphone.plist and DefaultWallpapers.plist (iOS 17, wallpaper 7565), Wallpapers~iphone.plist and Wallpapers.plist; beside them the UI adapter in PosterBoard (its storage adaptation for the data store)",
+   "wifid_hold": "/private/var/pong/libpong-wifid-v244.dylib in wifid (only where the device tree names wlan)",
+   "panic_note": "THOR PANIC V248: the first page of a panic is drawn in the panic hook and names the fault (pc, lr, sp, fp with their symbols, esr, far), the thread and the callers of panic; the panic log and the extras follow when the kernel's own panic path completes",
+   "os_patch": "THOR OS PATCH V249: /efi/unixnu/os-patch.bin in the image (the patch of v250: 4418 blocks, made from the phone's window of 2026-11-29), named in /chosen (thor-os-patch-offset and thor-os-patch-bytes), streamed from boot_a and applied to the system window before any window is published; every record must be the original or already the new content before anything is written, and is read back afterwards; a PONG_UFS OS PATCH V249 line says when it was not applied",
+   "keyboard": "the phone keyboard resources of the iPhone XR restore in TextInputUI, TextInput, TextInputCore and KeyboardServices; KBLayouts_iPhone.dat names the iPhone layout stars that UIKit asks for on this identity; put into the system volume by the OS patch of v250",
+   "ui_adapter": "libpong-ui.dylib of v250 (inputs/signed/libpong-ui-v250.dylib, sha256 8aabfd19...): the v158 adapter with one byte changed, so that it reads the Metal client list from /System/Library/Extensions/PongAdrenoMetal.client0 (thor/patch_adapter_clients.py); embedded by the kernel build and injected as before",
+   "metal_clients": "/System/Library/Extensions/PongAdrenoMetal.clients names Preferences, backboardd and Freeform (the plugin gives a Metal device to the processes named there); PongAdrenoMetal.client0 holds the list of v158 for the UI adapter; both root-owned, 644; in the OS patch of v250"
+  }
+ },
+ "kernel_strings": {
+  "carried": [
+   "THOR BT V230: RUNNING mode=",
+   "THOR AUDIO V230: adsp_apps listener",
+   "THOR CPU V228: governor=load ceiling=request-only",
+   "THOR PAS1 V228: rails=",
+   "THOR SERVE V228: final=",
+   "PongWifi: Thor mode=",
+   "THOR WLAN V229: PCIe0 probes skipped",
+   "THOR WLAN V229: firmware file=",
+   "THOR FB POWER V229: request=",
+   "thor-bt-probe",
+   "thor-wifi\u0000",
+   "thor-panel-power",
+   "THOR WITNESS V233: console mirror thread started",
+   "KERNEL PANIC LOG",
+   "CONSOLE READER AND FRAMES STOPPED",
+   "cpu answered cross-call (1 yes, 0 no): ",
+   "THOR GPU V236: the VM timing hook keeps a copy of the ring clock",
+   "THOR FS V237: protection classes A and B open for every process",
+   "THOR SERVE V237: partition lookup",
+   "V237 association fixture",
+   "MiniIOSurface: set-ownership V237",
+   "PONG PROBE %s[%d]: %s",
+   "THOR WIFI V241: hold library armed",
+   "THOR WIFI V241: wifid may run: ",
+   "THOR WIFI V241: wifid starts (pid",
+   "THOR WIFI V241: wifid asked the driver for something",
+   "THOR WIFI V241: wifid (pid %d) has not asked the driver",
+   "THOR WIFI V241: wifid runs once configd",
+   "THOR MODEM FW V242: preflight attempt",
+   "THOR MODEM FW V242: state=gpt-unavailable status=%d after",
+   "THOR MODEM FW V242: after three failed checks",
+   "THOR MODEM FW V242: the partition table answered",
+   "THOR WLAN V242: the partition table of the firmware LUN answered",
+   "THOR WITNESS V243: the primary partition table of the firmware LUN decides",
+   "THOR MODEM FW V243: the backup table of the firmware LUN differs from the primary one",
+   "THOR PROBE V244: staged ",
+   "/private/var/pong/libpong-probe-v244.dylib",
+   "THOR WIFI V244: staged ",
+   "THOR UI runtime V245: PosterBoard adapter armed",
+   "PongWifi: no unique-chip-id in the device tree",
+   "wifi: association refused: %u (the request was",
+   "THOR DISPLAY V246: staged ",
+   "THOR DISPLAY V246: %s display library armed",
+   "/private/var/pong/libpong-display-v246.dylib",
+   "wifi: joining once more as a plain 802.11g station",
+   "wifi: joining once more on a 5 GHz BSS of the same network",
+   "wifi: the access point accepted the plain request (no HT)",
+   "wifi: the plain request (no HT) was refused too",
+   "THOR LOGCAP V247: staged ",
+   "THOR LOGCAP V247: %s log capture armed",
+   "/private/var/pong/libpong-logcap-v247.dylib",
+   "PONG DEATH %s pid=%d signal=%d",
+   "THOR CAMERA V247: RUNNING mode=%u readonly=%u",
+   "THOR CAMERA V247: %s snapshot done camcc_read=%u writes=0",
+   "THOR PANIC V248: at the panic hook",
+   " callers of panic, newest first (%u):",
+   "THOR WITNESS V249: the phone keyboard layouts go into the system volume at boot",
+   "THOR OS PATCH V249: v%u: %u blocks of a window of %llx bytes\n",
+   "APPLIED: %u records written now, %u were already new, %u in all",
+   "is neither the original nor the new content; nothing is written",
+   "PONG_UFS OS PATCH V249: the firmware LUN did not answer (0x%x); nothing is written",
+   "thor-os-patch-offset"
+  ],
+  "always": [
+   "THOR MODEM FW V163: state=gpt-verified lun=4 slots=2 selected=none",
+   "_pong_wifi_test_reconnect",
+   "_pong_wifi_start_optional",
+   "_pong_wifi_irq_due",
+   "thor_bt_probe"
+  ],
+  "witness": [
+   "THOR WITNESS V235: monitor started",
+   "THOR WITNESS V235: panic record slot",
+   "THOR WITNESS V235 PANIC EXTRAS",
+   "/private/var/logs/PongPanic-v235-",
+   "/private/var/logs/PongConsole-kernel-v235.txt",
+   "THOR WITNESS V235: console mirror ",
+   "frame records from the fault",
+   "frame records at the panic call",
+   "every block matches",
+   "THOR WITNESS V235"
+  ],
+  "new": [],
+  "gone": []
+ },
+ "record": {
+  "candidate_change": [
+   "The keyboard, the wallpaper and Freeform, all through the system volume. v249 carried an OS patch made from the userdata image of 2026-11-14 (container transaction 444), but the phone's system window has been at transaction 462 since before v233, so the kernel refused it there ('the first 16 blocks are neither those of the installed image nor those of the new one; nothing is written') and the keyboard resource stayed missing: every Pinyin keyboard made kbd die with SIGSEGV at 0x0 in TextInputCore (five times in the log of 2026-11-29). The patch of v250 is made from the phone's real window, read on 2026-11-29 with TWRP (os-window-kit: the phone hashed its window in 1632 chunks, the 25 that differed from the old base were read and verified; head sha256 5f6d346b..., transaction 462). It changes 4418 blocks of 4096 bytes (18096128 bytes in 231 runs: 4410 data blocks, the newest container superblock, 7 other superblocks; the file is 18669568 bytes).",
+   " What it carries. (1) The phone keyboard resources of the iPhone XR restore of 18.7.10 / 22H374: 8 files, 3255032 bytes, KBLayouts_iPhone.dat new and 7 replacing an iPad file (thor/phone_resources.py).",
+   " (2) The wallpaper of a phone persona. The iPad restore names its packages ~ipad and has no Collections.plist for an iPhone, so PosterBoard died three times with 'WKWallpaperRepresentingCollectionsManager: Collections.plist ... does not contain valid value for keypath: order'. From the XR restore come its four collections (Bokeh, Stripe, Clownfish~iphone, iOS_17~iphone; 69 files, 13201422 bytes), its two picture variants renamed from the XR's class to 402w-874h@3x~iphone (the class WallpaperKit derives here), and the catalog names beside the iPad ones: Collections~iphone.plist and Collections.plist (the XR's order cut to the four: iOS 17, Clownfish, Stripe, Bokeh), DefaultWallpapers~iphone.plist and DefaultWallpapers.plist (the XR's default: iOS 17, wallpaper 7565), Wallpapers~iphone.plist and Wallpapers.plist (thor/wallpaper_resources.py, as upstream's phone_wallpaper_resources). Whether a wallpaper is then drawn also depends on PosterBoard's rendering: not seen yet.",
+   " (3) Freeform. It died 5 s after launch with '-[MTLComputePipelineDescriptorInternal setComputeFunction:] ... computeFunction must not be nil' because PencilKit had no Metal device: the plugin serves only the processes named in /System/Library/Extensions/PongAdrenoMetal.clients. The list now ends with Freeform, and the UI adapter, which turns the GPU desktop on only when the list is exactly the one of v158, reads that old list from PongAdrenoMetal.client0: the adapter is v158 with one byte changed (thor/patch_adapter_clients.py: signed again ad hoc with the same identifier; outside the signature one byte differs; imports, symbols and load commands are v158's). Both files are in the system volume with root as their owner, as the plugin requires (thor/metal_clients.py: the old list keeps its inode under the new name).",
+   " How it reaches the phone is the route of v249: one file in the boot image's FAT volume (/efi/unixnu/os-patch.bin), its place in boot_a named in the device tree, streamed and applied by the storage transport before any window is published; every record must be, on the phone, exactly the original or already the new content. On the Mac the patch was run by the kernel's own code against clones of the phone's window (thor/tests/os_patch_harness.c): applied in one go and equal to the working copy, a second run writes nothing, the old base refused, a changed block refused, interrupted after 200 of 369 writes and resumed, a torn write finished, buffers of 1, 7 and 256 blocks, an unreadable patch writes nothing. Not run on the phone at the time of writing.",
+   "Carried unchanged from v249: the kernel's code (checkpoint thor-v249), every other library, the boot arguments, the rest of the device tree. If the patch is refused again the log says why (THOR OS PATCH V249 lines; the label stayed) and the system volume is left as it is."
+  ],
+  "witness": {
+   "camera": "off: /chosen has no thor-camera, so the inventory of v247 starts nothing (its code is still in the kernel). v247 panicked 43.6 s after boot, when that inventory was due",
+   "console_mirror": "/private/var/logs/PongConsole-kernel-v235.txt",
+   "display": "/private/var/pong/libpong-display-v246.dylib in backboardd (-[CADisplay bounds]: the panel's size for {1206, 2622} when the native bounds are the panel's or empty; boot argument pong_ca_native=0 turns it off)",
+   "gpu_trace": "armed by the kernel at start, read into the panic record",
+   "kernel_source": "osfmk/kern/thor_witness_v235.h (v249 line, the panic note), bsd/kern/thor_os_patch.h (the OS patch applied at boot, included at the end of bsd/kern/kern_exec.c), drivers/NativeUfs/PongUfsTransport.cpp, RootCommands.h and ModemFirmwareBounds.h (the file read from boot_a and the call, before any window is published), bsd/kern/kern_exit.c (PONG DEATH line), bsd/kern/kern_exec.c (staging and injection of the libraries)",
+   "log_capture": "/private/var/pong/libpong-logcap-v247.dylib in SpringBoard, backboardd, PosterBoard, CollectionsPoster, PowerUIAgent, Freeform, kbd and MessagesBlastDoorService",
+   "panic_record": "/private/var/logs/PongPanic-v235-N.bin (256 KiB, raw block writes; origin from the device stack, every block proven, window search as last resort)",
+   "panic_screen": "panic log, then panic extras (fault backtrace, panic backtrace, stack words, GPU trace), on the panel, 15 s per page",
+   "patch": "prepare/logcap/logcap247.c; prepare/display/display246.c (as v246); source changes in v247-intake/patches/apply.py; the OS patch of v250: thor/metal_clients.py, thor/wallpaper_resources.py, thor/phone_resources.py (place_file), thor/patch_adapter_clients.py",
+   "probe": "/private/var/pong/libpong-probe-v244.dylib in PosterBoard, configd and wifid",
+   "report_trigger": "console unread for 3 s, or a touch with no frame for 3 s",
+   "version_line": "THOR WITNESS V249: ...",
+   "wallpaper": "the catalog of the iPhone XR restore in the system volume by the OS patch of v250: Bokeh, Stripe, Clownfish~iphone and iOS_17~iphone with the picture variants renamed to 402w-874h@3x~iphone, Collections~iphone.plist and Collections.plist (iOS 17, Clownfish, Stripe, Bokeh), DefaultWallpapers~iphone.plist and DefaultWallpapers.plist (iOS 17, wallpaper 7565), Wallpapers~iphone.plist and Wallpapers.plist; beside them the UI adapter in PosterBoard (its storage adaptation for the data store)",
+   "wifid_hold": "/private/var/pong/libpong-wifid-v244.dylib in wifid (only where the device tree names wlan)",
+   "panic_note": "THOR PANIC V248: the first page of a panic is drawn in the panic hook and names the fault (pc, lr, sp, fp with their symbols, esr, far), the thread and the callers of panic; the panic log and the extras follow when the kernel's own panic path completes",
+   "os_patch": "THOR OS PATCH V249: /efi/unixnu/os-patch.bin in the image (the patch of v250: 4418 blocks, made from the phone's window of 2026-11-29), named in /chosen (thor-os-patch-offset and thor-os-patch-bytes), streamed from boot_a and applied to the system window before any window is published; every record must be the original or already the new content before anything is written, and is read back afterwards; a PONG_UFS OS PATCH V249 line says when it was not applied",
+   "keyboard": "the phone keyboard resources of the iPhone XR restore in TextInputUI, TextInput, TextInputCore and KeyboardServices; KBLayouts_iPhone.dat names the iPhone layout stars that UIKit asks for on this identity; put into the system volume by the OS patch of v250",
+   "ui_adapter": "libpong-ui.dylib of v250 (inputs/signed/libpong-ui-v250.dylib, sha256 8aabfd19...): the v158 adapter with one byte changed, so that it reads the Metal client list from /System/Library/Extensions/PongAdrenoMetal.client0 (thor/patch_adapter_clients.py); embedded by the kernel build and injected as before",
+   "metal_clients": "/System/Library/Extensions/PongAdrenoMetal.clients names Preferences, backboardd and Freeform (the plugin gives a Metal device to the processes named there); PongAdrenoMetal.client0 holds the list of v158 for the UI adapter; both root-owned, 644; in the OS patch of v250"
+  },
+  "wifi_join": {
+   "configured": false,
+   "source": "PONG_WIFI_TEST_CONFIG at build time (absent for this image)",
+   "switch": "/chosen thor-wifi-join = 0"
+  },
+  "wifi_retry": "once more on the network's 5 GHz BSS after a refusal on 2.4 GHz, then as a plain 802.11g station",
+  "camera": "off: /chosen has no thor-camera, so the inventory of v247 starts nothing (its code is still in the kernel). v247 panicked 43.6 s after boot, when that inventory was due",
+  "display": "/private/var/pong/libpong-display-v246.dylib in backboardd (-[CADisplay bounds]: the panel's size for {1206, 2622} when the native bounds are the panel's or empty; boot argument pong_ca_native=0 turns it off)",
+  "keyboard": "the phone keyboard resources of the iPhone XR restore in TextInputUI, TextInput, TextInputCore and KeyboardServices; KBLayouts_iPhone.dat names the iPhone layout stars that UIKit asks for on this identity; put into the system volume by the OS patch of v250",
+  "os_patch": {
+   "file": "inputs/private/os-patches/os-patch-v250.bin",
+   "sha256": "39cac86c0ca564177e687a4442fcc75c35ab00b2568e87d35ab6eeebb8d24aac",
+   "bytes": 18669568,
+   "records": 4418,
+   "changed_bytes": 18096128,
+   "runs": 231,
+   "kinds": {
+    "0": 4410,
+    "1": 1,
+    "2": 7
+   },
+   "window_bytes": 6845104128,
+   "newest_superblock_xid": 469,
+   "base": "the system window of the phone as read on 2026-11-29 09:42 (inputs/private/os-window-capture-20261129-094216, rebuilt in work/os-patch/os-window-phone.img: head sha256 5f6d346bf5c3e0b40f23393e756c1c312e04943a3e03442e141c992dc647282b, container transaction 462)"
+  }
+ },
+ "expected": {
+  "kernel_uuid": "A92F4B0F-B654-3794-B735-6C757F51803F",
+  "kernel_sha256": "864d7e1606ede70ffec0b963a03442b705ffe542fa971132728bc516bc28880f",
+  "image_sha256": "3f78639ebcffe6971be29c89eab006bc28e18a6cbcfb51e141b2a8b427924cf9"
+ },
+ "chosen_removed": [],
+ "os_patch": {
+  "file": "inputs/private/os-patches/os-patch-v250.bin",
+  "sha256": "39cac86c0ca564177e687a4442fcc75c35ab00b2568e87d35ab6eeebb8d24aac",
+  "bytes": 18669568,
+  "records": 4418,
+  "changed_bytes": 18096128,
+  "runs": 231,
+  "kinds": {
+   "0": 4410,
+   "1": 1,
+   "2": 7
+  },
+  "window_bytes": 6845104128,
+  "newest_superblock_xid": 469,
+  "base": "the system window of the phone as read on 2026-11-29 09:42 (inputs/private/os-window-capture-20261129-094216, rebuilt in work/os-patch/os-window-phone.img: head sha256 5f6d346bf5c3e0b40f23393e756c1c312e04943a3e03442e141c992dc647282b, container transaction 462)",
+  "resources": {
+   "keyboard": {
+    "files": 8,
+    "bytes": 3255032
+   },
+   "wallpaper": {
+    "files": 69,
+    "bytes": 13201422,
+    "variants_renamed": 2
+   },
+   "metal_clients": {
+    "files": 2,
+    "bytes": 55
+   }
+  },
+  "what": "the phone keyboard resources, the wallpaper catalog and pictures of the iPhone XR restore, and the Metal client list with Freeform, on the system window the phone holds",
+  "format": "THOROSP2",
+  "resources_report": "inputs/private/phone-resources-22H374/keyboard-v250.json, inputs/private/phone-resources-22H374/wallpaper-v250.json"
+ }
+}

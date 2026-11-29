@@ -137,11 +137,14 @@ def inputs(version, work, place=0):
         assert len(patch) % 4096 == 0 and 0 <= place <= BOOT_IMAGE['blocks_4k'] * 4096 - len(patch), \
             'the length of the OS patch is not in whole blocks, or its place is outside boot_a'
         assert kernel_blob.count(patch[:65536]) == 0, 'the kernel carries the OS patch: it belongs in the image'
-        assert PATCH_OFFSET not in tree['/chosen'] and PATCH_BYTES not in tree['/chosen'], 'the parent names an OS patch'
+        assert struct.unpack_from('<I', patch, 16)[0] == version['version'], 'the OS patch was not made for this version'
+        # the parent may name an OS patch of its own (since v250): its place and length are replaced
         tree['/chosen'][PATCH_OFFSET] = place.to_bytes(4, 'little')
         tree['/chosen'][PATCH_BYTES] = len(patch).to_bytes(4, 'little')
     else:
         assert not (work / 'os-patch.bin').exists(), 'the working copy holds an OS patch and the version names none'
+        for name in (PATCH_OFFSET, PATCH_BYTES):                  # a parent's patch that this version does not carry
+            tree['/chosen'].pop(name, None)
     dt = bytes(image.emit(tree, '/'))
     assert image.parse_adt(dt) == tree
     # the manifest: the parent's with what the version file changes, and what is computed here

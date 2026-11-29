@@ -91,12 +91,28 @@ port, so a change to it cannot be made on the running phone. It is made in a cop
 from boot_a and the storage transport applies it before it publishes any window. The first one carries the phone
 keyboard resources of v249.
 
-1. The installed window as a base: `inputs/private/os-window-as-installed.img` (the OS window of the userdata image
-   of 2026-11-14; the port has not written to the window since — it cannot). Take a working copy with `cp -c`
-   (a clone) and attach it read-write: `hdiutil attach -readwrite -nomount -owners on <copy>`, `diskutil mount`.
-2. Add what the change needs. For the phone resources of the keyboard:
+1. The base: **the system window as the phone holds it.** The first patch (v249) was made from
+   `inputs/private/os-window-as-installed.img`, the OS window of the userdata image of 2026-11-14, and was refused on the
+   phone: its window is at container transaction 462 and has been since before v233 (the kernel's log says so:
+   `disk1 checkpoint search: largest xid 462`). So read it first, with the kit for the other Mac
+   (`work/flash-kit-v249/os-window-kit/`: `collect-os-window.sh` has the phone hash its window in 1632 chunks of 4 MiB
+   and reads only the chunks that differ from a reference list, `oswindow.py` checks every piece against the phone's own
+   hash), then `python3.13 -I log-kit/oswindow.py reconstruct --reference log-kit/as-installed.sha256 --phone <capture>/phone.sha256
+   --capture <capture> --output <a writable clone of the reference image>` gives that window as a file (for v250:
+   `inputs/private/os-window-capture-20261129-094216`, 25 chunks, rebuilt as `work/os-patch/os-window-phone.img`, first
+   16 blocks sha256 `5f6d346b…`; it is also the only copy of that window). A patch is good only for the window it was
+   made from. Take a working copy with `cp -c`, attach it read-write and mount it **without ownership** (that is what
+   allows writing into Apple's directories).
+2. Add what the change needs. Files keep or get root as their owner although the mount is without ownership: an existing
+   file is overwritten in place (same inode) and a new root-owned one is made by renaming a root-owned file into its
+   place, because a file created there belongs to uid 99 on the phone, which the Metal plugin and the UI adapter refuse
+   (`place_file` in `thor/phone_resources.py`, `thor/metal_clients.py`). For the phone resources of the keyboard:
    `python3.13 -I thor/phone_resources.py copy --donor <OS image of the iPhone restore> --manifest <its BuildManifest.plist>
-   --target-root <the mounted copy> --set keyboard --report <json>`. Unmount and detach.
+   --target-root <the mounted copy> --set keyboard --report <json>`. For the wallpaper of a phone persona:
+   `python3.13 -I thor/wallpaper_resources.py copy --donor … --manifest … --target-root … --class 402w-874h@3x~iphone`.
+   To let one more process have a Metal device: `thor/patch_adapter_clients.py` (the adapter that reads the old list
+   from another file; `inputs/signed/libpong-ui-v250.dylib`, named in `thor/libraries.json`) and
+   `python3.13 -I thor/metal_clients.py --target-root … --process Freeform`. Unmount and detach.
 3. `python3.13 -I thor/os_patch.py make --base <as installed> --modified <the copy> --output <patch> --version NNN`
    lists the blocks (one record to a block: 925 for v249); `show <patch> --all` prints them. Test the patch with the
    code the kernel runs: `clang -O1 -o harness thor/tests/os_patch_harness.c -I <kernel tree>/bsd/kern`, then run it
@@ -108,7 +124,9 @@ keyboard resources of v249.
    "window_bytes": …, "what": …}`. `bootstrap.py` copies the patch into the working copy as `os-patch.bin`;
    `package.py` writes it into the image as `/efi/unixnu/os-patch.bin` (the first member written, so its place is
    the template's), builds once more with the device tree naming its place in boot_a (`/chosen thor-os-patch-offset`
-   and `thor-os-patch-bytes`), and checks that it did not move. The manifest and the record name the patch.
+   and `thor-os-patch-bytes`), and checks that it did not move. The manifest and the record name the patch. Since
+   v250 the parent may name an OS patch of its own: its place and length are replaced, and the patch must have been
+   made for the version being packaged.
 5. In the kernel: `bsd/kern/thor_os_patch.h` (included at the end of `kern_exec.c`; the kernel carries the code
    only, never the patch: a 3.8 MB payload did not fit under the prelink base). In `drivers/NativeUfs`:
    `PongUfsTransport.cpp` reads the two properties, asks the firmware LUN and calls the apply before any window is
@@ -121,9 +139,11 @@ Nothing is written on the phone unless every record is, there, exactly the origi
 and the first blocks of the window are those of the installed image (or already of the new one); otherwise the
 boot goes on unchanged. Every record is read back after it is written. The patch is not atomic: if the phone loses
 power in the middle, the next boot finds part of the records new and writes the rest before anything is mounted.
-If a record does not match (the window on the phone is not the base the patch was made from), capture the window
-read-only through TWRP and make the patch from that: `python3.13 -I thor/os_patch.py apply <patch> --dry-run`
+If a record does not match (the window on the phone is not the base the patch was made from — this is what happened to
+v249), read the window as in step 1 and make the patch from that; `python3.13 -I thor/os_patch.py apply <patch> --dry-run`
 also works directly against a phone in TWRP (the same checks, the same order) for when an image cannot be booted.
+A temporary `fastboot boot` of an image with a patch does not apply it (the file is read from boot_a), and from v250 on
+such a boot leaves the GPU desktop off, because the adapter reads a file the patch brings: flash, do not fastboot-boot.
 
 ## History that was never pushed
 
@@ -183,6 +203,19 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   `bd87ca7c…`, kernel UUID `253D732E-…`): the same kernel sources except `osfmk/kern/thor_witness_v235.h` (the first
   page of a panic names the fault) and a device tree without `/chosen thor-camera`, so the camera inventory of v247
   does not start. It passed every check of `package.py`; it has not run on the phone at the time of writing.
+
+## What was verified on 2026-11-29
+
+- v249 on the phone: it boots, and its OS patch was refused (the base was not the phone's window: see "An OS patch"
+  above). Its log is `work/flash-kit-v249/log-kit/logs-20261129-001526/`, read with the log kit for the other Mac
+  (`collect-logs.sh`: raw and read-only, 11811 files).
+- The phone's system window was read with the os-window kit: 25 of 1632 chunks differ from the image of 2026-11-14;
+  the rebuilt file equals the phone's window in every chunk by the phone's own hashes.
+- v250 (`images/v250-unified/`, sha256 `3f78639e…`, kernel UUID `A92F4B0F-…`): the patch of 4418 blocks run by the
+  kernel's own code against clones of that window (applied, equal to the working copy, re-run writes nothing,
+  refusals, interruption, torn write, buffers 1 to 256), the patch read from the built image by a copy of the
+  transport's read, the adapter with one byte changed compared with v158 (imports, symbols, load commands). It passed
+  every check of `package.py`; it has not run on the phone at the time of writing.
 
 ## Not here yet
 

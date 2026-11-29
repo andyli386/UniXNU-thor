@@ -22,8 +22,10 @@ of the phone (see thor/os_patch.py for how that copy then reaches the phone).
 Apple's files stay on this Mac; a report holds paths, sizes and digests only.
 """
 import argparse
+import ctypes
 import hashlib
 import json
+import os
 import plistlib
 import stat
 import sys
@@ -51,6 +53,41 @@ SETS = dict(
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+ROOT_FILE = 'System/Library/CoreServices/SystemVersion.plist'      # root-owned, as every file Apple's restore put there
+
+
+def place_file(root, relative, data, mode):
+    """Write a file into the guest so that it has the owner of the system's own files (root).  The working copy is
+    mounted without ownership (that is what allows writing into it), and a file created there would belong to
+    "unknown" (uid 99) on the phone, where the Metal plugin and the UI adapter require root-owned seed files.  So a
+    file that exists is overwritten in place, which keeps its inode and owner, unless other names share the inode (a
+    hard-linked system file must not change under its other names); a new file is a clone of a root-owned file of
+    the same volume (a clone keeps the owner) whose bytes are then replaced."""
+    dest = root / relative
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise SystemExit(f'not a plain file where a file is due: {dest}')
+    if not dest.exists() or dest.stat().st_nlink != 1:
+        donor = root / ROOT_FILE
+        if not dest.parent.is_dir():
+            raise SystemExit(f'the directory is missing: {dest.parent}')
+        if dest.exists():
+            dest.chmod(0o644)
+            dest.unlink()                                   # breaks the link; the other names keep their bytes
+        clone = ctypes.CDLL('/usr/lib/libSystem.dylib', use_errno=True).clonefile
+        clone.argtypes, clone.restype = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int
+        if clone(os.fsencode(donor), os.fsencode(dest), 0) != 0:
+            raise SystemExit(f'clonefile {donor.name} -> {dest}: {os.strerror(ctypes.get_errno())}')
+    dest.chmod(0o600)                                       # a clone of a read-only file is read-only too
+    st = dest.stat()
+    with open(dest, 'r+b') as f:
+        f.seek(0)
+        f.write(data)
+        f.truncate()
+    dest.chmod(mode or 0o644)
+    after = dest.stat()
+    assert (after.st_ino, after.st_dev) == (st.st_ino, st.st_dev) and after.st_size == len(data) and sha(dest.read_bytes()) == sha(data), dest
 
 
 def collect(volume, oid, relative, executable, out):
@@ -143,14 +180,7 @@ def main():
             print(f'  {"replace" if item["exists"] else "new    "} {item["bytes"]:>10}  {item["path"]}')
         return
     for item in plan:
-        dest = args.target_root / item['path']
-        assert dest.parent.is_dir() and not dest.is_symlink(), dest
-        if dest.exists() or dest.is_symlink():
-            dest.chmod(0o644)
-            dest.unlink()
-        dest.write_bytes(item['data'])
-        dest.chmod(item['mode'] or 0o644)
-        assert dest.stat().st_size == item['bytes'] and sha(dest.read_bytes()) == sha(item['data']), dest
+        place_file(args.target_root, item['path'], item['data'], item['mode'])
     report = dict(donor=args.donor.name, build='22H374', products=release['SupportedProductTypes'], sets=sorted(set(wanted)),
                   files=[dict(path=item['path'], bytes=item['bytes'], mode=oct(item['mode']), sha256=sha(item['data']), replaced=item['exists']) for item in plan],
                   skipped=skipped, absent=absent, total_bytes=total)

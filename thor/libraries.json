@@ -18,12 +18,12 @@
       "variable": "THOR_SETTINGS_RUNTIME"
     },
     "libpong-ui.dylib": {
-      "sha256": "a3dc47b69b433eb65d3cf831f55cca602397f4bec4fcf3df5337e6f2115122bf",
+      "sha256": "8aabfd192f6866ab61d473214d1e9c6d988af92b9ffdb1075aa070a33eb848b7",
       "uuid": "70BD1E7D-F365-3819-B166-7EEF6BA8AADD",
       "bytes": 262608,
-      "input": "inputs/signed/libpong-ui.dylib",
+      "input": "inputs/signed/libpong-ui-v250.dylib",
       "variable": "THOR_UI_RUNTIME",
-      "note": "the signed UI adapter (sources/console and sources/ui-runtime-v158 of the checkpoint); embedded by the kernel build"
+      "note": "the UI adapter of v250: the v158 adapter (a3dc47b6\u2026, inputs/signed/libpong-ui.dylib, sources/ui-runtime-v158 of the checkpoint) with one byte changed so that it reads its Metal client list from PongAdrenoMetal.client0 (thor/patch_adapter_clients.py; embedded by the kernel build)"
     },
     "libvulkan_freedreno.dylib": {
       "sha256": "4ba7707807e2dc0a019abf686585cb6c0a124562caf3a1f2ef790ee84cda8aab",
