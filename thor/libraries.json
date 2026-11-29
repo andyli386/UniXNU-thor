@@ -40,12 +40,12 @@
       "note": "embedded as a byte array (thor_console_v172_payload.h); source: sources/console/v232"
     },
     "libpong-probe-v244.dylib": {
-      "sha256": "fdbc16a0a84b4a29844850c23693faa3ea28cec40cdf2b038cc81202dc4128e2",
-      "uuid": "08A9F2A7-8C20-3489-AAF8-917BE79D57AA",
-      "bytes": 90336,
+      "sha256": "a04ecffc0ba13141d03c46a91de0b05233b7dc5f73496ea8a8e74ae316ca9f77",
+      "uuid": "2EAF204A-BA44-33CE-9F56-1C0DCB467335",
+      "bytes": 90432,
       "script": "prepare/probe/build-probe.sh",
       "variable": "THOR_PROBE_RUNTIME",
-      "note": "the probe of PosterBoard, configd and wifid; the build of v251 (2026-11-29) keeps the name: in PosterBoard it registers MercuryPosterExtension.appex and LegacyPoster.appex with LaunchServices (the kernel's macros name v244)"
+      "note": "the probe of PosterBoard, configd and wifid; the build of v252 (2026-11-29) keeps the name: in PosterBoard it tries to register MercuryPosterExtension.appex and LegacyPoster.appex with LaunchServices, opening LaunchServices by its own path as well and printing what dlerror() says when it cannot (the single line of v251 could not tell dlopen from dlsym)"
     },
     "libpong-wifid-v244.dylib": {
       "sha256": "5634ff6330a6e03421022a7450c3a0490488f8fdd60d99757d74a3cf5932117d",

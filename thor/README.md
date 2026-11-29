@@ -78,6 +78,9 @@ A working copy can be deleted at any time and is back in a few seconds.
    tells the kernel build which library is embedded. (v251 kept the names of the log capture and the probe library
    and changed only their digests and notes: the kernel's macros name them, and the new lines name v251.) A working
    copy is made once: `bootstrap.py` refuses to make it again while `work/<release>` exists.
+   A second image of the same kernel is made from the same working copy with another version file whose `chosen`
+   differ (`thor/versions/v252s.json`: v252 with `/chosen thor-display-modes = 1`; `package.py … --publish` puts it
+   in `images/v252s-unified/`): the kit of v252 carries it as the image to try when v252 shows no picture.
 5. `build-kernel.sh`, then `package.py --publish`.
 6. Record the kernel tree: **first set `"checkpoint"` in the version file to the new name (`thor-vNNN`)**, then
    `$THOR_PY -I thor/checkpoint.py thor/versions/vNNN.json --work $THOR_WORK/vNNN-unified` writes
@@ -93,8 +96,20 @@ The system volume — the "OS" window of SHNGROOT, a raw APFS image of 0x1980000
 port, so a change to it cannot be made on the running phone. It is made in a copy of the window on the Mac, and the
 4 KiB blocks that differ travel as one file in the boot image's FAT volume; at boot the kernel streams that file
 from boot_a and the storage transport applies it before it publishes any window. v249's (refused), v250's (the
-keyboard resources, the wallpaper catalog and Freeform's Metal device) and v251's (the Metal client list) travelled so.
+keyboard resources, the wallpaper catalog and Freeform's Metal device), v251's (the Metal client list) and v252's
+(the patch of v251 under its own number: on the phone every record is already new) travelled so.
 Each patch must be made for the version being packaged (`os_patch.py make --version NNN`).
+
+## The display modes (since v252)
+
+The framebuffer driver publishes its modes as a real display driver does (`publishModes()` in
+`iokit/Kernel/MiniIOMobileFramebuffer.cpp`: `ElementData` with each element, a preferred timing, `DisplayWidth`,
+`DisplayHeight`, `PixelClock`, `DisplayAttributes`), so that 22H374 finds a mode and the render server draws the
+panel's size, 1440x3200. With only the attributes (`publishModesPlain()`) it finds none ("Display 1 current mode
+(16383 x 16383), preferred mode (0 x 0)") and draws 1206x2622, which the panel driver enlarges. `/chosen
+thor-display-modes = 1` selects the old publication (the image v252s of the kit); anything else, or no property,
+the new one. In the log: `THOR DISPLAY V252: modes published as a display driver does: 1440x3200 at 120 Hz`, then in
+backboardd's lines `Display 1 current mode (1440 x 3200)`, and the swap lines name surfaces of 1440x3200.
 
 1. The base: **the system window as the phone holds it.** The first patch (v249) was made from
    `inputs/private/os-window-as-installed.img`, the OS window of the userdata image of 2026-11-14, and was refused on the
@@ -228,6 +243,16 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   refusals, interruption, torn write, buffers 1 to 256), the patch read from the built image by a copy of the
   transport's read, the adapter with one byte changed compared with v158 (imports, symbols, load commands). It passed
   every check of `package.py`; it has not run on the phone at the time of writing.
+- v251 on the phone (log of 18:41, one boot of 2 h 29 min): the patch was applied (103 records, the system volume at
+  transaction 473); no panic; the keyboard still lags and the text is not the native picture. What its log showed and
+  v252 does about it is in `porting.toml` (`thor-v252`) and `thor/versions/v252.json`.
+- v252 (`images/v252-unified/`, sha256 `4e12a8cd…`, kernel UUID `109C3C07-…`, checkpoint `thor-v252`, tree
+  `e064050a`) and v252s (`images/v252s-unified/`, sha256 `eccca98e…`: the same kernel with `/chosen
+  thor-display-modes = 1`): the patch run by the kernel's own code against clones of the window as v250 left it
+  (applied, equal to the working copy, a second run writes nothing, the refusals, interruption and a torn write,
+  buffers of 1 to 256 blocks), the patch read from the built image by a copy of the transport's read, the kernel built
+  without a warning from its new code, every check of `package.py` for both images, the two flash scripts of the kit in
+  their 16 stand-in situations. Neither image has run on the phone at the time of writing.
 
 ## Not here yet
 

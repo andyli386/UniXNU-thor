@@ -578,7 +578,10 @@ static void *configd_prepare(void *unused)
     return NULL;
 }
 
-/* v251: registers the wallpaper extensions with LaunchServices; see the head of the file. */
+/* v251: registers the wallpaper extensions with LaunchServices; see the head of the file.
+ * v252: on the phone both lookups of v251 failed ("LSRegisterURL was not found") and the one line could not say which.
+ * LaunchServices is a subframework of CoreServices in the shared cache, so its own path is tried as well, and every
+ * failure prints what dlerror() says. */
 static void register_poster_extensions(void *unused)
 {
     (void)unused;
@@ -589,9 +592,24 @@ static void register_poster_extensions(void *unused)
 #endif
     int (*ls_register)(CFURLRef, Boolean) = dlsym(RTLD_DEFAULT, "LSRegisterURL");
     if (!ls_register) {
-        void *services = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY | RTLD_LOCAL);
-        if (services) {
-            ls_register = (int (*)(CFURLRef, Boolean))dlsym(services, "LSRegisterURL");
+        const char *error = dlerror();
+        say("THOR PROBE V252: LSRegisterURL is not among the loaded images (%s)", error ? error : "no error text");
+    }
+    static const char *const libraries[] = {
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices",
+        "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+    };
+    for (unsigned i = 0; i < sizeof libraries / sizeof libraries[0] && !ls_register; ++i) {
+        void *library = dlopen(libraries[i], RTLD_LAZY | RTLD_LOCAL);
+        if (!library) {
+            const char *error = dlerror();
+            say("THOR PROBE V252: %s cannot be opened (%s)", base_name(libraries[i]), error ? error : "no error text");
+            continue;
+        }
+        ls_register = (int (*)(CFURLRef, Boolean))dlsym(library, "LSRegisterURL");
+        if (!ls_register) {
+            const char *error = dlerror();
+            say("THOR PROBE V252: %s has no LSRegisterURL (%s)", base_name(libraries[i]), error ? error : "no error text");
         }
     }
     if (!ls_register) {
