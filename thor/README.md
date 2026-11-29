@@ -78,6 +78,11 @@ A working copy can be deleted at any time and is back in a few seconds.
    tells the kernel build which library is embedded. (v251 kept the names of the log capture and the probe library
    and changed only their digests and notes: the kernel's macros name them, and the new lines name v251.) A working
    copy is made once: `bootstrap.py` refuses to make it again while `work/<release>` exists.
+   What a host test prints goes into the package record (`host_tests[].output_bytes`) and the record is compared
+   again at the next run: a test must print the same on every passing run (v253's sampler test printed its counts;
+   it prints fixed lines now and shows the details only when a check fails). When a block of the kernel is edited,
+   its `#ifdef` guard line belongs to the edit: v253's injection block of the display library was left under the
+   guard of v246 and compiled out, and the check of the kernel's strings (`kernel_strings.new`) caught it.
    A second image of the same kernel is made from the same working copy with another version file whose `chosen`
    differ (`thor/versions/v252s.json`: v252 with `/chosen thor-display-modes = 1`; `package.py … --publish` puts it
    in `images/v252s-unified/`): the kit of v252 carries it as the image to try when v252 shows no picture.
@@ -100,16 +105,36 @@ keyboard resources, the wallpaper catalog and Freeform's Metal device), v251's (
 (the patch of v251 under its own number: on the phone every record is already new) travelled so.
 Each patch must be made for the version being packaged (`os_patch.py make --version NNN`).
 
-## The display modes (since v252)
+## The display modes (since v252) and the canvas (since v253)
 
 The framebuffer driver publishes its modes as a real display driver does (`publishModes()` in
 `iokit/Kernel/MiniIOMobileFramebuffer.cpp`: `ElementData` with each element, a preferred timing, `DisplayWidth`,
-`DisplayHeight`, `PixelClock`, `DisplayAttributes`), so that 22H374 finds a mode and the render server draws the
-panel's size, 1440x3200. With only the attributes (`publishModesPlain()`) it finds none ("Display 1 current mode
-(16383 x 16383), preferred mode (0 x 0)") and draws 1206x2622, which the panel driver enlarges. `/chosen
-thor-display-modes = 1` selects the old publication (the image v252s of the kit); anything else, or no property,
-the new one. In the log: `THOR DISPLAY V252: modes published as a display driver does: 1440x3200 at 120 Hz`, then in
-backboardd's lines `Display 1 current mode (1440 x 3200)`, and the swap lines name surfaces of 1440x3200.
+`DisplayHeight`, `PixelClock`, `DisplayAttributes`). `/chosen thor-display-modes = 1` selects the publication of
+v251 (`publishModesPlain()`); anything else, or no property, the new one. **Neither gives 22H374 a mode it uses**: on
+the phone (v252, 2026-11-29 20:02) backboardd still logged "Display 1 current mode (16383 x 16383), preferred mode
+(0 x 0)". The registry is not where the render server's size comes from.
+
+It comes from a preference of the data partition. IOMobileFramebuffer of 22H374 reads `canvas_width` and
+`canvas_height` of `com.apple.iokit.IOMobileGraphicsFamily` when a process opens the framebuffer
+(`CFPreferencesCopyAppValue`; without them, the properties `canvas-width` and `canvas-height` of the service) and
+keeps them as the size of its canvas, which `-[CAWindowServerDisplay bounds]` reads in backboardd. On the phone lay
+`/var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist` with 1206 and 2622, written once in a
+boot before v249: so the render server drew 1206x2622 from v242 to v252 and the panel driver enlarged every frame
+(the jagged text, and about 17 ms of kernel processor time a frame).
+
+`libpong-display-v253.dylib` in backboardd (which runs as mobile, the owner of that file; `thor/libraries/display253`)
+makes the two keys say what `/chosen thor-display-canvas` names through CFPreferences itself, at backboardd's start
+and before the window server opens the framebuffer: 0, or no such property, removes the keys (the panel's own size,
+1440x3200 at 3x); any other number is written as the canvas with the width of the identity's shape (2622 gives 1206:
+the image v253s). The kernel stages the property as four bytes in `/private/var/pong/thor-display-canvas`. In the log:
+`THOR DISPLAY V253: staged …; canvas=0 the panel's own size (/chosen thor-display-canvas = 0) (and the canvas file
+is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the canvas of IOMobileFramebuffer was a size
+(1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
+screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
+
+The thread sampler `libpong-sample-v253.dylib` (`thor/libraries/sample253`) is in backboardd, SpringBoard, kbd,
+Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: `PONG SAMPLE` lines say which threads of a
+process used the processor time of a second (200 ms or more) and what their stacks are.
 
 1. The base: **the system window as the phone holds it.** The first patch (v249) was made from
    `inputs/private/os-window-as-installed.img`, the OS window of the userdata image of 2026-11-14, and was refused on the
@@ -252,6 +277,17 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   (applied, equal to the working copy, a second run writes nothing, the refusals, interruption and a torn write,
   buffers of 1 to 256 blocks), the patch read from the built image by a copy of the transport's read, the kernel built
   without a warning from its new code, every check of `package.py` for both images, the two flash scripts of the kit in
+  their 16 stand-in situations.
+- v252 on the phone (log of 20:02, one boot of 500 s): it boots and the patch was verified; the clusters are held and
+  woken at the touch, but the picture is as before (the modes of the registry gave no mode: see "The display modes"
+  above) and the keyboard still lags. What its log showed and v253 does about it is in `porting.toml` (`thor-v253`)
+  and `thor/versions/v253.json`.
+- v253 (`images/v253-unified/`, sha256 `0db5c2d4…`, kernel UUID `6DF28783-…`, checkpoint `thor-v253`, tree
+  `badc5523`) and v253s (`images/v253s-unified/`, sha256 `be7d00ba…`: the same kernel with `/chosen
+  thor-display-canvas = 2622`): the two new libraries under their host tests, the kernel built without a warning from
+  its new code, the patch harness (16 of 16) with the kernel's code, the patch read from both built images by a copy of
+  the transport's read (applied on the window as v250 left it, equal to the window as v251 left it; a wrong length
+  refused with the window unchanged), every check of `package.py` for both images, the two flash scripts of the kit in
   their 16 stand-in situations. Neither image has run on the phone at the time of writing.
 
 ## Not here yet

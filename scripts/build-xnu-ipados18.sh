@@ -150,8 +150,21 @@ if display_runtime:
     magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
     if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
         raise ValueError('The display library requires a thin arm64 MH_DYLIB')
-    text += '#define THOR_DISPLAY_V246_STAGE_PATH "/private/var/pong/libpong-display-v246.dylib"\n'
-    text += c_array('thor_display_v246_payload', payload)
+    # v253: the library that frees the canvas of IOMobileFramebuffer in backboardd (v246's is not embedded any more)
+    text += '#define THOR_DISPLAY_V253_STAGE_PATH "/private/var/pong/libpong-display-v253.dylib"\n'
+    text += c_array('thor_display_v253_payload', payload)
+sample_runtime = os.environ.get('THOR_SAMPLE_RUNTIME')
+if sample_runtime:
+    with Path(sample_runtime).open('rb') as sample_file:
+        payload = sample_file.read(128 * 1024 + 1)
+    if not 32 <= len(payload) <= 128 * 1024:
+        raise ValueError('Expected a bounded arm64 thread sampler dylib')
+    magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
+    if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
+        raise ValueError('The thread sampler requires a thin arm64 MH_DYLIB')
+    # v253: the thread sampler of the render server, the keyboard and the apps
+    text += '#define THOR_SAMPLE_V253_STAGE_PATH "/private/var/pong/libpong-sample-v253.dylib"\n'
+    text += c_array('thor_sample_v253_payload', payload)
 wifid_runtime = os.environ.get('THOR_WIFID_RUNTIME')
 if wifid_runtime:
     with Path(wifid_runtime).open('rb') as wifid_file:

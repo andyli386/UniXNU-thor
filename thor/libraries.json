@@ -23,7 +23,7 @@
       "bytes": 262608,
       "input": "inputs/signed/libpong-ui-v250.dylib",
       "variable": "THOR_UI_RUNTIME",
-      "note": "the UI adapter of v250: the v158 adapter (a3dc47b6\u2026, inputs/signed/libpong-ui.dylib, sources/ui-runtime-v158 of the checkpoint) with one byte changed so that it reads its Metal client list from PongAdrenoMetal.client0 (thor/patch_adapter_clients.py; embedded by the kernel build)"
+      "note": "the UI adapter of v250: the v158 adapter (a3dc47b6…, inputs/signed/libpong-ui.dylib, sources/ui-runtime-v158 of the checkpoint) with one byte changed so that it reads its Metal client list from PongAdrenoMetal.client0 (thor/patch_adapter_clients.py; embedded by the kernel build)"
     },
     "libvulkan_freedreno.dylib": {
       "sha256": "4ba7707807e2dc0a019abf686585cb6c0a124562caf3a1f2ef790ee84cda8aab",
@@ -54,13 +54,23 @@
       "script": "prepare/wifid/build-wifid.sh",
       "variable": "THOR_WIFID_RUNTIME"
     },
-    "libpong-display-v246.dylib": {
-      "sha256": "3f85c08ea4fadc1bf3a572cc292af768196269dcdbd628b9e75cb98a361e7bd4",
-      "uuid": "98FDAA3F-940E-312B-B318-F36C5F7F405E",
-      "bytes": 85824,
-      "script": "prepare/display/build-display246.sh",
+    "libpong-display-v253.dylib": {
+      "sha256": "f970c7707d953d57ae7fb4a905ecffdf437daacb645ca5845ba59400e4bd3dfe",
+      "uuid": "14409FCE-F144-32C0-9C3B-4144092A4517",
+      "bytes": 86960,
+      "script": "prepare/display253/build-display253.sh",
       "variable": "THOR_DISPLAY_RUNTIME",
-      "host_test": "prepare/display/hosttest/run.sh"
+      "host_test": "prepare/display253/hosttest/run.sh",
+      "note": "the display library of v253 in backboardd: it removes the canvas override of IOMobileFramebuffer (canvas_width and canvas_height in com.apple.iokit.IOMobileGraphicsFamily, 1206x2622 on the phone's data volume since before v249) through CFPreferences, or sets it to the height /chosen thor-display-canvas names (staged as /private/var/pong/thor-display-canvas), and reports the display the window server is given; v246's hook of -[CADisplay bounds] is kept (thor/libraries/display is the source of the library of v246 to v252)"
+    },
+    "libpong-sample-v253.dylib": {
+      "sha256": "39665b62401dd96d61da2822c5d6154daf8426b5f609ad308495764b9825e23e",
+      "uuid": "BB1E63B8-129C-3801-BDA9-A8DA83E72FEF",
+      "bytes": 86656,
+      "script": "prepare/sample253/build-sample253.sh",
+      "variable": "THOR_SAMPLE_RUNTIME",
+      "host_test": "prepare/sample253/hosttest/run.sh",
+      "note": "the thread sampler of v253 in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: once a second what every thread used; a second with 200 ms or more has the stacks of the four busiest threads reported under PONG SAMPLE lines"
     },
     "libpong-logcap-v247.dylib": {
       "sha256": "153a26a519facd7b2e9c12a10d82ec9f671609cf165860387c11eb5586f109eb",
