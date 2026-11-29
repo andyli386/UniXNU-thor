@@ -8,6 +8,7 @@ the file it reads is exactly the list of v158 (thor_desktop_gpu_policy_ready in 
 adapter of v250 (thor/patch_adapter_clients.py) reads that list from PongAdrenoMetal.client0 instead.
 
     python3.13 -I thor/metal_clients.py --target-root <mounted working copy of the system window> --process Freeform
+    python3.13 -I thor/metal_clients.py --target-root <mounted working copy> --set --process A --process B ...   (v251)
 
 What it does in the working copy, all with inodes the system already owns, because the copy is mounted without
 ownership and a file created there belongs to "unknown" (uid 99) on the phone, which the plugin refuses:
@@ -16,6 +17,11 @@ ownership and a file created there belongs to "unknown" (uid 99) on the phone, w
      PongAdrenoMetal.clients and overwritten in place with the old list and the new process;
   3. DefaultWallpapers~ipad.plist is put back with its bytes (a new inode: "unknown" on the phone, mode 644).
 Nothing else is touched.  The command of a second run changes nothing.
+
+--set (v251) is for the windows that already hold PongAdrenoMetal.client0: PongAdrenoMetal.clients is overwritten
+in place (the same inode, so still root's) with exactly the processes named, in the order given; the UI adapter
+reads its own list from client0 and never sees the change.  A list with "*" is refused: it would give every
+process a device.
 """
 import argparse
 import ctypes
@@ -38,12 +44,20 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--target-root', required=True, type=Path, help='the mounted working copy of the system window')
-    parser.add_argument('--process', required=True, help='the name of one process that gets a Metal device')
+    parser.add_argument('--process', action='append', help='the name of a process that gets a Metal device (once, or more with --set)')
+    parser.add_argument('--set', action='store_true', help='the list becomes exactly the processes named (for a window that already holds PongAdrenoMetal.client0)')
     args = parser.parse_args()
     root = args.target_root
-    process = args.process
-    if not process or '\n' in process or len(process.encode()) > 64 or process == '*':
-        raise SystemExit('not a process name')
+    if not args.process or (not args.set and len(args.process) != 1):
+        raise SystemExit('name one process, or several with --set')
+    for process in args.process:
+        if not process or '\n' in process or len(process.encode()) > 64 or process == '*' or not process.replace('-', '').replace('_', '').replace('.', '').isalnum():
+            raise SystemExit(f'not a process name: {process!r}')
+    if len(set(args.process)) != len(args.process):
+        raise SystemExit('a process is named twice')
+    process = args.process[0]
+    if args.set:
+        return set_list(root, args.process)
     marker, clients, adapter_list, borrowed = root / MARKER, root / LIST, root / ADAPTER_LIST, root / BORROWED
     for path in (marker, clients, adapter_list):
         if path.is_symlink() or (path.exists() and not path.is_file()):
@@ -92,6 +106,30 @@ def main():
     print(f'{LIST.name}: {OLD!r} + {process!r} (sha256 {digest(clients)[:16]}…, the inode of {BORROWED.name}); '
           f'{ADAPTER_LIST.name}: the list of v158 on the inode {LIST.name} had; {BORROWED.name} put back '
           f'({len(keep)} bytes, a new inode)')
+
+
+def set_list(root, processes):
+    """--set: the list becomes exactly these processes; the file keeps its inode and owner"""
+    marker, clients, adapter_list = root / MARKER, root / LIST, root / ADAPTER_LIST
+    for path in (marker, clients, adapter_list):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise SystemExit(f'not a plain file: {path}')
+    if marker.read_bytes() != b'1\n':
+        raise SystemExit(f'{MARKER} does not say "1\\n": the GPU desktop is not published in this window')
+    if not adapter_list.is_file() or adapter_list.read_bytes() != OLD.encode():
+        raise SystemExit(f'{ADAPTER_LIST.name} does not hold the list of v158: the UI adapter would compare its list with this one')
+    before = clients.read_bytes()
+    wanted = ('\n'.join(processes) + '\n').encode()
+    inode = clients.stat().st_ino
+    if before == wanted:
+        print(f'nothing to do: {LIST.name} already holds {wanted!r}')
+        return
+    clients.chmod(0o600)
+    clients.write_bytes(wanted)
+    clients.chmod(0o644)
+    assert clients.stat().st_ino == inode and clients.read_bytes() == wanted and clients.stat().st_nlink == 1
+    assert not clients.stat().st_mode & 0o022 and adapter_list.read_bytes() == OLD.encode()
+    print(f'{LIST.name}: {wanted!r} on the inode it had (sha256 {digest(clients)[:16]}…); before: {before!r}')
 
 
 if __name__ == '__main__':

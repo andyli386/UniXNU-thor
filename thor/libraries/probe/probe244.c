@@ -9,6 +9,17 @@
  * samples wifid's threads at fixed times: while it is held by libpong-wifid-v244, just after its
  * release (about 45 s after this library is loaded: the kernel opens the gate at 75 s), when the
  * first clients arrive, and then every minute or two for nine minutes.
+ *
+ * v251 (Thor, 2026-11-29; the file keeps its name, the kernel's macros name v244): in PosterBoard the
+ * two wallpaper extensions that the system volume holds but LaunchServices does not know are registered,
+ * on a background thread.  PosterBoard found one poster extension, com.apple.weather.poster (the plug-in
+ * of Weather, which the port installed), and set up no default wallpaper: "Error setting up collection
+ * extension ... providerIdentifier=com.apple.MercuryPoster", then the same for the legacy poster
+ * (PBFPosterExtensionDataStoreErrorDomain -2220), although it had resolved the default wallpaper itself
+ * (iOS 17, 7565, in the 402w-874h@3x~iphone variant).  MercuryPosterExtension.appex and LegacyPoster.appex
+ * are ExtensionKit bundles under /System/Library/ExtensionKit/Extensions, which this port's database never
+ * took note of.  LaunchServices' LSRegisterURL (CoreServices) is asked for each; the lines say what it
+ * answered and PosterBoard's own log says whether it then sees the extension.  Never by the host test.
  */
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -567,6 +578,47 @@ static void *configd_prepare(void *unused)
     return NULL;
 }
 
+/* v251: registers the wallpaper extensions with LaunchServices; see the head of the file. */
+static void register_poster_extensions(void *unused)
+{
+    (void)unused;
+#ifdef PROBE_HOST_TEST
+    /* The host test must not change this Mac's own LaunchServices database. */
+    say("poster extensions: not registered by the host test");
+    return;
+#endif
+    int (*ls_register)(CFURLRef, Boolean) = dlsym(RTLD_DEFAULT, "LSRegisterURL");
+    if (!ls_register) {
+        void *services = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY | RTLD_LOCAL);
+        if (services) {
+            ls_register = (int (*)(CFURLRef, Boolean))dlsym(services, "LSRegisterURL");
+        }
+    }
+    if (!ls_register) {
+        say("THOR PROBE V251: LSRegisterURL was not found: the wallpaper extensions are not registered");
+        return;
+    }
+    static const char *const extensions[] = {
+        "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
+        "/System/Library/ExtensionKit/Extensions/LegacyPoster.appex",
+    };
+    for (unsigned i = 0; i < sizeof extensions / sizeof extensions[0]; ++i) {
+        struct stat info;
+        if (stat(extensions[i], &info) != 0) {
+            say("THOR PROBE V251: %s is missing (errno %d): not registered", base_name(extensions[i]), errno);
+            continue;
+        }
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)extensions[i],
+                                                             (CFIndex)strlen(extensions[i]), true);
+        if (!url) {
+            continue;
+        }
+        const int status = ls_register(url, true);
+        CFRelease(url);
+        say("THOR PROBE V251: LSRegisterURL %s status=%d (0 is registered)", base_name(extensions[i]), status);
+    }
+}
+
 __attribute__((constructor))
 static void probe_start(void)
 {
@@ -603,6 +655,7 @@ static void probe_start(void)
                          look_at_folders);
         install_handlers();
         (void)atexit(report_exit);
+        dispatch_async_f(queue, NULL, register_poster_extensions);
     }
     if (wifid) {
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);

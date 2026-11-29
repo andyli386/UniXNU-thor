@@ -67,13 +67,17 @@ A working copy can be deleted at any time and is back in a few seconds.
    image in `images/`), `parent_sha256`, `chosen` and `manifest` (what the image's manifest says about this version).
    `chosen` adds `/chosen` properties to the parent's device tree; `"chosen_removed": ["name", ...]` takes ones away
    (v248 took `thor-camera`); the manifest's `chosen_selectors` must then name exactly what is left.
+   `"replace_args": {"fb_filter=0": "fb_filter=1"}` (v251) replaces tokens of the boot command line: each source token
+   must be there once, the destination not there before, and the line stays within 1023 bytes.
 2. Add to `kernel_strings`: `new` for messages this kernel prints and its parent did not, `gone` for the parent's
    that are no longer there; move earlier `new` ones into `carried`.
 3. `bootstrap.py` with the new file (the `checkpoint` is still the previous one, so the tree starts from it).
 4. Change the kernel under `work/<release>/build-tree/.cache/xnu-work/`; drivers in their submodules under
    `src/UniXNU-thor/drivers/`; library sources under `thor/libraries/`. A library that changes gets a new name and an
    entry in `thor/libraries.json` with its digest after the first build; `runtime/env.sh`, made by `bootstrap.py`,
-   tells the kernel build which library is embedded.
+   tells the kernel build which library is embedded. (v251 kept the names of the log capture and the probe library
+   and changed only their digests and notes: the kernel's macros name them, and the new lines name v251.) A working
+   copy is made once: `bootstrap.py` refuses to make it again while `work/<release>` exists.
 5. `build-kernel.sh`, then `package.py --publish`.
 6. Record the kernel tree: **first set `"checkpoint"` in the version file to the new name (`thor-vNNN`)**, then
    `$THOR_PY -I thor/checkpoint.py thor/versions/vNNN.json --work $THOR_WORK/vNNN-unified` writes
@@ -88,8 +92,9 @@ A working copy can be deleted at any time and is back in a few seconds.
 The system volume — the "OS" window of SHNGROOT, a raw APFS image of 0x198000000 bytes — is mounted read-only by the
 port, so a change to it cannot be made on the running phone. It is made in a copy of the window on the Mac, and the
 4 KiB blocks that differ travel as one file in the boot image's FAT volume; at boot the kernel streams that file
-from boot_a and the storage transport applies it before it publishes any window. The first one carries the phone
-keyboard resources of v249.
+from boot_a and the storage transport applies it before it publishes any window. v249's (refused), v250's (the
+keyboard resources, the wallpaper catalog and Freeform's Metal device) and v251's (the Metal client list) travelled so.
+Each patch must be made for the version being packaged (`os_patch.py make --version NNN`).
 
 1. The base: **the system window as the phone holds it.** The first patch (v249) was made from
    `inputs/private/os-window-as-installed.img`, the OS window of the userdata image of 2026-11-14, and was refused on the
@@ -100,9 +105,12 @@ keyboard resources of v249.
    hash), then `python3.13 -I log-kit/oswindow.py reconstruct --reference log-kit/as-installed.sha256 --phone <capture>/phone.sha256
    --capture <capture> --output <a writable clone of the reference image>` gives that window as a file (for v250:
    `inputs/private/os-window-capture-20261129-094216`, 25 chunks, rebuilt as `work/os-patch/os-window-phone.img`, first
-   16 blocks sha256 `5f6d346b…`; it is also the only copy of that window). A patch is good only for the window it was
-   made from. Take a working copy with `cp -c`, attach it read-write and mount it **without ownership** (that is what
-   allows writing into Apple's directories).
+   16 blocks sha256 `5f6d346b…`). A patch is good only for the window it was made from. **For the version after a
+   patch that was applied, the base is the window that patch made**: the working copy of the version before
+   (`work/os-patch/os-window-phone-work.img` is what v250 left, transaction 469; `os-window-phone-v251.img` what
+   v251 leaves) — the kernel log confirms it with `disk0 checkpoint search: largest xid …`. Take a working copy with
+   `cp -c`, attach it read-write and mount it **without ownership** (that is what allows writing into Apple's
+   directories).
 2. Add what the change needs. Files keep or get root as their owner although the mount is without ownership: an existing
    file is overwritten in place (same inode) and a new root-owned one is made by renaming a root-owned file into its
    place, because a file created there belongs to uid 99 on the phone, which the Metal plugin and the UI adapter refuse
@@ -110,9 +118,13 @@ keyboard resources of v249.
    `python3.13 -I thor/phone_resources.py copy --donor <OS image of the iPhone restore> --manifest <its BuildManifest.plist>
    --target-root <the mounted copy> --set keyboard --report <json>`. For the wallpaper of a phone persona:
    `python3.13 -I thor/wallpaper_resources.py copy --donor … --manifest … --target-root … --class 402w-874h@3x~iphone`.
-   To let one more process have a Metal device: `thor/patch_adapter_clients.py` (the adapter that reads the old list
+   To let processes have a Metal device: once, `thor/patch_adapter_clients.py` (the adapter that reads the old list
    from another file; `inputs/signed/libpong-ui-v250.dylib`, named in `thor/libraries.json`) and
-   `python3.13 -I thor/metal_clients.py --target-root … --process Freeform`. Unmount and detach.
+   `python3.13 -I thor/metal_clients.py --target-root … --process Freeform`; from then on the list is set in place
+   with `python3.13 -I thor/metal_clients.py --target-root … --set --process A --process B …` (v251). Unmount and
+   detach. **The fallback after a patch that changed the Metal client list is the image whose adapter reads
+   `PongAdrenoMetal.client0` (v250 or later), not v249: booted on that system volume, v249 leaves the GPU desktop
+   off.**
 3. `python3.13 -I thor/os_patch.py make --base <as installed> --modified <the copy> --output <patch> --version NNN`
    lists the blocks (one record to a block: 925 for v249); `show <patch> --all` prints them. Test the patch with the
    code the kernel runs: `clang -O1 -o harness thor/tests/os_patch_harness.c -I <kernel tree>/bsd/kern`, then run it

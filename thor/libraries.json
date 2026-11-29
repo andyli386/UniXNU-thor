@@ -40,11 +40,12 @@
       "note": "embedded as a byte array (thor_console_v172_payload.h); source: sources/console/v232"
     },
     "libpong-probe-v244.dylib": {
-      "sha256": "128c2052be76c97b50ef74a16fcecf24583fa4d512f9e73dd495638431a0735f",
-      "uuid": "F9E8230F-560A-3AC3-B7DC-7048CB5ABC31",
-      "bytes": 90064,
+      "sha256": "fdbc16a0a84b4a29844850c23693faa3ea28cec40cdf2b038cc81202dc4128e2",
+      "uuid": "08A9F2A7-8C20-3489-AAF8-917BE79D57AA",
+      "bytes": 90336,
       "script": "prepare/probe/build-probe.sh",
-      "variable": "THOR_PROBE_RUNTIME"
+      "variable": "THOR_PROBE_RUNTIME",
+      "note": "the probe of PosterBoard, configd and wifid; the build of v251 (2026-11-29) keeps the name: in PosterBoard it registers MercuryPosterExtension.appex and LegacyPoster.appex with LaunchServices (the kernel's macros name v244)"
     },
     "libpong-wifid-v244.dylib": {
       "sha256": "5634ff6330a6e03421022a7450c3a0490488f8fdd60d99757d74a3cf5932117d",
@@ -62,12 +63,13 @@
       "host_test": "prepare/display/hosttest/run.sh"
     },
     "libpong-logcap-v247.dylib": {
-      "sha256": "16691f8755527993e28719660717a2c5cb67e00f719f27b6734831463bea58c2",
-      "uuid": "B0434E92-8C45-3D38-A851-F4F35011B202",
+      "sha256": "153a26a519facd7b2e9c12a10d82ec9f671609cf165860387c11eb5586f109eb",
+      "uuid": "61E51216-A24B-3A49-BADD-B75BFC1913E5",
       "bytes": 87632,
       "script": "prepare/logcap/build-logcap247.sh",
       "variable": "THOR_LOGCAP_RUNTIME",
-      "host_test": "prepare/logcap/hosttest/run247.sh"
+      "host_test": "prepare/logcap/hosttest/run247.sh",
+      "note": "the log capture library; the build of v251 (2026-11-29) keeps the name: InputUI, WeatherPoster, MercuryPosterExtension and LegacyPoster added and kbd's limit raised to 3000 lines (the kernel's macros name v247)"
     }
   }
 }

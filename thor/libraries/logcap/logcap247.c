@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Pong log capture v247: v246 with the Messages helper added to the processes whose death is reported.
  *
+ * v251 (Thor, 2026-11-29; the file keeps its name, the kernel's macros name v247): InputUI (the process that
+ * draws the keyboard), WeatherPoster, MercuryPosterExtension and LegacyPoster added, and kbd's limit raised
+ * from 300 to 3000 lines.  In the log of v250 kbd's 300 lines were used up at 310 s, so nothing of the later
+ * typing was seen, and InputUI had no capture at all.
+ *
  * v246 (unchanged from v245's design): PosterBoard added to the processes whose death is reported, and the
  * fatal signal handlers armed again after the other injected libraries ran.
  *
@@ -83,7 +88,15 @@ static const struct policy policies[] = {
 	{ "PowerUIAgent", MODE_KEYWORDS, 120, 200, 0, 0, 0 },
 	{ "Freeform", MODE_CRASH, 500, 0, 0, 0, 0 },
 	{ "MessagesBlastDoorService", MODE_CRASH, 300, 0, 0, 0, 0 },
-	{ "kbd", MODE_CRASH, 300, 0, 0, 0, 0 },
+	/* v251: 300 lines were used up by 310 s of one sitting (the log of 2026-11-29 has none of the later typing). */
+	{ "kbd", MODE_CRASH, 3000, 0, 0, 0, 0 },
+	/* v251: the process that draws the keyboard (it had no capture: nothing said why keys were slow), and the
+	 * wallpaper extensions.  WeatherPoster died 149 times in one boot; the kernel's storm breaker of v251
+	 * stops such a loop after four deaths, so one capture per start stays small. */
+	{ "InputUI", MODE_CRASH, 2000, 0, 0, 0, 0 },
+	{ "WeatherPoster", MODE_KEYWORDS | MODE_CRASH, 200, 100, 0, 0, 0 },
+	{ "MercuryPosterExtension", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0 },
+	{ "LegacyPoster", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0 },
 };
 /* In lower case: a line belongs to a group when it contains one of its words (case-insensitive). */
 static const char *const wallpaper_words[] = {
@@ -576,7 +589,7 @@ log_capture(void)
 		(void)pthread_detach(phases);
 	}
 	char line[160];
-	int length = snprintf(line, sizeof line, "Pong Probe: log v247: capturing the error output of %s (mode %d, up to %u and %u lines, %u s, os_log %s%s)",
+	int length = snprintf(line, sizeof line, "Pong Probe: log v251: capturing the error output of %s (mode %d, up to %u and %u lines, %u s, os_log %s%s)",
 	    me->name, me->mode, me->lines, me->other_lines, me->seconds, mirrored ? "mirrored" : "not mirrored",
 	    me->verbose_lines ? "; every line at first" : "");
 	if (length > 0 && (size_t)length < sizeof line && !test_file) {
