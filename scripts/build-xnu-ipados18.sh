@@ -162,11 +162,12 @@ if sample_runtime:
     magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
     if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
         raise ValueError('The thread sampler requires a thin arm64 MH_DYLIB')
-    # v257: the thread sampler of the render server, the keyboard and the apps (every frame by its place in its image;
-    # the notification storms; the views of the keyboard read after UIKit's own work, in Reminders and Freeform).  The
-    # library of v254 is not embedded any more: its look at the keyboard killed every process in which it began.
-    text += '#define THOR_SAMPLE_V257_STAGE_PATH "/private/var/pong/libpong-sample-v257.dylib"\n'
-    text += c_array('thor_sample_v257_payload', payload)
+    # v258: the thread sampler of the render server, the keyboard and the apps (every frame by its place in its image;
+    # the notification storms; the keyboard read after UIKit's own work, in the application and in InputUI; the frames
+    # of an abort).  The library's own thread is never stopped (the sampling of the render server had ended in its
+    # first minute since v254).
+    text += '#define THOR_SAMPLE_V258_STAGE_PATH "/private/var/pong/libpong-sample-v258.dylib"\n'
+    text += c_array('thor_sample_v258_payload', payload)
 dictation_runtime = os.environ.get('THOR_DICTATION_RUNTIME')
 if dictation_runtime:
     with Path(dictation_runtime).open('rb') as dictation_file:
