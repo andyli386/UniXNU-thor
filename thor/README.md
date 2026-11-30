@@ -132,7 +132,7 @@ is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the can
 (1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
 screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
 
-The thread sampler `libpong-sample-v262.dylib` (`thor/libraries/sample262`) is in backboardd, SpringBoard, kbd,
+The thread sampler `libpong-sample-v263.dylib` (`thor/libraries/sample263`) is in backboardd, SpringBoard, kbd,
 Preferences, MobileNotes, Freeform, InputUI, BackgroundShortcutRunner and Reminders: `PONG SAMPLE` lines say how much
 processor time a process used in a second (200 ms or more) and, after such a second, where its four busiest threads
 were found in the next one: each is looked at sixteen times, at chance instants of the first eight tenths of the second,
@@ -143,7 +143,11 @@ whatever address the shared cache is loaded at, with dladdr's name after it when
 A look stops a thread only for two calls and a read of its own stack. One look every hundred milliseconds would stand
 at the same phase of the 120 Hz frames each time: the instants are left to chance. The first 40 busy seconds of a process
 are told, then one in four; a report tells one second and always has its threads. The library's own thread is never
-looked at. Once in every process, at its 12th tick, what a call into the kernel costs is measured on the library's own
+looked at. **Since v263 a watch is made only when the right of the thread's port could be kept, and a right is let go
+with `mach_port_deallocate`: until v262 the sampler ended SpringBoard twice at every boot (a thread that ended between
+the listing of the threads and the watch took no right, and the letting go of the watch named a freed port, which is
+`EXC_GUARD` `kGUARD_EXC_INVALID_NAME` on iOS).** Since v263 the host test's program asks for the guard exceptions
+this Mac does not deliver by default and runs the race on the sampler's own thread. Once in every process, at its 12th tick, what a call into the kernel costs is measured on the library's own
 thread: `cost of a call in <process> (wall us and processor us for one call): getpid 1.20/0.80; sysctlbyname …; a message
 sent and received by itself …; thread_info of itself …; a sleep of 200 us …; the wake of another thread and its answer
 …; the other thread used 6.00 us a round`, and right after it the cost of a change of thread (`cost of a dispatch in
@@ -152,7 +156,7 @@ and at most 10 us; 20 of the stops found it in user code, the first at Image+0x�
 user time and 58 of kernel time), and 20 times while 8 threads run at the lowest priority of service (…); a thread woken
 answers after a median of 2 us (…) and with those threads running after a median of 2 us (…); time as the kernel counts it
 for this thread: 2 ms in user mode were 1999 us of user time and 1 of kernel time, and 500 calls of sysctlbyname 52 and
-176`). In Notes, Settings and Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v262:
+176`). In Notes, Settings and Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v263:
 notice: "<name>" posted N times in the last second …; posted from: Image+0x…`). In Reminders, Freeform, Notes and Settings
 the views of the keyboard's host are read 250 ms after UIKit's last change. **The system keyboard is laid out, drawn and
 touched in the application's own process**, so in the same four processes eleven methods are wrapped and what UIKit made
@@ -162,7 +166,7 @@ key each hit test finds, what the star is asked for by `setKeyplaneName:` with t
 after, and since v262 what the controller of the input modes holds when the globe asks for the next one
 (`-[UIKeyboardInputModeController nextInputModeInPreferenceListForTraits:updatePreference:skipEmoji:]`: the keyboard's
 mode, the modes enabled, active and selectable, the last used, the one planned and the one taken; at most 40 asks) and
-forty lines of sizes and of shows (six before) (`Pong Sample: v262: keys: …`); nothing is sent to an object that does
+forty lines of sizes and of shows (six before) (`Pong Sample: v263: keys: …`); nothing is sent to an object that does
 not say it answers. The reference size of the screen is asked once of GraphicsServices and MobileGestalt, after the first
 line of the keyboard and never before (**v259 asked first and sent `count` to the canvas sizes, which are data: Notes,
 Settings and Reminders died nine times**). **The keyboard's container is 414 points wide where the panel is 480:** UIKit's
@@ -172,7 +176,7 @@ screen traits are right (480 by 1066.667), but `+[UIKeyboard defaultSizeForInter
 is smaller, to the screen's as MobileGestalt gives it (1440 over 3) in the four traced processes; **since v262 `libpong-kbdwidth-v262.dylib` (`thor/libraries/kbdwidth262`) does the same in SpringBoard and in every application**
 (one hook, `+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]`; not for a floating or a split
 keyboard; the height stays; quiet where UIKit is not there; `PONG KEYBOARD` lines). An abort of the process says its
-frames (`Pong Sample: v262: abort: signal 6; the frames of this thread, innermost first: Image+0x… …`), and the reason
+frames (`Pong Sample: v263: abort: signal 6; the frames of this thread, innermost first: Image+0x… …`), and the reason
 of an exception keeps its bytes outside the lower code page as `\xHH`. The look of v254 at the keyboard (which asked
 UIKit for the application, its windows and the screen) killed every process in which it began; it is gone since v257.
 
@@ -622,12 +626,40 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   transaction 473 block for block), the flash script in its 16 stand-in situations. The kit holds v258 as the image to
   go back to. Nothing of it observed on the phone at the time of writing.
 
+- v262 (`images/v262-unified/`, sha256 `8257d174…`, kernel UUID `7AC7EB18-…`, checkpoint `thor-v262`, tree
+  `d246095c`): `libpong-kbdwidth-v262.dylib` (85600 bytes) in SpringBoard and every application (the width that
+  `+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]` returns raised to the screen's), the
+  sampler of v262 (127744 bytes: the cost of a change of thread, the globe's lists, forty lines of sizes). Built at
+  01:08 on 2026-12-01, not flashed at the time of writing. **Read again for stability, the log of v261 showed that the
+  sampler of v259 to v262 ended SpringBoard**: pids 5 and 229 were killed at 70.87 s and 78.90 s by `EXC_GUARD`
+  (`GUARD_TYPE_MACH_PORT`, `kGUARD_EXC_INVALID_NAME` on ports 0x660f and 0x1503), each within 50 us of the sampler's
+  last report line; the desktop came 8.7 s later than in v260. The cause, read in `ipc_right.c` and reproduced on
+  this Mac: a thread that ends between the listing of the threads and the watch leaves no right to keep
+  (`mach_port_mod_refs` answers `KERN_INVALID_RIGHT`); the watch was made all the same, and when the thread was found
+  gone and its tracked right let go, `mach_port_mod_refs(-1)` on the watch named a freed port. Also seen in v261:
+  PosterBoard ran without the UI adapter from its fourth start and died at once (exit 133, the data store cannot be
+  opened without the adapter): five deaths from 623 s on, the wallpaper lost; SpringBoard was restarted by
+  SBRestartManager at 250.5 s (8 s of a frozen screen; the cause is not in the log).
+- v263 (`images/v263-unified/`, sha256 `6d22e2dd…`, kernel UUID `00E6CDB8-…`, checkpoint `thor-v263`, tree
+  `20a7cc7b`): (1) the sampler makes a watch only when the right could be kept (the first three such threads are told:
+  `Pong Sample: v263: notice: a thread (id <n>) ended between the listing of the threads and its watch: no right could be
+  kept, and no watch is made for it (<n> so far)`) and lets a right go with `mach_port_deallocate`;
+  (2) `bsd/kern/kern_exec.c` gives PosterBoard the UI adapter at each of its first sixty-four starts (four before);
+  (3) nothing else changes. Verified on the Mac: the sampler's host test runs the race on the sampler's own thread at
+  its 11th tick under the guard exceptions iOS delivers (0 watches kept; the same 1849 bytes on eight passing runs),
+  and with the watch of v262 the test's program is ended with status 77 and the code decoded
+  (`0x20000200000015fb`: the shape of the two deaths of v261); the race came of its own in two runs on this Mac and
+  was survived. The kernel edits tried on copies of the two files of the tree of thor-v262; the kernel strings against
+  the built kernel and the parent's (90 carried, 5 new, 4 gone), every check of `package.py` (the host tests of five
+  libraries), the loader test (APPLIED, rc=0; the clone equals the phone's window of transaction 473 block for
+  block), the flash script in its 16 stand-in situations. Nothing of it observed on the phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v262: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v263: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
