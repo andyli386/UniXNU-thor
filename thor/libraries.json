@@ -63,14 +63,14 @@
       "host_test": "prepare/display253/hosttest/run.sh",
       "note": "the display library of v253 in backboardd: it removes the canvas override of IOMobileFramebuffer (canvas_width and canvas_height in com.apple.iokit.IOMobileGraphicsFamily, 1206x2622 on the phone's data volume since before v249) through CFPreferences, or sets it to the height /chosen thor-display-canvas names (staged as /private/var/pong/thor-display-canvas), and reports the display the window server is given; v246's hook of -[CADisplay bounds] is kept (thor/libraries/display is the source of the library of v246 to v252)"
     },
-    "libpong-sample-v253.dylib": {
-      "sha256": "39665b62401dd96d61da2822c5d6154daf8426b5f609ad308495764b9825e23e",
-      "uuid": "BB1E63B8-129C-3801-BDA9-A8DA83E72FEF",
-      "bytes": 86656,
-      "script": "prepare/sample253/build-sample253.sh",
+    "libpong-sample-v254.dylib": {
+      "sha256": "fc09e9348a081b6ca53dc16b1d3c860f39f522c9e611c2b4c676285ab38e509e",
+      "uuid": "E63D4B95-3877-300D-97F0-D3B699C29F9C",
+      "bytes": 89376,
+      "script": "prepare/sample254/build-sample254.sh",
       "variable": "THOR_SAMPLE_RUNTIME",
-      "host_test": "prepare/sample253/hosttest/run.sh",
-      "note": "the thread sampler of v253 in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: once a second what every thread used; a second with 200 ms or more has the stacks of the four busiest threads reported under PONG SAMPLE lines"
+      "host_test": "prepare/sample254/hosttest/run.sh",
+      "note": "the thread sampler of v254 in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: once a second what every thread used; a second with 200 ms or more has the stacks of its four busiest threads reported under PONG SAMPLE lines, every frame by its place in its image; in MobileNotes, Preferences and Freeform the names posted to NSNotificationCenter in a storm are reported with the places the posts come from; in kbd, MobileNotes, Preferences and Freeform the window and the views of the keyboard are reported by class and rectangle"
     },
     "libpong-logcap-v247.dylib": {
       "sha256": "153a26a519facd7b2e9c12a10d82ec9f671609cf165860387c11eb5586f109eb",

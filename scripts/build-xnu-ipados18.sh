@@ -162,9 +162,10 @@ if sample_runtime:
     magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
     if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
         raise ValueError('The thread sampler requires a thin arm64 MH_DYLIB')
-    # v253: the thread sampler of the render server, the keyboard and the apps
-    text += '#define THOR_SAMPLE_V253_STAGE_PATH "/private/var/pong/libpong-sample-v253.dylib"\n'
-    text += c_array('thor_sample_v253_payload', payload)
+    # v254: the thread sampler of the render server, the keyboard and the apps (every frame by its place in its image;
+    # the notification storms; the place of the keyboard).  v253's is not embedded any more.
+    text += '#define THOR_SAMPLE_V254_STAGE_PATH "/private/var/pong/libpong-sample-v254.dylib"\n'
+    text += c_array('thor_sample_v254_payload', payload)
 wifid_runtime = os.environ.get('THOR_WIFID_RUNTIME')
 if wifid_runtime:
     with Path(wifid_runtime).open('rb') as wifid_file:

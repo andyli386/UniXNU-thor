@@ -132,9 +132,20 @@ is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the can
 (1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
 screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
 
-The thread sampler `libpong-sample-v253.dylib` (`thor/libraries/sample253`) is in backboardd, SpringBoard, kbd,
-Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: `PONG SAMPLE` lines say which threads of a
-process used the processor time of a second (200 ms or more) and what their stacks are.
+The thread sampler `libpong-sample-v254.dylib` (`thor/libraries/sample254`; v253's was `libpong-sample-v253.dylib`,
+`thor/libraries/sample253`) is in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and
+BackgroundShortcutRunner: `PONG SAMPLE` lines say which threads of a process used the processor time of a second
+(200 ms or more) and what their stacks are. Since v254 every frame is named by its place in its image
+(`UIKitCore+0x1234abcd`), which is the same whatever address the shared cache is loaded at, with dladdr's name after
+it when it has one that is not `<redacted>`: the lines of v253 said `UIKitCore!<redacted>+0x38`, and no table on this
+Mac holds the address of a stripped symbol, so the functions could not be found. In Notes, Settings and Freeform the
+names posted to `NSNotificationCenter` are counted (`Pong Sample: v254: notice: "<name>" posted N times in the last
+second …; posted from: Image+0x…`), and in kbd, Notes, Settings and Freeform the screen and the window and views of
+the keyboard are reported by class and rectangle in points of the screen when they change (`Pong Sample: v254: keys:
+report N at t=…ms: screen …`).
+
+**When a sampled frame is to be found in the cache, read the image's base from `images.txt` of the cache and
+disassemble at base + place** (the slide of the boot does not matter): that is what v254's lines are for.
 
 1. The base: **the system window as the phone holds it.** The first patch (v249) was made from
    `inputs/private/os-window-as-installed.img`, the OS window of the userdata image of 2026-11-14, and was refused on the
@@ -289,6 +300,29 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   the transport's read (applied on the window as v250 left it, equal to the window as v251 left it; a wrong length
   refused with the window unchanged), every check of `package.py` for both images, the two flash scripts of the kit in
   their 16 stand-in situations. Neither image has run on the phone at the time of writing.
+
+## What was verified on 2026-11-30
+
+- v253 on the phone (installed at 09:57 from the kit's script, boot `1C27CD23-…`, log of 10:07, 10 to 323 s): the
+  patch was verified (103 already new); the display library removed the canvas through cfprefsd (`the canvas of
+  IOMobileFramebuffer was a size (1206x2622) and is now nothing (-1x-1): written through cfprefsd`); the window
+  server's display is 1440x3200, backboardd logged `initial main screen size:{1440, 3200} scale:3`, every swap surface
+  is the panel's own size and `PONG SCANOUT: native CPU vector copy active`. The user confirmed crisp fonts and no
+  black border. THOR LOAD: with nothing touched 27 to 30 frames a second at 460 to 530 ms a second (v252: 1.2 to 1.7
+  processor-seconds). The keyboard still lags and is shifted a little to the right. The canvas preference is gone for
+  good: an older image (v252) also draws natively now; v253s restores the canvas of 1206x2622.
+- What the sampler of v253 said of the keyboard (282 lines): with the keyboard up in Notes and in Settings the app's
+  main thread spends 950 to 980 ms of every second in one loop (AssistantServices, UIKit, a notification, the
+  dictation language of the keyboard language, ICU and the bundle's localizations); kbd is light (174 to 201 ms).
+  Which notification and which functions of UIKit, the lines could not say: v254 is made to say it.
+- v254 (`images/v254-unified/`, sha256 `39596ce5…`, kernel UUID `1443087D-…`, checkpoint `thor-v254`, tree
+  `c3b6443f`): the library under its host test (a burning thread's stack with every frame by its place in its image;
+  a storm of 350 to 400 posts a second reported with the place it is posted from; the screen, a window of the keyboard
+  and its views reported as stand-ins of UIApplication, UIScreen and the views place them), the kernel strings checked
+  against the built kernel and the parent's (71 carried, 4 new, 3 gone), the patch read from the built image by a copy
+  of the transport's read (applied on the window as v250 left it), every check of `package.py`, the flash script of
+  the kit in its 16 stand-in situations. It has not run on the phone at the time of writing; its look at the keyboard
+  through UIKit was tried with stand-ins only.
 
 ## Not here yet
 
