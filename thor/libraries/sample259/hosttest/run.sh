@@ -1,0 +1,184 @@
+#!/bin/bash
+# Host test of the library of v259 (this Mac): the library is put into a program whose thread pong.burn runs a chain
+# of three calls for thirteen seconds while another posts the notification pong.storm from one place, the main thread
+# runs the main queue, the keyboard's window and host view are placed and laid out (stand-ins of the test for the two
+# classes of the keyboard's host views), and the layout of the keyboard itself is shown with its input mode, sized,
+# laid out, hit-tested and changed (stand-ins of UIKeyboardLayoutStar, of the screen traits, of an input mode and of
+# what the star reads, as in the application that shows the keyboard).  Three other programs have none of these
+# classes, end by an exception whose reason is in Chinese and that nothing catches, and end by a call of abort.  The
+# lines go to the error output and are compared here.  What this script prints is the same on every passing run (the
+# package record holds its length); when a check fails, the program's output and the reported lines are printed first.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+show() {
+  local status=$?
+  for f in out err out2 err2 out3 err3 out4 err4; do
+    if [ "$status" != 0 ] && [ -e "$work/$f" ]; then
+      echo "host test of the library of v259: check failed (exit status $status); $f:" >&2
+      sed 's/^/   /' "$work/$f" | tail -n 60 >&2 || true
+    fi
+  done
+  rm -rf "$work"
+}
+trap show EXIT
+xcrun clang -dynamiclib -Os -Wall -Wextra -Werror -DPONG_SAMPLE_HOSTTEST "$here/../sample259.c" -lobjc -o "$work/libpong-sample.dylib"
+for program in main noprobe crash-exception crash-abort; do
+  # the program of main.m is called hostsample: its image names its frames
+  xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/$program.m" -o "$work/$([ "$program" = main ] && echo hostsample || echo "$program")"
+done
+status=0
+DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/hostsample" >"$work/out" 2>"$work/err" || status=$?
+test "$status" = 0
+# the time of each line is not compared
+sed -E 's/ at t=[0-9]+ms/ at t=…ms/g; s/\(hit [0-9]+ at/(hit N at/' "$work/err" >"$work/fixed"
+fixed="$work/fixed"
+has() { grep -F -x -- "$1" "$fixed" >/dev/null; }
+count() { grep -F -x -c -- "$1" "$fixed" || true; }
+
+# the library said what it does, under its prefix
+has 'Pong Sample: v259: notice: in hostsample: the posts of NSNotificationCenter are counted (3 of 3 ways); a name posted 10 times in a second or more is reported'
+has 'Pong Sample: v259: keys: in hostsample: 3 of 4 methods of the keyboard'"'"'s views are wrapped (the views are read 250 ms after UIKit'"'"'s own work: their frame, their bounds and the views below; nothing is asked of UIKit otherwise; at most 10 reports)'
+has 'Pong Sample: v259: keys: in hostsample: 8 of 8 methods of the keyboard are wrapped (read after UIKit'"'"'s own work: the traits of the screen, the size of the keyboard, the input mode, the frames of the views, the keyplane changes, the keys hit)'
+has 'Pong Sample: v259: an abort of this process will say its frames (a handler of SIGABRT; one of uncaught exceptions is chained over the handler in place)'
+grep -q '^Pong Sample: v259: in hostsample pid [0-9]*: every thread'"'"'s time is read once a second; after a second in which the process uses 200 ms or more its 4 busiest threads get eight looks each in the next second, tallied by place (at most 2000 lines)$' "$fixed"
+
+# seconds busy enough to be looked at (the first second of the burning thread is its first sighting, so not counted):
+# each says the time since the library was loaded, the process's processor time and its threads
+samples=$(grep -c '^Pong Sample: v259: t=[0-9]*ms: [0-9]*ms of processor time in the last second, [0-9]* threads; sample [0-9]* (a second with 200 ms or more)$' "$fixed")
+test "$samples" -ge 9
+# the burning thread is the busiest of them: named, with nearly a second of time in each second it was looked at,
+# eight looks in it, never stopped for as much as a millisecond, and its places (the four innermost frames, by their
+# place in the image and by dladdr's name); the whole stack of the first place follows.  The first sample tells no
+# thread: no look was taken before it.
+looks='name=pong.burn [0-9]+ms in the second looked at: 8 looks \(the thread was stopped for at most [0-9]+ us at a time\): [1-8]x '
+chain='hostsample\+0x[0-9a-f]*!pong_burn_leaf\+0x[0-9a-f]* <- hostsample\+0x[0-9a-f]*!burner\+0x[0-9a-f]* <- libsystem_pthread\.dylib\+0x[0-9a-f]*!_pthread_start\+0x[0-9a-f]* <- libsystem_pthread\.dylib\+0x[0-9a-f]*!thread_start\+0x[0-9a-f]*'
+threads=$(grep -c '^Pong Sample: v259:   thread 1: id [0-9]* ' "$fixed")
+test "$threads" -ge 8
+test "$(grep -Ec "^Pong Sample: v259:   thread 1: id [0-9]* $looks" "$fixed")" = "$threads"
+test "$(grep -Ec "^Pong Sample: v259:   thread 1: id [0-9]* $looks$chain" "$fixed")" = "$threads"
+# nearly a second of time in every second looked at, and never a stop of as much as a millisecond (with a call into
+# the kernel for every frame record, a thread of v258 stayed stopped for a quarter of a second and more at some samples)
+grep '^Pong Sample: v259:   thread 1: id [0-9]* ' "$fixed" | awk '$0 !~ /name=pong.burn (9[0-9][0-9]|1[0-9][0-9][0-9])ms in the second looked at: 8 looks \(the thread was stopped for at most [0-9]?[0-9]?[0-9]? us at a time\): [1-8]x / { bad++ } END { exit bad + 0 }'
+# a second place, when there is one, is told after the first with its own count
+test "$(grep '^Pong Sample: v259:   thread 1: id .*; ' "$fixed" | grep -Evc "^Pong Sample: v259:   thread 1: id [0-9]* $looks$chain; [1-8]x ") = 0"
+stack='^Pong Sample: v259:   thread 1: stack of the first place: hostsample\+0x[0-9a-f]*!pong_burn_leaf\+0x[0-9a-f]* hostsample\+0x[0-9a-f]*!burner\+0x[0-9a-f]* libsystem_pthread\.dylib\+0x[0-9a-f]*!_pthread_start\+0x[0-9a-f]* libsystem_pthread\.dylib\+0x[0-9a-f]*!thread_start\+0x[0-9a-f]*$'
+test "$(grep -Ec "$stack" "$fixed")" = "$threads"
+# one line a thread with looks, one for its stack: nothing else of a thread; one sample more than threads (the first)
+test "$(grep -c '^Pong Sample: v259:   thread ' "$fixed")" = $((threads * 2))
+test "$(grep -c '^Pong Sample: v259: t=[0-9]*ms: ' "$fixed")" = $((threads + 1))
+# the library's own thread is never one of the threads looked at: a thread that suspends itself stays suspended
+test "$(grep '^Pong Sample: v259:   thread ' "$fixed" | awk '/!(sampler|look|watch|tick|emit|emit_line|report_thread)\+0x/ { bad++ } END { print bad + 0 }')" = 0
+
+# the storm: pong.storm was reported with its count in a second and the place in the image it is posted from
+grep -q '^Pong Sample: v259: notice: "pong\.storm" posted \([1-9][0-9][0-9]\|[0-9]\{4,\}\) times in the last second (report [1-8] of at most 8 for this name); all names together: [0-9]* posts in the last second; posted from: hostsample+0x[0-9a-f]*!pong_post_site+0x[0-9a-f]*$' "$fixed" || \
+grep -q '^Pong Sample: v259: notice: "pong\.storm" posted \([1-9][0-9][0-9]\|[0-9]\{4,\}\) times in the last second (report [1-8] of at most 8 for this name); all names together: [0-9]* posts in the last second; posted from: main+0x[0-9a-f]*!pong_post_site+0x[0-9a-f]*$' "$fixed"
+test "$(grep -c '^Pong Sample: v259: notice: "' "$fixed")" -le 60
+
+# the keyboard itself, in the application that shows it: the reference size of the screen is asked of GraphicsServices
+# and MobileGestalt, not of UIKit (at the first traits, the first size and the first show: three times); the traits
+# UIKit made for a keyboard; the size it computes for an input mode; the show with its input mode; the views after the
+# layout (with the views below the star and below its keyplane view); the key a touch finds; the change of keyplane,
+# with its context; the views again when the names changed, and not again while nothing changed
+has 'Pong Sample: v259: keys: GraphicsServices and MobileGestalt are asked for the reference size of the screen (not UIKit)'
+has 'Pong Sample: v259: keys: not asked on this Mac: the libraries are not the ones of the phone'
+test "$(count 'Pong Sample: v259: keys: GraphicsServices and MobileGestalt are asked for the reference size of the screen (not UIKit)')" = 3
+test "$(count 'Pong Sample: v259: keys: not asked on this Mac: the libraries are not the ones of the phone')" = 3
+has 'Pong Sample: v259: keys: UIKit made the traits of the screen for a keyboard (1): bounds {{0.000,0.000},{480.000,246.000}}, keyboard width 480.000, idiom 0, orientation 1, split 0, floating 0, linear 1; the screen is of class UIRemoteKeyboardWindow'
+has 'Pong Sample: v259: keys: the size of the keyboard for an input mode (1): 414.000 by 243.000, for keyboard type 0, asked of class UIKeyboardLayoutStar; the input mode zh_Hans-Pinyin@sw=Pinyin10-Simplified;hw=US; the traits: bounds {{0.000,0.000},{480.000,246.000}}, keyboard width 480.000, idiom 0, orientation 1, split 0, floating 0, linear 1'
+has 'Pong Sample: v259: keys: the keyboard is shown (1 at t=…ms) with the input mode zh_Hans-Pinyin@sw=Pinyin10-Simplified;hw=US; the star is of class UIKeyboardLayoutStar and named iPhone-PortraitChoco-Pinyin10-Simplified'
+has 'Pong Sample: v259: keys: the keyboard is shown with the screen traits UIKit made: bounds {{0.000,0.000},{480.000,246.000}}, keyboard width 480.000, idiom 0, orientation 1, split 0, floating 0, linear 1; the star'"'"'s name iPhone-PortraitChoco-Pinyin10-Simplified; its keyplane Pinyin10-Simplified'
+# each of the three is said once (the stand-in asks for the size once)
+test "$(grep -c 'keys: UIKit made the traits of the screen\|keys: the size of the keyboard for an input mode\|keys: the keyboard is shown (' "$fixed")" = 3
+star='Pong Sample: v259: keys: report 2 at t=…ms: the keyboard'"'"'s views as UIKit laid them out: the star UIKeyboardLayoutStar {{0.000,6.000},{480.000,260.000}} {{0.000,0.000},{480.000,260.000}}'
+# the first report of the star has the number of the host view's report of that moment (both count "report N")
+grep -q '^Pong Sample: v259: keys: report 1 at t=…ms: the keyboard'"'"'s views as UIKit laid them out: the star UIKeyboardLayoutStar {{0.000,6.000},{480.000,260.000}} {{0.000,0.000},{480.000,260.000}}$' "$fixed"
+has "$star"
+test "$(grep -c 'the keyboard'"'"'s views as UIKit laid them out: the star UIKeyboardLayoutStar' "$fixed")" = 2
+above='Pong Sample: v259: keys:   above UIInputSetHostView {{0.000,800.000},{480.000,266.000}} {{0.000,0.000},{480.000,266.000}}'
+higher='Pong Sample: v259: keys:   above UIRemoteKeyboardWindow {{0.000,820.667},{480.000,246.000}}'
+window='Pong Sample: v259: keys:   window UIRemoteKeyboardWindow {{0.000,820.667},{480.000,246.000}} {{0.000,0.000},{480.000,246.000}}'
+plane='Pong Sample: v259: keys:   keyplane view PongProbeView {{0.000,0.000},{480.000,260.000}} {{0.000,0.000},{480.000,260.000}} (width over bounds 1.0000)'
+for line in "$above" "$higher" "$window" "$plane"; do test "$(count "$line")" = 2; done
+test "$(count 'Pong Sample: v259: keys:   names iPhone-PortraitChoco-Pinyin10-Simplified Pinyin10-Simplified')" = 1
+test "$(count 'Pong Sample: v259: keys:   names iPhone-PortraitChoco-Pinyin10-Simplified Number-Simplified')" = 1
+test "$(count 'Pong Sample: v259: keys: the keyboard'"'"'s own views are read for the first time, after UIKit laid them out (their frame, their bounds and the views above them)')" = 1
+below_star='Pong Sample: v259: keys:   below the star: 0 PongProbeView {{2.000,3.000},{100.000,20.000}}'
+below_bar='Pong Sample: v259: keys:   below the keyplane view: 0 PongProbeView {{0.000,0.000},{480.000,45.000}}'
+below_key='Pong Sample: v259: keys:   below the keyplane view: 1 TUIKey {{0.000,210.000},{44.000,44.000}} "123"'
+for line in "$below_star" "$below_bar" "$below_key"; do test "$(count "$line")" = 2; done
+test "$(grep -c 'keys:   below the ' "$fixed")" = 6
+hit='Pong Sample: v259: keys: a touch (hit N at t=…ms) at 10.0,220.0 finds the key "123" of class TUIKey, whose frame is {{0.0,210.0},{44.0,44.0}}'
+test "$(count "$hit")" = 2
+test "$(grep -c 'finds the key' "$fixed")" = 2
+has 'Pong Sample: v259: keys: the keyboard changes its keyplane (change 1 at t=…ms): was Pinyin10-Simplified, is Number-Simplified; asked for Number-Simplified of class TUIKeyplane'
+has 'Pong Sample: v259: keys: the keyplane changed with a context (1): now Number-Simplified; the context'"'"'s size 480.000x216.000; the size changed 1; self-sizing changed 0'
+
+# the keyboard in the application, passively: said once before the first read; then three reports (the window and the
+# view when they were placed, the view again when a view below it was moved), each line as the stand-ins' rectangles
+# say, in points of the view above; nothing again while nothing changed
+has 'Pong Sample: v259: keys: the views of the keyboard are read for the first time, 250 ms after the last of UIKit'"'"'s changes'
+test "$(grep -c '^Pong Sample: v259: keys: report [0-9]* at t=…ms: after ' "$fixed")" = 3
+hostwin='Pong Sample: v259: keys: report 1 at t=…ms: after the keyboard'"'"'s window was moved: v UIRemoteKeyboardWindow {{0.000,820.667},{480.000,246.000}} {{0.000,0.000},{480.000,246.000}}'
+host='Pong Sample: v259: keys: report 2 at t=…ms: after the keyboard'"'"'s host view was moved or laid out: v UIInputSetHostView {{0.000,800.000},{480.000,266.000}} {{0.000,0.000},{480.000,266.000}}'
+again='Pong Sample: v259: keys: report 3 at t=…ms: after the keyboard'"'"'s host view was moved or laid out: v UIInputSetHostView {{0.000,800.000},{480.000,266.000}} {{0.000,0.000},{480.000,266.000}}'
+has "$hostwin"
+has "$host"
+has "$again"
+has 'Pong Sample: v259: keys:   v.0 UIInputSetHostView {{0.000,800.000},{480.000,266.000}} {{0.000,0.000},{480.000,266.000}}'
+bar='Pong Sample: v259: keys:   v.0 PongProbeView {{0.000,0.000},{480.000,20.000}} {{0.000,0.000},{480.000,20.000}}'
+key='Pong Sample: v259: keys:   v.1 PongProbeView {{4.500,20.000},{40.000,20.000}} {{0.000,0.000},{40.000,20.000}}'
+moved='Pong Sample: v259: keys:   v.1 PongProbeView {{10.000,20.000},{40.000,20.000}} {{0.000,0.000},{40.000,20.000}}'
+label='Pong Sample: v259: keys:   v.1.0 PongProbeView {{4.000,4.000},{20.000,10.000}} {{0.000,0.000},{20.000,10.000}}'
+starline='Pong Sample: v259: keys:   v.0.2 UIKeyboardLayoutStar {{0.000,6.000},{480.000,260.000}} {{0.000,0.000},{480.000,260.000}}'
+starhost='Pong Sample: v259: keys:   v.2 UIKeyboardLayoutStar {{0.000,6.000},{480.000,260.000}} {{0.000,0.000},{480.000,260.000}}'
+test "$(count "$bar")" = 2
+test "$(count "$key")" = 1
+test "$(count "$moved")" = 1
+test "$(count "$label")" = 2
+test "$(count "$starline")" = 1
+test "$(count "$starhost")" = 2
+test "$(grep -c '^Pong Sample: v259: keys: .*no more reports' "$fixed")" = 0
+grep -q '^the burning thread added [0-9]*; the stand-ins of the keyboard were asked setFrame: 10 times and layoutSubviews 9 times$' "$work/out"
+
+# the program without the classes of the keyboard's views: nothing wrapped, nothing read, ended well
+status=0
+DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/noprobe" >"$work/out2" 2>"$work/err2" || status=$?
+test "$status" = 0
+test "$(grep -F -x -c -- 'probless: no class of the keyboard'"'"'s views is in this process; the program ends' "$work/out2")" = 1
+has2() { grep -F -x -- "$1" "$work/err2" >/dev/null; }
+has2 'Pong Sample: v259: keys: in noprobe: 0 of 4 methods of the keyboard'"'"'s views are wrapped (the views are read 250 ms after UIKit'"'"'s own work: their frame, their bounds and the views below; nothing is asked of UIKit otherwise; at most 10 reports)'
+has2 'Pong Sample: v259: keys: in noprobe: 0 of 8 methods of the keyboard are wrapped (read after UIKit'"'"'s own work: the traits of the screen, the size of the keyboard, the input mode, the frames of the views, the keyplane changes, the keys hit)'
+test "$(grep -c 'keys: report\|read for the first time\|abort: ' "$work/err2" || true)" = 0
+test "$(grep -vc '^Pong Sample: v259: ' "$work/err2")" = 0
+
+# a program that ends by an exception nothing catches, whose reason is in Chinese: the exception's name, its reason
+# (every byte outside the lower code page as \xHH, for the kernel's channel takes none other) and call stack are said,
+# then the
+# frames of the abort; the death is still SIGABRT
+# through another shell, whose report of the death (with the number of the program) is dropped: its exit status says the signal
+status=$(sh -c 'DYLD_INSERT_LIBRARIES="$1" "$2" > "$3" 2> "$4"; echo $?' _ "$work/libpong-sample.dylib" \
+    "$work/crash-exception" "$work/out3" "$work/err3" 2>/dev/null)
+test "$status" = 134
+grep -q '^Pong Sample: v259: abort: an exception was not caught: PongTestException: \\xe5\\x9c\\xa8\\xe5\\xa4\\x87\\xe5\\xbf\\x98\\xe5\\xbd\\x95\\xe9\\x87\\x8c\\xe5\\xbd\\x92\\xe6\\xa1\\xa3\\xe8\\xbf\\x99\\xe4\\xb8\\xaa\\xe5\\xaf\\xb9\\xe8\\xb1\\xa1; its call stack, innermost first: .*crash-exception+0x[0-9a-f]*' "$work/err3"
+grep -q '^Pong Sample: v259: abort: signal 6; the frames of this thread, innermost first: libsystem_kernel\.dylib+0x[0-9a-f]* .*crash-exception+0x[0-9a-f]*' "$work/err3"
+test "$(grep -c '^Pong Sample: v259: abort: ' "$work/err3")" = 2
+# the other lines are Foundation's own report of the exception (it goes on after the library's handler)
+test "$(grep -v '^Pong Sample: v259: ' "$work/err3" | grep -vc -E '^(\*\*\* |[[:space:]]*[0-9]+[[:space:]]|[[:space:]]*[()][[:space:]]*$|libc\+\+abi)')" = 0
+
+# a program that ends by a call of abort: the frames of the thread are said; the death is still SIGABRT
+# through another shell, whose report of the death (with the number of the program) is dropped: its exit status says the signal
+status=$(sh -c 'DYLD_INSERT_LIBRARIES="$1" "$2" > "$3" 2> "$4"; echo $?' _ "$work/libpong-sample.dylib" \
+    "$work/crash-abort" "$work/out4" "$work/err4" 2>/dev/null)
+test "$status" = 134
+grep -q '^Pong Sample: v259: abort: signal 6; the frames of this thread, innermost first: libsystem_kernel\.dylib+0x[0-9a-f]* libsystem_pthread\.dylib+0x[0-9a-f]* libsystem_c\.dylib+0x[0-9a-f]* crash-abort+0x[0-9a-f]* crash-abort+0x[0-9a-f]*' "$work/err4"
+test "$(grep -c '^Pong Sample: v259: abort: ' "$work/err4")" = 1
+
+# no line of the library is longer than the channel takes, and every line carries the prefix
+for f in err err2 err4; do
+  test "$(awk '{ if (length($0) > 1000) bad++ } END { print bad + 0 }' "$work/$f")" = 0
+  test "$(grep -vc '^Pong Sample: v259: ' "$work/$f")" = 0
+done
+grep '^Pong Sample: v259: ' "$work/err3" | awk '{ if (length($0) > 1000) bad++ } END { exit bad + 0 }'
+echo "== hostsample: exit status 0; the burning thread was the busiest in at least eight seconds and had eight looks in each of them, none a stop of a millisecond, with its places named by each frame's place in its image and the stack of the first place; the library's own thread was never looked at; the storm of pong.storm was reported; the keyboard's layout was read after UIKit's work in the application that shows it (the traits of the screen, the size for an input mode, the input mode at the show, the views with those below the star and below its keyplane view, the key hit, the change of keyplane) and the host views as the stand-ins place them, three times; a program without the classes had nothing wrapped; a program that ended by an exception whose reason is in Chinese said it byte by byte as escapes and one that ended by abort said its frames, and both still died of SIGABRT"
+echo "host test of the library of v259 passed"

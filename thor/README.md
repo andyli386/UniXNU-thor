@@ -132,22 +132,31 @@ is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the can
 (1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
 screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
 
-The thread sampler `libpong-sample-v258.dylib` (`thor/libraries/sample258`) is in backboardd, SpringBoard, kbd,
-Preferences, MobileNotes, Freeform, InputUI, BackgroundShortcutRunner and Reminders: `PONG SAMPLE` lines say which
-threads of a process used the processor time of a second (200 ms or more) and what their stacks are, every frame by
-its place in its image (`UIKitCore+0x1234abcd`), which is the same whatever address the shared cache is loaded at,
-with dladdr's name after it when it has one that is not `<redacted>`. The library's own thread is never read: until
+The thread sampler `libpong-sample-v259.dylib` (`thor/libraries/sample259`) is in backboardd, SpringBoard, kbd,
+Preferences, MobileNotes, Freeform, InputUI, BackgroundShortcutRunner and Reminders: `PONG SAMPLE` lines say how much
+processor time a process used in a second (200 ms or more) and, after such a second, where its four busiest threads
+were found in the next one: each is looked at eight times, and a line a thread tells the places it was found at (the
+four innermost frames, with their counts) followed by the whole stack of the first place, every frame by its place in
+its image (`UIKitCore+0x1234abcd`), which is the same whatever address the shared cache is loaded at, with dladdr's
+name after it when it has one that is not `<redacted>`. A look stops a thread only for two calls and a read of its own
+stack: until v258 the sampler read a thread once, with a call into the kernel for every frame record while the thread
+was stopped, which took a quarter of a second and more at some samples (the sampler itself made frames drop). The
+first 20 busy seconds of a process are told, then one in eight. The library's own thread is never looked at: until
 v258 it was stopped whenever it was among the four busiest, and a thread that suspends itself stays suspended, which
 ended the sampling of the render server and of SpringBoard in their first minute since v254. In Notes, Settings and
-Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v258: notice: "<name>" posted N times
+Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v259: notice: "<name>" posted N times
 in the last second …; posted from: Image+0x…`). In Reminders, Freeform, Notes and Settings the views of the
-keyboard's host are read 250 ms after UIKit's last change and reported when they change. In InputUI, the process
-that draws the system keyboard, six methods of `UIKeyboardLayoutStar` are wrapped and what UIKit made is read after
-its work: the screen traits, the frames of the views, the keyplane before and after a change, the key a hit test
-finds (`Pong Sample: v258: keys: …`); the reference size of the screen is asked once of GraphicsServices and
-MobileGestalt. An abort of the process says its frames (`Pong Sample: v258: abort: signal 6; the frames of this
-thread, innermost first: Image+0x… …`). The look of v254 at the keyboard (which asked UIKit for the application,
-its windows and the screen) killed every process in which it began; it is gone since v257.
+keyboard's host are read 250 ms after UIKit's last change and reported when they change. **The system keyboard is
+laid out, drawn and touched in the application's own process** (the stacks of v258 run in MobileNotes from
+`-[UIKeyboardLayoutStar touchDown:executionContext:]` down to the hit test, and the application's window holds
+`UIRemoteKeyboardWindow`, `UIInputSetHostView` and the star; InputUI has no star), so in the same four processes
+eight methods are wrapped and what UIKit made is read after its work: the screen traits of the keyboard, the size
+computed for an input mode, the input mode at a show, the frames of the views with the views below the star and its
+keyplane view, the keyplane changes, the key a hit test finds (`Pong Sample: v259: keys: …`); nothing is sent to an
+object that does not say it answers. An abort of the process says its frames (`Pong Sample: v259: abort: signal 6;
+the frames of this thread, innermost first: Image+0x… …`), and the reason of an exception keeps its bytes outside the
+lower code page as `\xHH`. The look of v254 at the keyboard (which asked UIKit for the application, its windows and
+the screen) killed every process in which it began; it is gone since v257.
 
 **When a sampled frame is to be found in the cache, read the image's base from `images.txt` of the cache and
 disassemble at base + place** (the slide of the boot does not matter): that is what v254's lines are for.
@@ -422,26 +431,65 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   `showKeyboardWithInputMode:renderConfig:inputTraits:screenTraits:splitTraits:`,
   `reloadKeyboardWithInputTraits:screenTraits:splitTraits:`, `changeToKeyplane:`,
   `_didChangeKeyplaneWithContext:`, `keyHitTest:`); (4) the passive report of the host view runs in Notes and
-  Settings as well. **The system keyboard is drawn in InputUI** (com.apple.InputUI hosts its scene; kbd is the
-  input-method service and links no UIKit): UIKit there names a layout star from the reference size of the screen
+  Settings as well. **v258 took the system keyboard for drawn in InputUI (com.apple.InputUI hosts its scene; kbd is
+  the input-method service and links no UIKit): wrong, as its own log showed (below): its tracer sat in InputUI and
+  never ran.** What was read on this Mac holds: UIKit names a layout star from the reference size of the screen
   (GraphicsServices: MobileGestalt's `screen-dimensions`, `main-screen-scale`, `MainScreenCanvasSizes`; on this
   device MobileGestalt has no product identity, "invalid product id") and stretches it to the room the application
   gives. **The experiment:** `/chosen thor-gpu-cache-parallel = 1` starts the GPU driver's parallel cache worker
   (`drivers/PongAdreno`, NativeAdrenoPublish.cpp; the walk of V173 that was never used: the caller and a worker
-  thread each take half of an imported surface of 16 MB or more); it has never run on the phone: a wrong frame or a
-  stopped boot is to be laid at its door first. Verified on the Mac: the sampler's host test of four programs (the
+  thread each take half of an imported surface of 16 MB or more); it had never run on the phone: a wrong frame or a
+  stopped boot was to be laid at its door first. Verified on the Mac: the sampler's host test of four programs (the
   burning thread in at least ten seconds and the library's own thread never read; the storm; the keyboard's layout
   read after the stand-ins' work; the host views three times; a program without the classes; two programs that ended
   by an uncaught exception and by abort, both saying their frames and both still dying of SIGABRT), the kernel
   strings against the built kernel and the parent's (80 carried, 5 new, 3 gone), every check of `package.py`, the
-  loader test (APPLIED, rc=0), the flash script in its 16 stand-in situations. Nothing of it observed on the phone
-  at the time of writing.
+  loader test (APPLIED, rc=0), the flash script in its 16 stand-in situations.
+- v258 on the phone (installed at 18:49, log of 19:00 to 19:04): no panic; the patch verified; Notes and Settings
+  lived at their launch. **The parallel walk of the GPU driver is right: the picture was fine, `PONG GPU CACHE
+  WORKER: samples=111616 assisted=111616 … worker=1`, and `[gpu phase]` says publish 2.0 to 2.3 ms and acquire
+  2.1 to 2.3 ms a frame (2.9 and 2.8 in v257).** **The keyboard is the application's own:** MobileNotes' stacks run
+  in `-[UIKeyboardLayoutStar touchDown:executionContext:]` and `keyHitTest:`, and its window holds
+  `UIRemoteKeyboardWindow` (480 wide) > `UIInputSetHostView` > `_UIKBCompatInputView` > `UIKeyboardAutomatic`
+  (**414 wide**: at x = 33 when it comes and at x = 0 later: the drifting that ends in place) > the star. kbd's log
+  names the input mode `en_US` all session: the Chinese keyboard was never asked for. **Notes died in the background
+  by an abort: `NSInvalidUnarchiveOperationException`, the reason in Chinese (printed as question marks), the call
+  stack in LinkServices, LinkMetadata and AppIntents on a dispatch queue.** **The frames:** 37 a second at the median
+  in the seconds with touches (one in ten under 11; 88 at most); from the touch to the enqueue 34.5 ms at the median;
+  the render server uses 422 ms a second at the median (1183 at most), SpringBoard 167 (2444 at most), all processes
+  together 1759 a second on the average (6352 at most): the processor is the limit, in every process. **The sampler
+  itself disturbed:** a capture took 13 ms or more in one of ten samples of the render server and 246 ms or more in
+  one of ten of SpringBoard, 837 and 1097 ms at most.
+- v259 (`images/v259-unified/`, sha256 `69e595cd…`, kernel UUID `A6A17EC9-…`, checkpoint `thor-v259`, tree
+  `505e37cd`): the sampler is `libpong-sample-v259.dylib` (`thor/libraries/sample259`): (1) eight looks a second at
+  each of the four busiest threads of a busy second, each a stop for two calls and a read of the thread's own frame
+  records, tallied by place; a line a thread tells the time of the second it was looked in, its looks, its longest
+  stop, the places with their counts and the stack of the first place; (2) the keyboard tracer sits in MobileNotes,
+  Preferences, Reminders and Freeform, on the six methods of v258 of `UIKeyboardLayoutStar`, its class method
+  `keyboardSizeForInputMode:screenTraits:keyboardType:` and
+  `-[UIKBScreenTraits initWithScreen:orientation:allowFloating:ignoreRemoteKeyboard:]`; every read asks the object
+  first, for these are Apple's objects and a selector one does not know ends the process (the selectors of the eight
+  methods and of every read are in the classes of UIKitCore of the phone's shared cache); (3) the reason of an
+  uncaught exception keeps its bytes outside the lower code page as `\xHH`. `/chosen thor-gpu-cache-parallel`
+  stays 1; the driver is v258's. The host test caught two faults before the phone had them: the hook of the traits'
+  initialiser did not hand back what UIKit made (the next message went to the number 1 and the stand-in crashed), and
+  reads went to objects unasked. Verified on the Mac: the sampler's host test of four programs (the burning thread
+  the busiest in at least eight seconds with eight looks in each and never a stop of a millisecond; the library's own
+  thread never looked at; the storm; the keyboard read in the application after the stand-ins' work: the traits, the
+  size for an input mode, the input mode at the show, the views with those below the star and below its keyplane
+  view, the key hit, the change of keyplane; the host views three times; a program without the classes; a program
+  that ended by an exception whose reason is in Chinese and one that ended by abort, both still dying of SIGABRT; the
+  same 925 bytes on every passing run), the kernel strings against the built kernel and the parent's (82 carried, 4
+  new, 3 gone), every check of `package.py`, the loader test (APPLIED, rc=0; the clone equals the phone's window of
+  transaction 473 block for block), the flash script in its 16 stand-in situations. Nothing of it observed on the
+  phone at the time of writing.
 
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
-sample of a process says less than the later ones: read those for a rate. The frames of an abort (`Pong Sample:
-v258: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
+second before the line that heads them. The frames of an abort (`Pong Sample:
+v259: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
