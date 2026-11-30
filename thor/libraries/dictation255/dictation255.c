@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Pong dictation v255: the loop between AssistantServices and UIKit about the dictation language, mended in UIKit.
+ * Rebuilt for v256 (the file keeps its name): the third hook is made on the instance method, two more answers of
+ * UIKit are kept, and every tell that reaches UIKit is reported.
  *
  * Why (the log of v254, 2026-11-30).  Notes, Settings and Photos were killed by the watchdog four seconds after
  * their launch ("scene-update watchdog transgression: exhausted real (wall clock) time allowance of 10.00 seconds"),
@@ -13,23 +15,33 @@
  *     -> -[UIKeyboardInputModeController isDictationLanguageEnabled:]
  *     -> -[UIKeyboardInputModeController updateEnabledDictationLanguages:]   (the language is not in the dictionary)
  *     -> -[UIKeyboardInputModeController updateEnabledDictationAndSLSLanguagesWithCompletionBlock:]
- *     -> +[UIKeyboardInputModeController suggestedDictationLanguagesForDeviceLanguage] -> AssistantServices
+ *     -> -[UIKeyboardInputModeController suggestedDictationLanguagesForDeviceLanguage] -> AssistantServices
  *     -> -[AFPreferences _languageCodeWithFallback:] -> ICU, and an os_log error every round: "No language code
  *        saved, but Assistant is enabled - returning: %@"
  * and the update makes AssistantServices tell UIKit again that the availability changed.  The phone's
  * com.apple.assistant.support holds no "Language Code" (the Siri language was never set), so every answer is
  * computed anew and the dictionary of enabled languages never comes to hold the language that is asked for.
  *
+ * What the log of v255 showed (2026-11-30, 13:30): three of the four hooks were in place (the third was looked for
+ * as a class method: suggestedDictationLanguagesForDeviceLanguage is a method of the instance); in Photos and
+ * Reminders the tells came milliseconds apart and were held back; the user could type letters again.  The user
+ * could not switch the keyboard to its numbers: if tells keep coming, the one that reaches UIKit each second may
+ * make UIKit load the keyboard again.
+ *
  * What this library does, in UIKit (AssistantServices is loaded by UIKit when it is first needed, so UIKit is the
- * place where every round passes):
+ * place where every round passes).  Six hooks:
  *   1. -[UIKeyboardInputModeController isDictationLanguageEnabled:]: once an answer was given for a language it is
  *      answered again for 30 s without asking, so the update is not started by every round.
  *   2. -[UIDictationConnection dictationIsAvailableForLanguage:]: the same, per language.
- *   3. +[UIKeyboardInputModeController suggestedDictationLanguagesForDeviceLanguage]: the list is kept 30 s.
- *   4. -[UIDictationConnection dictationConnnectionDidChangeAvailability:]: the first tell goes through at once;
+ *   3. -[UIKeyboardInputModeController suggestedDictationLanguagesForDeviceLanguage] (an instance method): the
+ *      answer is kept 30 s.
+ *   4. -[UIKeyboardInputModeController updateEnabledDictationLanguages:]: the dictionary is kept 30 s when UIKit is
+ *      asked without the argument (the way the round asks); with the argument UIKit is asked every time.
+ *   5. +[UIDictationController activeSLSDictationLanguages]: kept 30 s.
+ *   6. -[UIDictationConnection dictationConnnectionDidChangeAvailability:]: the first tell goes through at once;
  *      a later one within a second is dropped and one follows a second later, so the round cannot run faster
- *      than once a second whatever starts it.
- * Each hook reports its first answer ("Pong Dictation: v255: ..."), at most 24 lines a process.
+ *      than once a second whatever starts it.  Every tell that reaches UIKit is reported (at most 40).
+ * Each hook reports its first answer ("Pong Dictation: v255: ..."), at most 80 lines a process.
  *
  * The kernel puts it into every application (the executable under /Applications or in an application's container)
  * and into SpringBoard; a process that keeps coming back is not given it after its twelfth start.  Lines go to the
@@ -55,7 +67,8 @@
 #include <unistd.h>
 
 #define PREFIX "Pong Dictation: v255: "
-#define LINES 24                 /* lines a process may report in one boot */
+#define LINES 80                 /* lines a process may report in one boot */
+#define TELLS 40                 /* tells that reach UIKit, of which each is reported */
 #define LANGUAGES 16             /* languages whose answers are kept */
 #define KEEP_MS 30000            /* how long an answer of UIKit is given again without asking */
 #define GAP_MS 1000              /* the least time between two tells of a changed availability that reach UIKit */
@@ -111,6 +124,7 @@ emit_line(const char *format, ...)
 
 static SEL sel_retain, sel_release, sel_same, sel_UTF8String, sel_count;
 
+
 /* The letters of an object, for a line; "?" when it has none. */
 static void
 letters_of(id object, char out[NAME])
@@ -124,6 +138,20 @@ letters_of(id object, char out[NAME])
 		}
 	}
 	out[length] = 0;
+}
+
+static id
+kept_reference(id object)
+{
+	return object ? ((id (*)(id, SEL))objc_msgSend)(object, sel_retain) : NULL;
+}
+
+static void
+drop_reference(id object)
+{
+	if (object) {
+		((void (*)(id, SEL))objc_msgSend)(object, sel_release);
+	}
 }
 
 /* ---------------------------------------------------------------- 1 and 2: a kept answer of UIKit for a language */
@@ -185,7 +213,7 @@ keeper_answer(struct keeper *keeper, id language, id self, SEL command, BOOL (*o
 			}
 		}
 		if (slot < LANGUAGES) {
-			keeper->items[slot].language = ((id (*)(id, SEL))objc_msgSend)(language, sel_retain);
+			keeper->items[slot].language = kept_reference(language);
 			keeper->items[slot].asking = true;
 			report = true;
 		}
@@ -231,56 +259,99 @@ available_hook(id self, SEL command, id language)
 	return keeper_answer(&available_keeper, language, self, command, available_original);
 }
 
-/* ---------------------------------------------------------------- 3: the suggested languages of the device */
-static id (*suggested_original)(id, SEL);
-static os_unfair_lock suggested_lock = OS_UNFAIR_LOCK_INIT;
-static id suggested_kept;
-static int64_t suggested_at;
-static unsigned suggested_cached;
+/* ---------------------------------------------------------------- 3, 4 and 5: a kept object of UIKit */
+struct kept_object {
+	os_unfair_lock lock;
+	const char *what;      /* what the object is, for a line */
+	id object;             /* retained; NULL until UIKit answered once */
+	bool asking;           /* UIKit is being asked now */
+	int64_t at;            /* when UIKit answered */
+	unsigned cached;       /* answers given from the kept one */
+};
 
+/* UIKit is asked once; its object is given again for KEEP_MS. */
 static id
-suggested_hook(id self, SEL command)
+object_answer(struct kept_object *kept, id self, SEL command, id (*original)(id, SEL, id))
 {
 	const int64_t now = now_ms();
 	bool cached_report = false;
-	os_unfair_lock_lock(&suggested_lock);
-	if (suggested_kept && now - suggested_at < KEEP_MS) {
-		suggested_cached++;
-		cached_report = suggested_cached == CACHED_REPORT;
-		const id kept = suggested_kept;
-		os_unfair_lock_unlock(&suggested_lock);
+	os_unfair_lock_lock(&kept->lock);
+	if (kept->object && now - kept->at < KEEP_MS) {
+		kept->cached++;
+		cached_report = kept->cached == CACHED_REPORT;
+		const id object = kept->object;
+		os_unfair_lock_unlock(&kept->lock);
 		if (cached_report) {
-			(void)!emit_line(PREFIX "the suggested dictation languages were given %u times without asking UIKit",
-			    CACHED_REPORT);
+			(void)!emit_line(PREFIX "%s were given %u times without asking UIKit", kept->what, CACHED_REPORT);
 		}
-		return kept;
+		return object;
 	}
-	os_unfair_lock_unlock(&suggested_lock);
+	const bool first = kept->object == NULL;
+	/* being asked in another thread: the last object is given again meanwhile */
+	if (kept->asking) {
+		const id object = kept->object;
+		os_unfair_lock_unlock(&kept->lock);
+		return object;
+	}
+	kept->asking = true;
+	os_unfair_lock_unlock(&kept->lock);
 
-	const id answer = suggested_original(self, command);
-	os_unfair_lock_lock(&suggested_lock);
-	id old = suggested_kept;
-	suggested_kept = answer ? ((id (*)(id, SEL))objc_msgSend)(answer, sel_retain) : NULL;
-	const bool first = old == NULL;
-	suggested_at = now_ms();
-	os_unfair_lock_unlock(&suggested_lock);
-	if (old) {
-		((void (*)(id, SEL))objc_msgSend)(old, sel_release);
-	}
+	/* the third argument is passed as zero: the method of the dictionary takes its flag in it, and the two others
+	 * take nothing there */
+	const id answer = original(self, command, 0);
+	os_unfair_lock_lock(&kept->lock);
+	id old = kept->object;
+	kept->object = kept_reference(answer);
+	kept->at = now_ms();
+	kept->asking = false;
+	os_unfair_lock_unlock(&kept->lock);
+	drop_reference(old);
 	if (first) {
 		const unsigned count = answer ? (unsigned)((unsigned long (*)(id, SEL))objc_msgSend)(answer, sel_count) : 0;
-		(void)!emit_line(PREFIX "the device has %u suggested dictation languages: given again for %d ms without asking",
-		    count, KEEP_MS);
+		(void)!emit_line(PREFIX "the device has %u %s: given again for %d ms without asking", count, kept->what,
+		    KEEP_MS);
 	}
 	return answer;
 }
 
-/* ---------------------------------------------------------------- 4: the tells of a changed availability */
+static id (*suggested_original)(id, SEL, id);   /* a method of two arguments: the third is passed as zero */
+static struct kept_object suggested_keeper = { .what = "suggested dictation languages" };
+
+static id
+suggested_hook(id self, SEL command)
+{
+	return object_answer(&suggested_keeper, self, command, suggested_original);
+}
+
+static id (*languages_original)(id, SEL, id);
+static struct kept_object languages_keeper = { .what = "entries in the dictionary of enabled dictation languages" };
+
+static id
+languages_hook(id self, SEL command, BOOL flagged)
+{
+	/* Asked with the flag, UIKit is asked: only the dictionary that the round asks for again and again (without
+	 * it) is kept.  The flag is one byte to the caller: it is read as that, not as the whole register. */
+	if (flagged) {
+		return languages_original(self, command, (id)(uintptr_t)flagged);
+	}
+	return object_answer(&languages_keeper, self, command, languages_original);
+}
+
+static id (*sls_original)(id, SEL, id);
+static struct kept_object sls_keeper = { .what = "languages of active dictation for the speech listener" };
+
+static id
+sls_hook(id self, SEL command)
+{
+	return object_answer(&sls_keeper, self, command, sls_original);
+}
+
+/* ---------------------------------------------------------------- 6: the tells of a changed availability */
 static void (*availability_original)(id, SEL, id);
 static os_unfair_lock availability_lock = OS_UNFAIR_LOCK_INIT;
 static int64_t availability_last;
 static bool availability_had, availability_trailing;
-static unsigned availability_dropped;
+static unsigned availability_dropped, availability_forwarded;
 
 struct later {
 	id self, connection;
@@ -292,31 +363,51 @@ availability_deliver(void *pointer)
 {
 	struct later later = *(struct later *)pointer;
 	free(pointer);
-	/* the command is passed on as it came: the hook is reached through the original from here */
+	/* the tell that was held back: it goes through as it came, and is counted and reported like the others */
+	os_unfair_lock_lock(&availability_lock);
+	availability_trailing = false;
+	availability_forwarded++;
+	const unsigned forwarded = availability_forwarded;
+	const unsigned dropped = availability_dropped;
+	availability_last = now_ms();
+	os_unfair_lock_unlock(&availability_lock);
+	if (forwarded <= TELLS) {
+		(void)!emit_line(PREFIX "tell %u of a changed dictation availability reaches UIKit (%u dropped before it)",
+		    forwarded, dropped);
+	}
 	availability_original(later.self, later.command, later.connection);
-	((void (*)(id, SEL))objc_msgSend)(later.self, sel_release);
-	((void (*)(id, SEL))objc_msgSend)(later.connection, sel_release);
+	drop_reference(later.self);
+	drop_reference(later.connection);
 }
 
 static void
 availability_hook(id self, SEL command, id connection)
 {
-	const int64_t since = availability_had ? now_ms() - availability_last : GAP_MS;
+	const int64_t now = now_ms();
+	const int64_t since = availability_had ? now - availability_last : GAP_MS;
 	bool tell = since >= GAP_MS, schedule = false;
+	unsigned forwarded = 0, dropped = 0;
 	os_unfair_lock_lock(&availability_lock);
 	if (tell) {
 		availability_had = true;
-		availability_last = now_ms();
+		availability_last = now;
+		availability_forwarded++;
+		forwarded = availability_forwarded;
+		dropped = availability_dropped;
 	} else {
 		availability_dropped++;
+		dropped = availability_dropped;
 		if (!availability_trailing) {
 			availability_trailing = true;
 			schedule = true;
 		}
 	}
-	const unsigned dropped = availability_dropped;
 	os_unfair_lock_unlock(&availability_lock);
 	if (tell) {
+		if (forwarded <= TELLS) {
+			(void)!emit_line(PREFIX "tell %u of a changed dictation availability reaches UIKit (%u dropped before it)",
+			    forwarded, dropped);
+		}
 		availability_original(self, command, connection);
 		return;
 	}
@@ -334,8 +425,8 @@ availability_hook(id self, SEL command, id connection)
 		os_unfair_lock_unlock(&availability_lock);
 		return;
 	}
-	later->self = ((id (*)(id, SEL))objc_msgSend)(self, sel_retain);
-	later->connection = connection ? ((id (*)(id, SEL))objc_msgSend)(connection, sel_retain) : NULL;
+	later->self = kept_reference(self);
+	later->connection = kept_reference(connection);
 	later->command = command;
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, GAP_MS * NSEC_PER_MSEC), dispatch_get_main_queue(), later,
 	    availability_deliver);
@@ -379,19 +470,26 @@ dictation_start(void)
 
 	enabled_keeper.lock = OS_UNFAIR_LOCK_INIT;
 	available_keeper.lock = OS_UNFAIR_LOCK_INIT;
+	suggested_keeper.lock = OS_UNFAIR_LOCK_INIT;
+	languages_keeper.lock = OS_UNFAIR_LOCK_INIT;
+	sls_keeper.lock = OS_UNFAIR_LOCK_INIT;
 
 	unsigned hooked = 0;
 	hooked += hook_instance("UIKeyboardInputModeController", "isDictationLanguageEnabled:", (IMP)enabled_hook,
 	    (IMP *)&enabled_original);
 	hooked += hook_instance("UIDictationConnection", "dictationIsAvailableForLanguage:", (IMP)available_hook,
 	    (IMP *)&available_original);
-	hooked += hook_class("UIKeyboardInputModeController", "suggestedDictationLanguagesForDeviceLanguage",
+	/* a method of the instance (v255 looked for it on the class and found nothing) */
+	hooked += hook_instance("UIKeyboardInputModeController", "suggestedDictationLanguagesForDeviceLanguage",
 	    (IMP)suggested_hook, (IMP *)&suggested_original);
+	hooked += hook_instance("UIKeyboardInputModeController", "updateEnabledDictationLanguages:", (IMP)languages_hook,
+	    (IMP *)&languages_original);
+	hooked += hook_class("UIDictationController", "activeSLSDictationLanguages", (IMP)sls_hook, (IMP *)&sls_original);
 	hooked += hook_instance("UIDictationConnection", "dictationConnnectionDidChangeAvailability:",
 	    (IMP)availability_hook, (IMP *)&availability_original);
 	const char *name = getprogname();
 	if (hooked) {
-		(void)!emit_line(PREFIX "in %s pid %d: %u of 4 hooks are in place in UIKit (the answers about the "
+		(void)!emit_line(PREFIX "in %s pid %d: %u of 6 hooks are in place in UIKit (the answers about the "
 		    "dictation language are kept %d ms; tells of a changed availability follow one a second)", name ? name : "?",
 		    (int)getpid(), hooked, KEEP_MS);
 	}

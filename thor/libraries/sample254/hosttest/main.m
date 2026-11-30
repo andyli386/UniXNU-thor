@@ -1,5 +1,5 @@
-/* Host test of the library of v254 (this Mac).  A thread named pong.burn runs a chain of three calls down to a
-   loop for nine seconds; another thread posts the notification pong.storm as fast as it can from pong_post_site
+/* Host test of the library (this Mac; written for v254, re-timed for v256).  A thread named pong.burn runs a chain of
+   three calls down to a loop for thirteen seconds; another thread posts the notification pong.storm as fast as it can from pong_post_site
    meanwhile; short-lived threads come and go; the main thread runs the main queue, as an application's does.
 
    The library reads the place of the keyboard through classes named UIApplication and UIScreen with windows and
@@ -16,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BURN_MS 9000
+#define BURN_MS 13000
 
 __attribute__((noinline)) void pong_burn_leaf(volatile unsigned *counter);
 __attribute__((noinline)) void pong_burn_three(volatile unsigned *counter);
@@ -205,7 +205,8 @@ pong_view(Class class, double x, double y, double width, double height)
 static PongWindow *pong_keyboard, *pong_app_window;
 static PongView *pong_keys, *pong_key;
 
-/* On the main thread, three seconds in: the keyboard's window with its views. */
+/* On the main thread, five seconds in: the keyboard's window with its views (the library's first look at the keyboard
+   waits for the sixth second). */
 static void
 pong_keyboard_up(void *unused)
 {
@@ -227,7 +228,7 @@ pong_keyboard_up(void *unused)
 	pong_application.windows = [pong_application.windows arrayByAddingObject:pong_keyboard];
 }
 
-/* On the main thread, five seconds in: the keyboard view stands at the left edge. */
+/* On the main thread, seven seconds in: the keyboard view stands at the left edge. */
 static void
 pong_keyboard_moved(void *unused)
 {
@@ -236,7 +237,7 @@ pong_keyboard_moved(void *unused)
 	pong_keys.frame = pong_rect(0, 0, 480, 246);
 }
 
-/* On the main thread, seven seconds in: the keyboard's window goes away. */
+/* On the main thread, nine seconds in: the keyboard's window goes away. */
 static void
 pong_keyboard_down(void *unused)
 {
@@ -301,7 +302,7 @@ director(void *argument)
 	const long long start = milliseconds();
 	(void)argument;
 	void (*steps[3])(void *) = { pong_keyboard_up, pong_keyboard_moved, pong_keyboard_down };
-	const long long at[3] = { 3000, 5000, 7000 };
+	const long long at[3] = { 5000, 7000, 9000 };
 	for (unsigned i = 0; i < 3; ++i) {
 		while (milliseconds() < start + at[i]) {
 			usleep(10000);

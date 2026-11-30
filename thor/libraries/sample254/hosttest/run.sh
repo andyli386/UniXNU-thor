@@ -50,14 +50,14 @@ test "$(grep '^Pong Sample: v254:   thread 1: id [0-9]* name=pong.burn ' "$fixed
 grep -q '^Pong Sample: v254: notice: "pong\.storm" posted \([1-9][0-9][0-9]\|[0-9]\{4,\}\) times in the last second (report [1-8] of at most 8 for this name); all names together: [0-9]* posts in the last second; posted from: hostsample+0x[0-9a-f]*!pong_post_site+0x[0-9a-f]*$' "$fixed"
 test "$(grep -c '^Pong Sample: v254: notice: "' "$fixed")" -le 60
 
-# the keyboard: four reports (none, up, moved, gone), each line as the stand-ins' rectangles say, in points of the
-# screen; nothing is said again while nothing changed
+# the keyboard: the look begins with the sixth second and says so before it touches UIKit; three reports (up, moved,
+# gone), each line as the stand-ins' rectangles say, in points of the screen; nothing is said again while nothing changed
 head='screen {{0.000,0.000},{480.000,1066.667}} at 3.0000; native {{0.000,0.000},{1440.000,3200.000}} at 3.0000; safe {0.0,0.0,0.0,0.0}'
-has 'Pong Sample: v254: keys: report 1 at t=…ms: '"$head"'; 1 windows: PongAppWindow{{0.000,0.000},{480.000,1066.667}}'
+grep -q '^Pong Sample: v254: keys: the first look begins at t=[0-9]*ms$' "$fixed"
+has 'Pong Sample: v254: keys: report 1 at t=…ms: '"$head"'; 2 windows: PongAppWindow{{0.000,0.000},{480.000,1066.667}} *UIRemoteKeyboardWindow{{0.000,820.667},{480.000,246.000}}'
 has 'Pong Sample: v254: keys: report 2 at t=…ms: '"$head"'; 2 windows: PongAppWindow{{0.000,0.000},{480.000,1066.667}} *UIRemoteKeyboardWindow{{0.000,820.667},{480.000,246.000}}'
-has 'Pong Sample: v254: keys: report 3 at t=…ms: '"$head"'; 2 windows: PongAppWindow{{0.000,0.000},{480.000,1066.667}} *UIRemoteKeyboardWindow{{0.000,820.667},{480.000,246.000}}'
-has 'Pong Sample: v254: keys: report 4 at t=…ms: '"$head"'; 1 windows: PongAppWindow{{0.000,0.000},{480.000,1066.667}}'
-test "$(grep -c '^Pong Sample: v254: keys: report [0-9]* at t=' "$fixed")" = 4
+has 'Pong Sample: v254: keys: report 3 at t=…ms: '"$head"'; 1 windows: PongAppWindow{{0.000,0.000},{480.000,1066.667}}'
+test "$(grep -c '^Pong Sample: v254: keys: report [0-9]* at t=' "$fixed")" = 3
 window='Pong Sample: v254: keys:   window 0 UIRemoteKeyboardWindow {{0.000,820.667},{480.000,246.000}} level 1000000 hidden 0 safe {0.0,0.0,0.0,0.0}; root PongHostRoot'
 has 'Pong Sample: v254: keys:   no window of the keyboard is in this process now'
 test "$(count "$window")" = 2
@@ -74,5 +74,5 @@ test "$(grep -c '^Pong Sample: v254: keys: .*no more reports' "$fixed")" = 0
 # no line is longer than the channel takes, and every line carries the prefix
 test "$(awk '{ if (length($0) > 1000) bad++ } END { print bad + 0 }' "$work/err")" = 0
 test "$(grep -vc '^Pong Sample: v254: ' "$work/err")" = 0
-echo "== hostsample: exit status 0; the burning thread was the busiest in at least four seconds, with its stack named by each frame's place in its image; the storm of pong.storm was reported with its count and the place it is posted from; the keyboard's window and views were reported as the stand-ins place them, four times"
+echo "== hostsample: exit status 0; the burning thread was the busiest in at least four seconds, with its stack named by each frame's place in its image; the storm of pong.storm was reported with its count and the place it is posted from; the keyboard's window and views were reported as the stand-ins place them, three times, after the line that says the look begins"
 echo "host test of the library of v254 passed"

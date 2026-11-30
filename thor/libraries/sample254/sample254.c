@@ -29,6 +29,11 @@
  * Limits: at most 2000 lines a process in one boot (all three together); the kernel takes the lines under their own
  * prefix and budget (PONG SAMPLE <process>[pid]: Pong Sample: v254: ...).
  *
+ * Rebuilt for v256 (the file keeps its name): a thread seen for the first time is counted with nothing for that look
+ * (before, its whole life was counted as the last second, so the first sample of a process said 2858 ms); the first
+ * look at the keyboard waits for the sixth second and says before it touches UIKit that it begins (in v254 and v255
+ * Notes and Settings died at their fourth second, by WebKit's own fault, before any look had run).
+ *
  * Needs libSystem and libobjc only (UIKit is talked to through the Objective-C runtime).  Host test: hosttest/run.sh
  * (compiled with PONG_SAMPLE_HOSTTEST: the lines go to the error output, the first three seconds are looked at, and
  * the two reports are on whatever the process is; the test has stand-ins of UIApplication, UIScreen and the views).
@@ -78,6 +83,8 @@
 #define NOTICE_LINES 60         /* notice lines a process may report */
 #define NOTICE_NAME 96          /* letters of a name that are printed */
 
+#define KEYS_FIRST 6            /* the look of the sampler the first look at the keyboard waits for (six seconds in: */
+                             /* the launch of an application is over, and a death at the fourth second is not the look's) */
 #define KEYS_EVERY 2            /* looks of the sampler between two looks at the keyboard */
 #define KEYS_REPORTS 24         /* reports a process may make */
 #define KEYS_WINDOWS 8          /* windows named in the head line */
@@ -330,7 +337,9 @@ tick(unsigned number)
 		}
 		int64_t used = 0;
 		if (slot) {
-			used = (user + system) - (slot->user_ms + slot->system_ms);
+			/* a thread seen for the first time has used nothing since the last look (v256: its whole life was counted */
+			/* before, so the first sample of a process said 2858 ms "in the last second") */
+			used = fresh ? 0 : (user + system) - (slot->user_ms + slot->system_ms);
 			if (used < 0) {
 				used = 0;
 			}
@@ -750,6 +759,7 @@ keys_window(struct text *text, id window, unsigned index)
 static bool keys_on;
 static int keys_pending;        /* a look is on its way to the main thread */
 static unsigned keys_reports;
+static bool keys_begun;      /* the line that says the look begins was reported */
 static char *keys_last;         /* the last report: nothing is said again while it is the same */
 
 /* On the main thread: the screen, the windows, and the keyboard's windows in detail. */
@@ -758,6 +768,11 @@ keys_look(void *unused)
 {
 	(void)unused;
 	__atomic_store_n(&keys_pending, 0, __ATOMIC_RELAXED);
+	if (!keys_begun) {
+		/* said before UIKit is touched: a process that dies right after this line died in the look */
+		keys_begun = true;
+		(void)!emit_line(SAMPLE_PREFIX "keys: the first look begins at t=%llums", (unsigned long long)(now_ms() - started_ms));
+	}
 	id pool = objc_autoreleasePoolPush();
 
 	const Class application_class = objc_getClass("UIApplication");
@@ -816,22 +831,22 @@ keys_look(void *unused)
 		if (keys_reports < KEYS_REPORTS) {
 			keys_reports++;
 			/* the first line (the screen and the windows) says the report and the time; every other line
-			 * goes to the kernel on its own */
-			char *next = text.data;
-			char *end = strchr(next, '\n');
-			if (end) {
-				*end = 0;
-			}
-			(void)!emit_line(SAMPLE_PREFIX "keys: report %u at t=%llums: %s", keys_reports,
-			    (unsigned long long)(now_ms() - started_ms), next);
-			next = end ? end + 1 : NULL;
-			while (next && *next) {
-				end = strchr(next, '\n');
-				if (end) {
-					*end = 0;
+			 * goes to the kernel on its own; the text is not changed (it is kept to tell whether the next
+			 * look found the same) */
+			const char *next = text.data;
+			const char *end = text.data + text.length;
+			bool first = true;
+			while (next < end) {
+				const char *stop = memchr(next, '\n', (size_t)(end - next));
+				const int length = stop ? (int)(stop - next) : (int)(end - next);
+				if (first) {
+					(void)!emit_line(SAMPLE_PREFIX "keys: report %u at t=%llums: %.*s", keys_reports,
+					    (unsigned long long)(now_ms() - started_ms), length, next);
+				} else {
+					(void)!emit_line(SAMPLE_PREFIX "keys:   %.*s", length, next);
 				}
-				(void)!emit_line(SAMPLE_PREFIX "keys:   %s", next);
-				next = end ? end + 1 : NULL;
+				first = false;
+				next = stop ? stop + 1 : end;
 			}
 		} else if (keys_reports == KEYS_REPORTS) {
 			keys_reports++;
@@ -861,7 +876,8 @@ sampler(void *unused)
 		}
 		tick(ticks);
 		notice_report(ticks);
-		if (keys_on && ticks % KEYS_EVERY == 0 && !__atomic_load_n(&keys_pending, __ATOMIC_RELAXED)) {
+		if (keys_on && ticks >= KEYS_FIRST && ticks % KEYS_EVERY == 0 &&
+		    !__atomic_load_n(&keys_pending, __ATOMIC_RELAXED)) {
 			__atomic_store_n(&keys_pending, 1, __ATOMIC_RELAXED);
 			dispatch_async_f(dispatch_get_main_queue(), NULL, keys_look);
 		}

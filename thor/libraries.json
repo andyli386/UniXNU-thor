@@ -64,13 +64,13 @@
       "note": "the display library of v253 in backboardd: it removes the canvas override of IOMobileFramebuffer (canvas_width and canvas_height in com.apple.iokit.IOMobileGraphicsFamily, 1206x2622 on the phone's data volume since before v249) through CFPreferences, or sets it to the height /chosen thor-display-canvas names (staged as /private/var/pong/thor-display-canvas), and reports the display the window server is given; v246's hook of -[CADisplay bounds] is kept (thor/libraries/display is the source of the library of v246 to v252)"
     },
     "libpong-sample-v254.dylib": {
-      "sha256": "fc09e9348a081b6ca53dc16b1d3c860f39f522c9e611c2b4c676285ab38e509e",
-      "uuid": "E63D4B95-3877-300D-97F0-D3B699C29F9C",
-      "bytes": 89376,
+      "sha256": "228ce17fb71e437ee6869141e2989d13145678c75f4dad30e0c611a4df8c2488",
+      "uuid": "03B49370-4A7C-33F4-8C27-897A1A95C3C1",
+      "bytes": 89392,
       "script": "prepare/sample254/build-sample254.sh",
       "variable": "THOR_SAMPLE_RUNTIME",
       "host_test": "prepare/sample254/hosttest/run.sh",
-      "note": "the thread sampler of v254 in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: once a second what every thread used; a second with 200 ms or more has the stacks of its four busiest threads reported under PONG SAMPLE lines, every frame by its place in its image; in MobileNotes, Preferences and Freeform the names posted to NSNotificationCenter in a storm are reported with the places the posts come from; in kbd, MobileNotes, Preferences and Freeform the window and the views of the keyboard are reported by class and rectangle"
+      "note": "the thread sampler of v254 in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: once a second what every thread used; a second with 200 ms or more has the stacks of its four busiest threads reported under PONG SAMPLE lines, every frame by its place in its image; in MobileNotes, Preferences and Freeform the names posted to NSNotificationCenter in a storm are reported with the places the posts come from; in kbd, MobileNotes, Preferences and Freeform the window and the views of the keyboard are reported by class and rectangle; rebuilt for v256: a thread seen for the first time counts with nothing for that look (before, its whole life was the first sample's 'last second'), the first look at the keyboard waits for the sixth second and says so before it touches UIKit, and the report leaves the kept text whole (it was cut into lines before it was kept, so every look reported)"
     },
     "libpong-logcap-v247.dylib": {
       "sha256": "153a26a519facd7b2e9c12a10d82ec9f671609cf165860387c11eb5586f109eb",
@@ -82,13 +82,13 @@
       "note": "the log capture library; the build of v251 (2026-11-29) keeps the name: InputUI, WeatherPoster, MercuryPosterExtension and LegacyPoster added and kbd's limit raised to 3000 lines (the kernel's macros name v247)"
     },
     "libpong-dictation-v255.dylib": {
-      "sha256": "beeab872043f0598d8b2bc51765fa01085a483816c54f270b11e53c74da3c4c4",
-      "uuid": "133EF497-F12C-36A4-B278-F04325C55B79",
-      "bytes": 86784,
+      "sha256": "3a0fe6731770853f7f78524b66f4a9935ccdf28b6e248d587a627265c24b3f1c",
+      "uuid": "B0C6418B-56D6-3B71-83AD-D03464D877B3",
+      "bytes": 86944,
       "script": "prepare/dictation255/build-dictation255.sh",
       "variable": "THOR_DICTATION_RUNTIME",
       "host_test": "prepare/dictation255/hosttest/run.sh",
-      "note": "the dictation guard of v255 in SpringBoard and in every application (the executable under /Applications or in an application's container; not after a process's twelfth start): in UIKit the answers about the dictation language are kept 30 s (isDictationLanguageEnabled:, dictationIsAvailableForLanguage:, suggestedDictationLanguagesForDeviceLanguage) and tells of a changed availability follow one a second, so the round AssistantServices -> UIKit -> AssistantServices that took the main thread of every application (and of the keyboard since v252) ends"
+      "note": "the dictation guard (v255, rebuilt for v256) in SpringBoard and in every application (the executable under /Applications or in an application's container; not after a process's twelfth start): six hooks in UIKit end the round between AssistantServices and UIKit about the dictation language that took the main thread of every application some time after the boot and of every application with the keyboard since v252 (no language code is saved in com.apple.assistant.support, so AssistantServices computed a fallback with ICU at every question and each update made it tell UIKit again that the availability had changed): the answers of UIKit to isDictationLanguageEnabled:, dictationIsAvailableForLanguage:, suggestedDictationLanguagesForDeviceLanguage (an instance method), updateEnabledDictationLanguages: (without the argument) and activeSLSDictationLanguages are given again for 30 s without asking, and tells of a changed availability follow one a second, each of them reported; the first answers are reported under PONG DICTATION lines (at most 80 a process)"
     }
   }
 }

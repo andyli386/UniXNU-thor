@@ -347,6 +347,27 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   of the two classes of UIKit, the kernel strings against the built kernel and the parent's (75 carried, 5 new), every
   check of `package.py`, the loader test, the flash script in its 16 stand-in situations. It has not run on the phone
   at the time of writing.
+- v255 on the phone (installed at 13:30, log of 13:41): no panic; the patch verified; the guard armed in twelve
+  processes with **three of its four hooks** (`suggestedDictationLanguagesForDeviceLanguage` was looked for on the
+  class: it is a method of the instance); in SpringBoard, Photos and Reminders the questions of UIKit came (all
+  answered no) and a second tell came 3 to 4 ms after the last and was held back; the user could type letters again
+  but not switch the keyboard to its numbers. Notes and Settings still died four seconds after their launch, while the
+  main thread was idle and no question of dictation had come. **The cause is another one: CrashReporter's report of
+  Settings (EXC_GUARD, namespace WEBKIT) shows the main thread in `-[PSWebContainerView init]` (the About pane Settings
+  opens on again) → UIKit's `WebKitInitialize` → `+[WebView initialize]` of WebKitLegacy, which calls
+  `os_fault_with_payload(31, 0, "WebView initialized")` when `os_variant_has_internal_dont_use("com.apple.WebKit")`
+  answers yes in an application: WebKit's ban of the legacy WebView on an internal install. This port is taken for
+  one.** In v253's first boot Settings lived because that pane was not shown; Safari and the App Store make no legacy
+  WebView and lived in every boot.
+- v256 (`images/v256-unified/`, sha256 `f128a461…`, kernel UUID `C28ACF5E-…`, checkpoint `thor-v256`, tree
+  `ad71f5c8`): the kernel does not raise that one fault (`bsd/kern/kern_exit.c`: namespace WEBKIT, code 0, that text;
+  `THOR OS FAULT V256: … is not raised` says when it comes) and WebKit goes on with its ordinary initialisation; the
+  guard (`libpong-dictation-v255.dylib`, rebuilt) has six hooks (the dictionary of enabled languages and the speech
+  listener's languages kept too) and reports every tell that reaches UIKit; the sampler (`libpong-sample-v254.dylib`,
+  rebuilt) counts a fresh thread with nothing, looks at the keyboard from the sixth second after a line that says the
+  look begins, and keeps its text whole. Verified on the Mac: both host tests, the kernel strings against the built
+  kernel and the parent's (80 carried, 2 new), every check of `package.py`, the loader test, the flash script in its
+  16 stand-in situations. Installed at 14:33; nothing of it observed on the phone at the time of writing.
 
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
