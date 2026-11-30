@@ -139,8 +139,8 @@ if logcap_runtime:
     magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
     if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
         raise ValueError('The log capture library requires a thin arm64 MH_DYLIB')
-    text += '#define THOR_LOGCAP_V247_STAGE_PATH "/private/var/pong/libpong-logcap-v247.dylib"\n'
-    text += c_array('thor_logcap_v247_payload', payload)
+    text += '#define THOR_LOGCAP_V264_STAGE_PATH "/private/var/pong/libpong-logcap-v264.dylib"\n'
+    text += c_array('thor_logcap_v264_payload', payload)
 display_runtime = os.environ.get('THOR_DISPLAY_RUNTIME')
 if display_runtime:
     with Path(display_runtime).open('rb') as display_file:

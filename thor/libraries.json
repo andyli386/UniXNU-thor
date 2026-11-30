@@ -63,14 +63,14 @@
       "host_test": "prepare/display253/hosttest/run.sh",
       "note": "the display library of v253 in backboardd: it removes the canvas override of IOMobileFramebuffer (canvas_width and canvas_height in com.apple.iokit.IOMobileGraphicsFamily, 1206x2622 on the phone's data volume since before v249) through CFPreferences, or sets it to the height /chosen thor-display-canvas names (staged as /private/var/pong/thor-display-canvas), and reports the display the window server is given; v246's hook of -[CADisplay bounds] is kept (thor/libraries/display is the source of the library of v246 to v252)"
     },
-    "libpong-logcap-v247.dylib": {
-      "sha256": "153a26a519facd7b2e9c12a10d82ec9f671609cf165860387c11eb5586f109eb",
-      "uuid": "61E51216-A24B-3A49-BADD-B75BFC1913E5",
-      "bytes": 87632,
-      "script": "prepare/logcap/build-logcap247.sh",
+    "libpong-logcap-v264.dylib": {
+      "sha256": "cefd546c9859615492221a6e12fa108425e2924a00e41a23ffc2fb6d47e4871c",
+      "uuid": "FAE56D34-651C-3D31-A08C-5266509B2B83",
+      "bytes": 87696,
+      "script": "prepare/logcap/build-logcap264.sh",
       "variable": "THOR_LOGCAP_RUNTIME",
-      "host_test": "prepare/logcap/hosttest/run247.sh",
-      "note": "the log capture library; the build of v251 (2026-11-29) keeps the name: InputUI, WeatherPoster, MercuryPosterExtension and LegacyPoster added and kbd's limit raised to 3000 lines (the kernel's macros name v247)"
+      "host_test": "prepare/logcap/hosttest/run264.sh",
+      "note": "the log capture library of v264 (the file of v247 for every process but the desktop): SpringBoard in stability mode (its last 40 lines are told when it dies, with the signal, the registers and the frames; at most 80 lines with a word of stability are passed on at once; its os_log is mirrored for 1800 s instead of 240), the other processes with the policy of v251 (InputUI, WeatherPoster, MercuryPosterExtension and LegacyPoster added and kbd's limit raised to 3000 lines); the kernel's macros name v264; the prefix of the lines passed on stays 'Pong Probe: log v247 '"
     },
     "libpong-dictation-v255.dylib": {
       "sha256": "3a0fe6731770853f7f78524b66f4a9935ccdf28b6e248d587a627265c24b3f1c",
