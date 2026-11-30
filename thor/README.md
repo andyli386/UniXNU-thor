@@ -132,17 +132,18 @@ is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the can
 (1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
 screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
 
-The thread sampler `libpong-sample-v254.dylib` (`thor/libraries/sample254`; v253's was `libpong-sample-v253.dylib`,
-`thor/libraries/sample253`) is in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and
-BackgroundShortcutRunner: `PONG SAMPLE` lines say which threads of a process used the processor time of a second
-(200 ms or more) and what their stacks are. Since v254 every frame is named by its place in its image
+The thread sampler `libpong-sample-v257.dylib` (`thor/libraries/sample257`; v254's was `libpong-sample-v254.dylib`,
+`thor/libraries/sample254`) is in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI,
+BackgroundShortcutRunner and Reminders: `PONG SAMPLE` lines say which threads of a process used the processor time of
+a second (200 ms or more) and what their stacks are. Since v254 every frame is named by its place in its image
 (`UIKitCore+0x1234abcd`), which is the same whatever address the shared cache is loaded at, with dladdr's name after
 it when it has one that is not `<redacted>`: the lines of v253 said `UIKitCore!<redacted>+0x38`, and no table on this
 Mac holds the address of a stripped symbol, so the functions could not be found. In Notes, Settings and Freeform the
-names posted to `NSNotificationCenter` are counted (`Pong Sample: v254: notice: "<name>" posted N times in the last
-second …; posted from: Image+0x…`), and in kbd, Notes, Settings and Freeform the screen and the window and views of
-the keyboard are reported by class and rectangle in points of the screen when they change (`Pong Sample: v254: keys:
-report N at t=…ms: screen …`).
+names posted to `NSNotificationCenter` are counted (`Pong Sample: v257: notice: "<name>" posted N times in the last
+second …; posted from: Image+0x…`). In Reminders and Freeform the views of the keyboard are read after UIKit's own
+work and reported when they change (`Pong Sample: v257: keys: report N at t=…ms: after …: v <Class> {{x,y},{w,h}}
+{{x,y},{w,h}}`, in points of the view above). The look of v254 at the keyboard (which asked UIKit for the application,
+its windows and the screen) killed every process in which it began; it is gone since v257.
 
 **When a sampled frame is to be found in the cache, read the image's base from `images.txt` of the cache and
 disassemble at base + place** (the slide of the boot does not matter): that is what v254's lines are for.
@@ -352,13 +353,12 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   class: it is a method of the instance); in SpringBoard, Photos and Reminders the questions of UIKit came (all
   answered no) and a second tell came 3 to 4 ms after the last and was held back; the user could type letters again
   but not switch the keyboard to its numbers. Notes and Settings still died four seconds after their launch, while the
-  main thread was idle and no question of dictation had come. **The cause is another one: CrashReporter's report of
-  Settings (EXC_GUARD, namespace WEBKIT) shows the main thread in `-[PSWebContainerView init]` (the About pane Settings
-  opens on again) → UIKit's `WebKitInitialize` → `+[WebView initialize]` of WebKitLegacy, which calls
+  main thread was idle and no question of dictation had come. A report of CrashReporter for Settings 492 (EXC_GUARD,
+  namespace WEBKIT) shows the main thread in `-[PSWebContainerView init]` (the About pane Settings opens on again) →
+  UIKit's `WebKitInitialize` → `+[WebView initialize]` of WebKitLegacy, which calls
   `os_fault_with_payload(31, 0, "WebView initialized")` when `os_variant_has_internal_dont_use("com.apple.WebKit")`
-  answers yes in an application: WebKit's ban of the legacy WebView on an internal install. This port is taken for
-  one.** In v253's first boot Settings lived because that pane was not shown; Safari and the App Store make no legacy
-  WebView and lived in every boot.
+  answers yes in an application: WebKit's ban of the legacy WebView on an internal install, and this port is taken
+  for one. **v256 took this fault for the cause of the deaths; that was wrong (see v256 on the phone below).**
 - v256 (`images/v256-unified/`, sha256 `f128a461…`, kernel UUID `C28ACF5E-…`, checkpoint `thor-v256`, tree
   `ad71f5c8`): the kernel does not raise that one fault (`bsd/kern/kern_exit.c`: namespace WEBKIT, code 0, that text;
   `THOR OS FAULT V256: … is not raised` says when it comes) and WebKit goes on with its ordinary initialisation; the
@@ -367,12 +367,38 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   rebuilt) counts a fresh thread with nothing, looks at the keyboard from the sixth second after a line that says the
   look begins, and keeps its text whole. Verified on the Mac: both host tests, the kernel strings against the built
   kernel and the parent's (80 carried, 2 new), every check of `package.py`, the loader test, the flash script in its
-  16 stand-in situations. Installed at 14:33; nothing of it observed on the phone at the time of writing.
+  16 stand-in situations. Installed at 14:33.
+- v256 on the phone (log of 16:03): no panic; the patch verified (103 already new); the guard with 6 of 6 hooks in
+  every process; its tells are event-driven (four in Reminders around the appearance and the switching of the
+  keyboard), not a stream; `THOR OS FAULT V256` never came, and no death waited for it. **The cause of the crash of
+  Notes and Settings since v254 is the sampler's look at the keyboard: the library of v254 asked UIKit, on the main
+  thread, for the application, its windows and the screen, and every process in which it began was dead one to ten
+  milliseconds later by a signal 6 (an abort: the exit reason is namespace 2 code 6), without a report.** In the log of
+  v256 every death of Preferences (nine times) and MobileNotes (once) came right after its line `keys: the first look
+  begins at t=…ms`; in v254 and v255 the look ran at the fourth second and both died at 4.0 to 5.4 s after their
+  launch each time they were given the sampler (22 deaths in the three logs); the look never completed in any process;
+  with the sampler of v253, which had no look, both lived. A user fault (`os_fault_with_payload`) is not fatal in this
+  kernel: it goes to the crash reporter for a backtrace only and the call returns, so the change of v256 only spares
+  that report (its comment is corrected in v257). Which of the look's questions ends in the abort is not known.
+- v257 (`images/v257-unified/`, sha256 `fb15c315…`, kernel UUID `6E4ADE08-…`, checkpoint `thor-v257`, tree
+  `19e9df8b`): the look is gone. The sampler is `libpong-sample-v257.dylib` (`thor/libraries/sample257`): the thread
+  sampler and the notification counter as before; in Reminders and Freeform only, four methods of the keyboard's own
+  views are wrapped (`setFrame:` and `layoutSubviews` of `UIInputSetHostView`, `setFrame:` of
+  `UIRemoteKeyboardWindow`, `layoutSubviews` of `UIKeyboardViewControllerView`) and a quarter of a second after UIKit's
+  last change the view and the views below it are read (frame, bounds, the views below: nothing is asked of UIKit
+  otherwise) and reported when they changed, at most 10 reports, with one line before the first read (`PONG SAMPLE
+  <process>[pid]: Pong Sample: v257: keys: report N at t=…ms: after …: v <Class> {{x,y},{w,h}} {{x,y},{w,h}}`, then
+  `keys:   v.<i>.<j> <Class> …`). The kernel names the library v257 in its three places of `bsd/kern/kern_exec.c` and
+  gives it to Reminders too; the dictation guard is v256's. Verified on the Mac: the sampler's host test (three reports
+  as the stand-ins place the views, none while nothing changed; a program without the classes has nothing wrapped), the
+  kernel strings against the built kernel and the parent's (79 carried, 4 new, 3 gone), every check of `package.py`,
+  the loader test (APPLIED, rc=0), the flash script in its 16 stand-in situations. Nothing of it observed on the
+  phone at the time of writing.
 
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
-terminators before it. The first sample of a process counts each thread's time since its start (a fresh thread is
-counted with its whole life): read the later samples for a rate.
+terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
+sample of a process says less than the later ones: read those for a rate.
 
 ## Not here yet
 

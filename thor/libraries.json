@@ -63,14 +63,14 @@
       "host_test": "prepare/display253/hosttest/run.sh",
       "note": "the display library of v253 in backboardd: it removes the canvas override of IOMobileFramebuffer (canvas_width and canvas_height in com.apple.iokit.IOMobileGraphicsFamily, 1206x2622 on the phone's data volume since before v249) through CFPreferences, or sets it to the height /chosen thor-display-canvas names (staged as /private/var/pong/thor-display-canvas), and reports the display the window server is given; v246's hook of -[CADisplay bounds] is kept (thor/libraries/display is the source of the library of v246 to v252)"
     },
-    "libpong-sample-v254.dylib": {
-      "sha256": "228ce17fb71e437ee6869141e2989d13145678c75f4dad30e0c611a4df8c2488",
-      "uuid": "03B49370-4A7C-33F4-8C27-897A1A95C3C1",
-      "bytes": 89392,
-      "script": "prepare/sample254/build-sample254.sh",
+    "libpong-sample-v257.dylib": {
+      "sha256": "8e3fd69a04d664695a94916ef954a5ae37978c4c7694e8d9758b1b59389f1752",
+      "uuid": "5D44CF84-370E-30D6-9D41-6A4638510DA0",
+      "bytes": 89856,
+      "script": "prepare/sample257/build-sample257.sh",
       "variable": "THOR_SAMPLE_RUNTIME",
-      "host_test": "prepare/sample254/hosttest/run.sh",
-      "note": "the thread sampler of v254 in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI and BackgroundShortcutRunner: once a second what every thread used; a second with 200 ms or more has the stacks of its four busiest threads reported under PONG SAMPLE lines, every frame by its place in its image; in MobileNotes, Preferences and Freeform the names posted to NSNotificationCenter in a storm are reported with the places the posts come from; in kbd, MobileNotes, Preferences and Freeform the window and the views of the keyboard are reported by class and rectangle; rebuilt for v256: a thread seen for the first time counts with nothing for that look (before, its whole life was the first sample's 'last second'), the first look at the keyboard waits for the sixth second and says so before it touches UIKit, and the report leaves the kept text whole (it was cut into lines before it was kept, so every look reported)"
+      "host_test": "prepare/sample257/hosttest/run.sh",
+      "note": "the thread sampler of v257 in backboardd, SpringBoard, kbd, Preferences, MobileNotes, Freeform, InputUI, BackgroundShortcutRunner and Reminders: once a second what every thread used; a second with 200 ms or more has the stacks of its four busiest threads reported under PONG SAMPLE lines, every frame by its place in its image; in MobileNotes, Preferences and Freeform the names posted to NSNotificationCenter in a storm are reported with the places the posts come from.  The look of v254 at the keyboard (which asked UIKit for the application, its windows and the screen) is gone: every process in which it began was dead one to ten milliseconds later (Notes and Settings, 22 times in the logs of v254 to v256).  In Reminders and Freeform four methods of the keyboard's own views are wrapped (setFrame: and layoutSubviews of UIInputSetHostView, setFrame: of UIRemoteKeyboardWindow, layoutSubviews of UIKeyboardViewControllerView) and a quarter of a second after UIKit's last change the view and the views below it are read (frame, bounds, the views below: nothing is asked of UIKit otherwise) and reported when they changed, at most 10 reports; one line says before the first read"
     },
     "libpong-logcap-v247.dylib": {
       "sha256": "153a26a519facd7b2e9c12a10d82ec9f671609cf165860387c11eb5586f109eb",
