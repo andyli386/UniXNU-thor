@@ -654,12 +654,41 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   libraries), the loader test (APPLIED, rc=0; the clone equals the phone's window of transaction 473 block for
   block), the flash script in its 16 stand-in situations. Nothing of it observed on the phone at the time of writing.
 
+- v264 (`images/v264-unified/`, sha256 `4d3ac040…`, kernel UUID `F0642C4F…`, checkpoint `thor-v264`, tree
+  `62b7dcdc`): an experimental version on what the user widened the work to at 01:15 on 2026-12-01; v263 is the
+  build to go back to.  (1) `/chosen thor-modem-keep = 1`: `drivers/PongPower` keeps the modem up after its watch
+  (until v263 it was stopped three seconds after its services were up) and asks it to go online once (DMS Set
+  Operating Mode: a seven-byte header, four bytes to follow, TLV 1 one byte long, 0: runtime control, not a write
+  to the modem's storage), then asks its mode, the SIM and the network again (`THOR SERVE V264` lines, the
+  network's answers in hexadecimal); the audio processor, which waited for the modem's stop, starts on a thread
+  of its own.  (2) `/chosen thor-panel-brightness = 1`: nothing had reached the panel (backboardd logged 'no
+  backlight found'); `iokit/Kernel/MiniIOMobileFramebuffer.cpp` has a service of the class `AppleARMBacklight`
+  (no class of that name is in this kernel) attached to the framebuffer, and a thread of it writes the level iOS
+  asks for as one DCS long write to the panel (`51`, eleven bits, the higher byte first: the way the phone's own
+  Android tree writes it, read in that kernel's `dsi_panel_update_backlight` and in the panel's NOLP command
+  set; the tree says `qcom,mdss-dsi-bl-max-level = <0x7ff>` and `bl-inverted-dbv`, which is the bytes' order,
+  not the scale), never below the panel's minimum of 4; the command batches of the panel take a gate now.  The
+  panel keeps its brightness until a level is asked for.  (3) `libpong-logcap-v264.dylib`
+  (`thor/libraries/logcap/logcap264.c`: the file of v247 for every process but the desktop): SpringBoard is in
+  stability mode, which keeps its last 40 lines and tells them at its death, passes on at most 80 lines with a
+  word of stability (restart, watchdog, terminat, ...) and mirrors its os_log for 1800 s instead of 240 (in the
+  log of v261 the desktop was restarted at 250.5 s and nothing of it was captured by then).  (4) `THOR LOAD
+  V264`: the same numbers as THOR LOAD V252 once in ten seconds while the panel is off, at most 240 lines a
+  boot.  Verified on the Mac: the host harness of the modem's serve code with an eighth group for the kept
+  modem (the request to go online byte for byte on the wire, the times of the reads, which answers make the modem
+  online, BYE, DEL_SERVER, HELLO four times: `thor/tests/serve/run.sh`, 66 checks), the host test of the log
+  capture library (the desktop passes a line with a word of stability and its wallpaper line, not a line with
+  'error' alone), the kernel edits tried on copies of the files, the kernel strings against the built kernel and
+  the parent's (92 carried, 20 new, 4 gone), every check of `package.py`, the loader test, the flash script in
+  its 16 stand-in situations.  The brightness and the report of the panel-off time are compiled and read, not
+  run.  Nothing of v264 has run on the phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v263: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v264: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
