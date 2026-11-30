@@ -162,13 +162,13 @@ if sample_runtime:
     magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
     if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
         raise ValueError('The thread sampler requires a thin arm64 MH_DYLIB')
-    # v260: the thread sampler of the render server, the keyboard and the apps (sixteen looks a second at chance
-    # instants at each of the busiest threads of a busy process, tallied by place with every frame by its place in its
-    # image; the notification storms; the keyboard read after UIKit's own work in the applications that show it, the
-    # question to MobileGestalt once and guarded; the frames of an abort).  A thread is stopped for two calls and a
-    # read of its own stack, never for a call into the kernel for every frame.
-    text += '#define THOR_SAMPLE_V260_STAGE_PATH "/private/var/pong/libpong-sample-v260.dylib"\n'
-    text += c_array('thor_sample_v260_payload', payload)
+    # v261: the thread sampler of the render server, the keyboard and the apps (sixteen looks a second at chance
+    # instants at each of the busiest threads of a busy process, tallied by place with the frames by their place in its
+    # image and the user's and the kernel's part of the time told apart; the cost of a call into the kernel measured
+    # once; the notification storms; the keyboard read after UIKit's own work in the applications that show it, its
+    # width raised to the screen's; the frames of an abort).  The library is near the 128 KiB this build takes.
+    text += '#define THOR_SAMPLE_V261_STAGE_PATH "/private/var/pong/libpong-sample-v261.dylib"\n'
+    text += c_array('thor_sample_v261_payload', payload)
 dictation_runtime = os.environ.get('THOR_DICTATION_RUNTIME')
 if dictation_runtime:
     with Path(dictation_runtime).open('rb') as dictation_file:

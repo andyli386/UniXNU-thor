@@ -132,37 +132,38 @@ is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the can
 (1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
 screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
 
-The thread sampler `libpong-sample-v260.dylib` (`thor/libraries/sample260`) is in backboardd, SpringBoard, kbd,
+The thread sampler `libpong-sample-v261.dylib` (`thor/libraries/sample261`) is in backboardd, SpringBoard, kbd,
 Preferences, MobileNotes, Freeform, InputUI, BackgroundShortcutRunner and Reminders: `PONG SAMPLE` lines say how much
 processor time a process used in a second (200 ms or more) and, after such a second, where its four busiest threads
 were found in the next one: each is looked at sixteen times, at chance instants of the first eight tenths of the second,
-and a line a thread tells the places it was found at (the four innermost frames, with their counts) followed by the whole
-stack of the first place, every frame by its place in its image (`UIKitCore+0x1234abcd`), which is the same whatever
-address the shared cache is loaded at, with dladdr's name after it when it has one that is not `<redacted>`. A look
-stops a thread only for two calls and a read of its own stack: until v258 the sampler read a thread once, with a call
-into the kernel for every frame record while the thread was stopped, which took a quarter of a second and more at some
-samples (the sampler itself made frames drop). One look every hundred milliseconds would stand at the same phase of the
-120 Hz frames each time (twelve frames): the instants are left to chance. The first 40 busy seconds of a process are
-told, then one in four; a report tells one second and always has its threads. The library's own thread is never looked
-at: until v258 it was stopped whenever it was among the four busiest, and a thread that suspends itself stays suspended,
-which ended the sampling of the render server and of SpringBoard in their first minute since v254. In Notes, Settings and
-Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v260: notice: "<name>" posted N times
-in the last second …; posted from: Image+0x…`). In Reminders, Freeform, Notes and Settings the views of the
-keyboard's host are read 250 ms after UIKit's last change and reported when they change. **The system keyboard is
-laid out, drawn and touched in the application's own process** (the stacks of v258 run in MobileNotes from
-`-[UIKeyboardLayoutStar touchDown:executionContext:]` down to the hit test, and the application's window holds
-`UIRemoteKeyboardWindow`, `UIInputSetHostView` and the star; InputUI has no star), so in the same four processes
-eight methods are wrapped and what UIKit made is read after its work: the screen traits of the keyboard, the size
-computed for an input mode, the input mode at a show, the frames of the views with the views below the star and its
-keyplane view, the keyplane changes, the key a hit test finds (`Pong Sample: v260: keys: …`); nothing is sent to an
-object that does not say it answers. The reference size of the screen is asked once of GraphicsServices and
-MobileGestalt, after the first line of the keyboard and never before, each answer read with the readers that ask the
-object first (**v259 asked first and sent `count` to the canvas sizes of MobileGestalt, which are data: Notes, Settings
-and Reminders died nine times**; it also sent `autorelease` to the answers, which are autoreleased by their maker,
-which alone breaks the autorelease pool). An abort of the process says its frames (`Pong Sample: v260: abort: signal 6;
-the frames of this thread, innermost first: Image+0x… …`), and the reason of an exception keeps its bytes outside the
-lower code page as `\xHH`. The look of v254 at the keyboard (which asked UIKit for the application, its windows and
-the screen) killed every process in which it began; it is gone since v257.
+and a line a thread tells its time with the user's part and the kernel's apart (`… 496ms in the second looked at (user 12,
+system 484): 16 looks (the thread was stopped for at most 130 us at a time): 14x F1 <- F2 <- F3 <- F4; 2x …`), followed
+by the whole stack of the first place, every frame by its place in its image (`UIKitCore+0x1234abcd`), which is the same
+whatever address the shared cache is loaded at, with dladdr's name after it when it has one that is not `<redacted>`.
+A look stops a thread only for two calls and a read of its own stack. One look every hundred milliseconds would stand
+at the same phase of the 120 Hz frames each time: the instants are left to chance. The first 40 busy seconds of a process
+are told, then one in four; a report tells one second and always has its threads. The library's own thread is never
+looked at. Once in every process, at its 12th tick, what a call into the kernel costs is measured on the library's own
+thread: `cost of a call in <process> (wall us and processor us for one call): getpid 1.20/0.80; sysctlbyname …; a message
+sent and received by itself …; thread_info of itself …; a sleep of 200 us …; the wake of another thread and its answer
+…; the other thread used 6.00 us a round`. In Notes, Settings and Freeform the names posted to `NSNotificationCenter`
+are counted (`Pong Sample: v261: notice: "<name>" posted N times in the last second …; posted from: Image+0x…`). In
+Reminders, Freeform, Notes and Settings the views of the keyboard's host are read 250 ms after UIKit's last change.
+**The system keyboard is laid out, drawn and touched in the application's own process**, so in the same four processes
+ten methods are wrapped and what UIKit made is read after its work: the screen traits of the keyboard, the size computed
+for an input mode, the input mode at a show, the frames of the views with the views below the star and its keyplane view,
+the keyplane before and after a change, the key each hit test finds, and what the star is asked for by `setKeyplaneName:`
+with the name it held and the one it holds after (`Pong Sample: v261: keys: …`); nothing is sent to an object that does
+not say it answers. The reference size of the screen is asked once of GraphicsServices and MobileGestalt, after the first
+line of the keyboard and never before (**v259 asked first and sent `count` to the canvas sizes, which are data: Notes,
+Settings and Reminders died nine times**). **The keyboard's container is 414 points wide where the panel is 480:** UIKit's
+screen traits are right (480 by 1066.667), but `+[UIKeyboard defaultSizeForInterfaceOrientation:]` and
+`+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]` return 414 (the class of the device), and
+`UIKeyboardAutomatic` is 414 wide around a keyboard laid out for 480. Since v261 the width they return is raised, when it
+is smaller, to the screen's as MobileGestalt gives it (1440 over 3); the height stays. An abort of the process says its
+frames (`Pong Sample: v261: abort: signal 6; the frames of this thread, innermost first: Image+0x… …`), and the reason
+of an exception keeps its bytes outside the lower code page as `\xHH`. The look of v254 at the keyboard (which asked
+UIKit for the application, its windows and the screen) killed every process in which it began; it is gone since v257.
 
 **When a sampled frame is to be found in the cache, read the image's base from `images.txt` of the cache and
 disassemble at base + place** (the slide of the boot does not matter): that is what v254's lines are for.
@@ -527,12 +528,52 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   script in its 16 stand-in situations. The kit holds v258 (not v259) as the image to go back to. Nothing of it
   observed on the phone at the time of writing.
 
+- v260 on the phone (installed at 21:51, log of 21:59; after two attempts of v259 that wrote nothing: an aborted USB
+  transfer of TWRP leaves the phone in fastboot without answering until it is restarted): no death of Preferences,
+  MobileNotes or Reminders in the whole boot; the patch verified. **The keyboard's lines came at last.** MobileGestalt:
+  `main-screen-width 1440, main-screen-height 3200, main-screen-scale 3.000; MainScreenCanvasSizes` 16 bytes (1440x3200);
+  GraphicsServices did not give `GSSystemGetScreenSize` to those processes. UIKit's traits: bounds 480 by 1066.667,
+  keyboard width 480, idiom 0. **But `keyboardSizeForInputMode:screenTraits:keyboardType:` returns 414 by 226 for
+  `en_US@sw=QWERTZ;hw=Automatic`, in every process: `UIKeyboardAutomatic` is 414 wide (bounds 414 by 243) around a
+  `UIKeyboardImpl` and a star laid out for 480** (the star and its keyplane view 480 by 243; the keys: shift at 2.3,
+  123 at 2.3 to 61, the globe "international" at 61.3 to 121.6, the space bar 121 to 359, return to 477.6), at x = 33
+  when it comes and at x = 0 after a key is pressed: the misalignment and the drift the user sees. **The "123" key is
+  found by the hit test (four times in Notes, once in Settings: the key `123` of class UIKBTree) and the page stays:**
+  `_didChangeKeyplaneWithContext:` comes twice within 20 ms with the same name
+  (`1699_PortraitTruffle_iPhone-Alphabetic-Keyboard_Capital-Letters`); `changeToKeyplane:` is never called. The globe
+  is found once and the emoji keyboard comes (`iPhone-PortraitTruffle-Emoji`, its plane 176x… `Emoji-Keyboard_Letters`,
+  480 by 288); "ABC" brings the letters back; the Chinese keyboard never appears. **The profiles (sixteen looks at
+  chance instants): the four busiest threads of the render server between 220 and 420 s used 14.5 s of processor time,
+  and of their 1778 looks 1740 found them in a wait** (mach_msg2, a condvar wait, a work queue wait) and 38 at work:
+  `com.apple.coreanimation.commit` 8426 ms (525 idle looks, 31 at work), `metal2vulkan-queue-wait` 3010 ms (511, 0),
+  `metal2vulkan-scheduler` 2989 ms (503, 3). A thread that waits does not use a processor: the time is spent inside
+  these calls, in the kernel. In SpringBoard the main thread (3383 ms in 18 samples) is found waiting in 10 to 15
+  looks of 16, as a thread that works a quarter of a second should be. The clusters run at their highest frequencies
+  while frames come (`THOR CPU V251: request_khz=1804800/2457600/2995200`).
+- v261 (`images/v261-unified/`, sha256 `b3d7492c…`, kernel UUID `0BA3D235-…`, checkpoint `thor-v261`, tree
+  `a2a83461`): the sampler is `libpong-sample-v261.dylib` (`thor/libraries/sample261`, 127056 bytes: the kernel build
+  takes at most 131072): (1) a thread's line tells the user's part and the kernel's part of its time apart; (2) once in
+  every process, at the 12th tick, on the library's own thread, what a call into the kernel costs is measured (getpid,
+  a sysctl, a mach message sent and received by itself, thread_info of itself, a sleep of 200 us, the wake of another
+  thread with its answer: on this Mac getpid is under a microsecond, a message to itself 0.24 us, the wake of another
+  thread and its answer 1.9 us); (3) the keyboard: the width that `+[UIKeyboard defaultSizeForInterfaceOrientation:]`
+  and `+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]` return is raised, when it is
+  smaller, to the screen's as MobileGestalt gives it; `-[UIKeyboardLayoutStar setKeyplaneName:]` is wrapped and says
+  what the star was asked for, what it held and what it holds after; (4) nothing else changes. Verified on the Mac:
+  the sampler's host test of four programs (the burning thread with sixteen looks in each of at least eight seconds,
+  nearly all of its time the user's; the cost of a call measured once; the keyboard read after the stand-ins' work with
+  the width raised from 414 to 480 and the keyplanes asked for; the same 1205 bytes on passing runs), the kernel strings
+  against the built kernel and the parent's (84 carried, 4 new, 3 gone), every check of `package.py`, the loader test
+  (APPLIED, rc=0; the clone equals the phone's window of transaction 473 block for block), the flash script in its 16
+  stand-in situations. The kit holds v258 as the image to go back to. Nothing of it observed on the phone at the time
+  of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v260: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v261: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
