@@ -156,19 +156,20 @@ if display_runtime:
 sample_runtime = os.environ.get('THOR_SAMPLE_RUNTIME')
 if sample_runtime:
     with Path(sample_runtime).open('rb') as sample_file:
-        payload = sample_file.read(128 * 1024 + 1)
-    if not 32 <= len(payload) <= 128 * 1024:
+        payload = sample_file.read(192 * 1024 + 1)
+    if not 32 <= len(payload) <= 192 * 1024:
         raise ValueError('Expected a bounded arm64 thread sampler dylib')
     magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
     if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
         raise ValueError('The thread sampler requires a thin arm64 MH_DYLIB')
-    # v261: the thread sampler of the render server, the keyboard and the apps (sixteen looks a second at chance
+    # v262: the thread sampler of the render server, the keyboard and the apps (sixteen looks a second at chance
     # instants at each of the busiest threads of a busy process, tallied by place with the frames by their place in its
-    # image and the user's and the kernel's part of the time told apart; the cost of a call into the kernel measured
-    # once; the notification storms; the keyboard read after UIKit's own work in the applications that show it, its
-    # width raised to the screen's; the frames of an abort).  The library is near the 128 KiB this build takes.
-    text += '#define THOR_SAMPLE_V261_STAGE_PATH "/private/var/pong/libpong-sample-v261.dylib"\n'
-    text += c_array('thor_sample_v261_payload', payload)
+    # image and the user's and the kernel's part of the time told apart; the cost of a call into the kernel and of a
+    # change of thread measured once; the notification storms; the keyboard read after UIKit's own work in the
+    # applications that show it, its width raised to the screen's and the next input mode the globe takes; the frames
+    # of an abort).  v261's library was 4 KB under the 128 KiB this build took: the limit is 192 KiB now.
+    text += '#define THOR_SAMPLE_V262_STAGE_PATH "/private/var/pong/libpong-sample-v262.dylib"\n'
+    text += c_array('thor_sample_v262_payload', payload)
 dictation_runtime = os.environ.get('THOR_DICTATION_RUNTIME')
 if dictation_runtime:
     with Path(dictation_runtime).open('rb') as dictation_file:
@@ -181,6 +182,19 @@ if dictation_runtime:
     # v255: the dictation guard of SpringBoard and of every application
     text += '#define THOR_DICTATION_V255_STAGE_PATH "/private/var/pong/libpong-dictation-v255.dylib"\n'
     text += c_array('thor_dictation_v255_payload', payload)
+kbdwidth_runtime = os.environ.get('THOR_KBDWIDTH_RUNTIME')
+if kbdwidth_runtime:
+    with Path(kbdwidth_runtime).open('rb') as kbdwidth_file:
+        payload = kbdwidth_file.read(128 * 1024 + 1)
+    if not 32 <= len(payload) <= 128 * 1024:
+        raise ValueError('Expected a bounded arm64 keyboard width dylib')
+    magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
+    if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
+        raise ValueError('The keyboard width library requires a thin arm64 MH_DYLIB')
+    # v262: the keyboard's width in SpringBoard and in every application (the container of the system keyboard as
+    # wide as the screen: UIKit gives it the width of the device's class, 414 points, where the panel is 480 wide)
+    text += '#define THOR_KBDWIDTH_V262_STAGE_PATH "/private/var/pong/libpong-kbdwidth-v262.dylib"\n'
+    text += c_array('thor_kbdwidth_v262_payload', payload)
 wifid_runtime = os.environ.get('THOR_WIFID_RUNTIME')
 if wifid_runtime:
     with Path(wifid_runtime).open('rb') as wifid_file:

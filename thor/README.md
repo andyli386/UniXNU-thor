@@ -132,7 +132,7 @@ is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the can
 (1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
 screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
 
-The thread sampler `libpong-sample-v261.dylib` (`thor/libraries/sample261`) is in backboardd, SpringBoard, kbd,
+The thread sampler `libpong-sample-v262.dylib` (`thor/libraries/sample262`) is in backboardd, SpringBoard, kbd,
 Preferences, MobileNotes, Freeform, InputUI, BackgroundShortcutRunner and Reminders: `PONG SAMPLE` lines say how much
 processor time a process used in a second (200 ms or more) and, after such a second, where its four busiest threads
 were found in the next one: each is looked at sixteen times, at chance instants of the first eight tenths of the second,
@@ -146,22 +146,33 @@ are told, then one in four; a report tells one second and always has its threads
 looked at. Once in every process, at its 12th tick, what a call into the kernel costs is measured on the library's own
 thread: `cost of a call in <process> (wall us and processor us for one call): getpid 1.20/0.80; sysctlbyname …; a message
 sent and received by itself …; thread_info of itself …; a sleep of 200 us …; the wake of another thread and its answer
-…; the other thread used 6.00 us a round`. In Notes, Settings and Freeform the names posted to `NSNotificationCenter`
-are counted (`Pong Sample: v261: notice: "<name>" posted N times in the last second …; posted from: Image+0x…`). In
-Reminders, Freeform, Notes and Settings the views of the keyboard's host are read 250 ms after UIKit's last change.
-**The system keyboard is laid out, drawn and touched in the application's own process**, so in the same four processes
-ten methods are wrapped and what UIKit made is read after its work: the screen traits of the keyboard, the size computed
-for an input mode, the input mode at a show, the frames of the views with the views below the star and its keyplane view,
-the keyplane before and after a change, the key each hit test finds, and what the star is asked for by `setKeyplaneName:`
-with the name it held and the one it holds after (`Pong Sample: v261: keys: …`); nothing is sent to an object that does
+…; the other thread used 6.00 us a round`, and right after it the cost of a change of thread (`cost of a dispatch in
+<process>: a thread that only runs in user mode was stopped 20 times of 20 (thread_suspend returned after a median of 7 us
+and at most 10 us; 20 of the stops found it in user code, the first at Image+0x…!symbol+0x…; the thread used 28747 us of
+user time and 58 of kernel time), and 20 times while 8 threads run at the lowest priority of service (…); a thread woken
+answers after a median of 2 us (…) and with those threads running after a median of 2 us (…); time as the kernel counts it
+for this thread: 2 ms in user mode were 1999 us of user time and 1 of kernel time, and 500 calls of sysctlbyname 52 and
+176`). In Notes, Settings and Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v262:
+notice: "<name>" posted N times in the last second …; posted from: Image+0x…`). In Reminders, Freeform, Notes and Settings
+the views of the keyboard's host are read 250 ms after UIKit's last change. **The system keyboard is laid out, drawn and
+touched in the application's own process**, so in the same four processes eleven methods are wrapped and what UIKit made
+is read after its work: the screen traits of the keyboard, the size computed for an input mode, the input mode at a show,
+the frames of the views with the views below the star and its keyplane view, the keyplane before and after a change, the
+key each hit test finds, what the star is asked for by `setKeyplaneName:` with the name it held and the one it holds
+after, and since v262 what the controller of the input modes holds when the globe asks for the next one
+(`-[UIKeyboardInputModeController nextInputModeInPreferenceListForTraits:updatePreference:skipEmoji:]`: the keyboard's
+mode, the modes enabled, active and selectable, the last used, the one planned and the one taken; at most 40 asks) and
+forty lines of sizes and of shows (six before) (`Pong Sample: v262: keys: …`); nothing is sent to an object that does
 not say it answers. The reference size of the screen is asked once of GraphicsServices and MobileGestalt, after the first
 line of the keyboard and never before (**v259 asked first and sent `count` to the canvas sizes, which are data: Notes,
 Settings and Reminders died nine times**). **The keyboard's container is 414 points wide where the panel is 480:** UIKit's
 screen traits are right (480 by 1066.667), but `+[UIKeyboard defaultSizeForInterfaceOrientation:]` and
 `+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]` return 414 (the class of the device), and
 `UIKeyboardAutomatic` is 414 wide around a keyboard laid out for 480. Since v261 the width they return is raised, when it
-is smaller, to the screen's as MobileGestalt gives it (1440 over 3); the height stays. An abort of the process says its
-frames (`Pong Sample: v261: abort: signal 6; the frames of this thread, innermost first: Image+0x… …`), and the reason
+is smaller, to the screen's as MobileGestalt gives it (1440 over 3) in the four traced processes; **since v262 `libpong-kbdwidth-v262.dylib` (`thor/libraries/kbdwidth262`) does the same in SpringBoard and in every application**
+(one hook, `+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]`; not for a floating or a split
+keyboard; the height stays; quiet where UIKit is not there; `PONG KEYBOARD` lines). An abort of the process says its
+frames (`Pong Sample: v262: abort: signal 6; the frames of this thread, innermost first: Image+0x… …`), and the reason
 of an exception keeps its bytes outside the lower code page as `\xHH`. The look of v254 at the keyboard (which asked
 UIKit for the application, its windows and the screen) killed every process in which it began; it is gone since v257.
 
@@ -568,12 +579,55 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   stand-in situations. The kit holds v258 as the image to go back to. Nothing of it observed on the phone at the time
   of writing.
 
+- v261 on the phone (flashed from another computer; the log is of 23:42): the patch verified. **The width fix works
+  where it is:** in MobileNotes, Preferences, Reminders and Freeform the star returns 480 by 226 (returned) for a screen
+  480 points wide and the numbers page comes (`numbers-and-punctuation` is asked for and held). In every other process
+  the keyboard is as it was: only those four had the fix. **The Pinyin 10-key keyboard** (`zh_Hans-Pinyin@sw=
+  Pinyin10-Simplified;hw=US`, star `iPhone-PortraitTruffle-Pinyin10-Simplified`, plane `33751_PortraitTruffle_iPhone-
+  Pinyin10-Keyboard_Pinyin-Plane`) appeared in Settings at 373.9 s and was typed on; after the English layout was
+  changed there (QWERTZ to QWERTY) the globe went between English and emoji in Notes, Reminders, Freeform and Settings
+  and never to Chinese. **The two lists of the preferences disagree at the end of the boot:** `AppleKeyboards` names
+  `zh_Hans-Pinyin@sw=Pinyin-Simplified` (the full keyboard), `en_US@sw=QWERTY` and emoji; `KeyboardsCurrentAndNext`
+  holds `en_US@sw=QWERTY` twice and `zh_Hans-Pinyin@sw=Pinyin10-Simplified`; kbd logged `Failed to create language model
+  for locale: zh_Hans`. In UIKitCore: `-[UIKeyboardInputModeController _setCurrentAndNextInputModePreference]` stores the
+  current mode, the last used and the next to use; `-nextInputModeToUseForTraits:updatePreference:` takes the planned
+  mode only when it differs from the current one, is among the active input modes, is allowed for the traits and has
+  another language, and otherwise `-nextInputModeFromList:withFilter:withTraits:` takes the next of the active modes the
+  user may select. **The profiles:** the render server's `com.apple.coreanimation.commit` used 34741 ms of user time and
+  6650 of kernel time in 133 samples and was found in 82 % of its looks in mach_msg (its run loop), 11 % in condvar waits
+  and 1 % in user code; the bridge's `metal2vulkan-scheduler` and `metal2vulkan-queue-wait` are 95 % kernel time. A
+  thread that waits does not use a processor: either a look does not stop a thread where it works, or the time is not
+  counted as it seems. **What a call costs on the phone:** sysctlbyname 3 to 6 us, a message sent and received by itself
+  2 to 3, thread_info 4 to 8, a sleep of 200 us 250 of wall time and 5 to 20 of processor time, the wake of another
+  thread and its answer 14 to 75 (this Mac: 0.4, 0.24, 0.5, 5, 1.9). All processes in seconds with a touch: 2709 ms a
+  second (2128 in v260); frames a second: middle 43, a tenth of them under 12. **Heat:** after the Chinese keyboard was
+  added, `nsurlsessiond`, `mobileassetd` and `STExtractionService` were busy for about four minutes (a core between
+  them), and the clusters are held at their top frequencies while frames come. SpringBoard was ended by RunningBoard
+  twice at boot (70.9 s and 78.9 s; not in v259 and v260). Notes ended in the background by
+  `NSInvalidUnarchiveOperationException`.
+- v262 (`images/v262-unified/`, sha256 `8257d174…`, kernel UUID `7AC7EB18-…`, checkpoint `thor-v262`, tree
+  `d246095c`): (1) `libpong-kbdwidth-v262.dylib` (`thor/libraries/kbdwidth262`, 85600 bytes) in SpringBoard and in every
+  application as the dictation guard is: `+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]`
+  returns the width the screen traits give when UIKit made the keyboard narrower; (2) the sampler is
+  `libpong-sample-v262.dylib` (`thor/libraries/sample262`, 127744 bytes; the kernel build takes 192 KiB now): once more
+  in every process the cost of a change of thread (a thread that only runs in user mode stopped twenty times, the same
+  with eight threads of the lowest priority running, another thread woken, and the user's and the kernel's part of the
+  time read against known work); the globe's ask wrapped; forty lines of sizes; (3) nothing else changes. The CPU
+  driver's software-generated interrupt was suspected and is right (the register is laid out as Linux's irq-gic-v3
+  says). Verified on the Mac: the keyboard's width under its host test of two programs (396 bytes on three passing
+  runs), the sampler's host test of four programs (the spinner stopped twenty times in a median of 4 to 8 us and found
+  in user code; 1614 bytes on five passing runs), the kernel edits tried on copies of the three files before the
+  build, the kernel strings against the built kernel and the parent's (85 carried, 8 new, 3 gone), every check of
+  `package.py` (the host tests of five libraries), the loader test (APPLIED, rc=0; the clone equals the phone's window of
+  transaction 473 block for block), the flash script in its 16 stand-in situations. The kit holds v258 as the image to
+  go back to. Nothing of it observed on the phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v261: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v262: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
