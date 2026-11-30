@@ -323,6 +323,35 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   of the transport's read (applied on the window as v250 left it), every check of `package.py`, the flash script of
   the kit in its 16 stand-in situations. It has not run on the phone at the time of writing; its look at the keyboard
   through UIKit was tried with stand-ins only.
+- v254 on the phone (installed at 12:17, log of 12:30): no panic; the patch verified. Notes (four launches) and
+  Settings (three) were killed by the watchdog 4 to 5.5 s after their launch (`scene-update watchdog transgression …
+  exhausted real (wall clock) time allowance of 10.00 seconds`), Photos once: the main thread ran the round below from
+  the first seconds of the application. The same reports exist for the session of v253 before, so the fault was not
+  v254's. The sampler's frames, named in the cache, gave the whole round: a block of AssistantServices →
+  `-[UIDictationConnection dictationConnnectionDidChangeAvailability:]` → `-[UIDictationController …]` posts a
+  notification → `-[UISystemKeyboardDockController updateDockItemsVisibility]` → `+[UIDictationController
+  dictationIsFunctional]` → `-[UIKeyboardInputModeController isDictationLanguageEnabled:]` →
+  `updateEnabledDictationLanguages:` (the language is not in the dictionary `DictationLanguagesEnabled`) →
+  `suggestedDictationLanguagesForDeviceLanguage` → `-[AFPreferences _languageCodeWithFallback:]` (ICU, and the error
+  "No language code saved, but Assistant is enabled"): the phone's `com.apple.assistant.support` holds no
+  `Language Code`. The notification counter worked (no storm by itself); the report of the keyboard's place never came
+  (the processes died first); kbd has no UIApplication. In the user's photographs the keyboard is wider than the
+  screen (the globe key and the right column are cut by the edges).
+- v255 (`images/v255-unified/`, sha256 `a6f857bb…`, kernel UUID `82F06890-…`, checkpoint `thor-v255`, tree
+  `6e3f759a`): the dictation guard `libpong-dictation-v255.dylib` (`thor/libraries/dictation255`) in SpringBoard and in
+  every application (the executable under `/Applications` or in an application's container; not after a process's
+  twelfth start): four hooks in UIKit keep the answers to `isDictationLanguageEnabled:`,
+  `dictationIsAvailableForLanguage:` and `suggestedDictationLanguagesForDeviceLanguage` for 30 s and let one tell of a
+  changed availability a second through, so the round ends; its first answers are `PONG DICTATION <process>[pid]:
+  Pong Dictation: v255: …` (any process, 4000 lines a boot). Verified on the Mac: the guard's host test with stand-ins
+  of the two classes of UIKit, the kernel strings against the built kernel and the parent's (75 carried, 5 new), every
+  check of `package.py`, the loader test, the flash script in its 16 stand-in situations. It has not run on the phone
+  at the time of writing.
+
+**Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
+index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
+terminators before it. The first sample of a process counts each thread's time since its start (a fresh thread is
+counted with its whole life): read the later samples for a rate.
 
 ## Not here yet
 

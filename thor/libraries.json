@@ -80,6 +80,15 @@
       "variable": "THOR_LOGCAP_RUNTIME",
       "host_test": "prepare/logcap/hosttest/run247.sh",
       "note": "the log capture library; the build of v251 (2026-11-29) keeps the name: InputUI, WeatherPoster, MercuryPosterExtension and LegacyPoster added and kbd's limit raised to 3000 lines (the kernel's macros name v247)"
+    },
+    "libpong-dictation-v255.dylib": {
+      "sha256": "beeab872043f0598d8b2bc51765fa01085a483816c54f270b11e53c74da3c4c4",
+      "uuid": "133EF497-F12C-36A4-B278-F04325C55B79",
+      "bytes": 86784,
+      "script": "prepare/dictation255/build-dictation255.sh",
+      "variable": "THOR_DICTATION_RUNTIME",
+      "host_test": "prepare/dictation255/hosttest/run.sh",
+      "note": "the dictation guard of v255 in SpringBoard and in every application (the executable under /Applications or in an application's container; not after a process's twelfth start): in UIKit the answers about the dictation language are kept 30 s (isDictationLanguageEnabled:, dictationIsAvailableForLanguage:, suggestedDictationLanguagesForDeviceLanguage) and tells of a changed availability follow one a second, so the round AssistantServices -> UIKit -> AssistantServices that took the main thread of every application (and of the keyboard since v252) ends"
     }
   }
 }

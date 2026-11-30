@@ -166,6 +166,18 @@ if sample_runtime:
     # the notification storms; the place of the keyboard).  v253's is not embedded any more.
     text += '#define THOR_SAMPLE_V254_STAGE_PATH "/private/var/pong/libpong-sample-v254.dylib"\n'
     text += c_array('thor_sample_v254_payload', payload)
+dictation_runtime = os.environ.get('THOR_DICTATION_RUNTIME')
+if dictation_runtime:
+    with Path(dictation_runtime).open('rb') as dictation_file:
+        payload = dictation_file.read(128 * 1024 + 1)
+    if not 32 <= len(payload) <= 128 * 1024:
+        raise ValueError('Expected a bounded arm64 dictation guard dylib')
+    magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
+    if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
+        raise ValueError('The dictation guard requires a thin arm64 MH_DYLIB')
+    # v255: the dictation guard of SpringBoard and of every application
+    text += '#define THOR_DICTATION_V255_STAGE_PATH "/private/var/pong/libpong-dictation-v255.dylib"\n'
+    text += c_array('thor_dictation_v255_payload', payload)
 wifid_runtime = os.environ.get('THOR_WIFID_RUNTIME')
 if wifid_runtime:
     with Path(wifid_runtime).open('rb') as wifid_file:
