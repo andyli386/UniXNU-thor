@@ -132,19 +132,21 @@ is staged)`, then `PONG PROBE backboardd[…]: Pong Probe: display v253: the can
 (1206x2622) and is now nothing (-1x-1): written through cfprefsd`, backboardd's `StartWindowServer: initial main
 screen size:{1440, 3200}`, swap lines with surfaces of 1440x3200 and `PONG SCANOUT: native CPU 1:1`.
 
-The thread sampler `libpong-sample-v259.dylib` (`thor/libraries/sample259`) is in backboardd, SpringBoard, kbd,
+The thread sampler `libpong-sample-v260.dylib` (`thor/libraries/sample260`) is in backboardd, SpringBoard, kbd,
 Preferences, MobileNotes, Freeform, InputUI, BackgroundShortcutRunner and Reminders: `PONG SAMPLE` lines say how much
 processor time a process used in a second (200 ms or more) and, after such a second, where its four busiest threads
-were found in the next one: each is looked at eight times, and a line a thread tells the places it was found at (the
-four innermost frames, with their counts) followed by the whole stack of the first place, every frame by its place in
-its image (`UIKitCore+0x1234abcd`), which is the same whatever address the shared cache is loaded at, with dladdr's
-name after it when it has one that is not `<redacted>`. A look stops a thread only for two calls and a read of its own
-stack: until v258 the sampler read a thread once, with a call into the kernel for every frame record while the thread
-was stopped, which took a quarter of a second and more at some samples (the sampler itself made frames drop). The
-first 20 busy seconds of a process are told, then one in eight. The library's own thread is never looked at: until
-v258 it was stopped whenever it was among the four busiest, and a thread that suspends itself stays suspended, which
-ended the sampling of the render server and of SpringBoard in their first minute since v254. In Notes, Settings and
-Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v259: notice: "<name>" posted N times
+were found in the next one: each is looked at sixteen times, at chance instants of the first eight tenths of the second,
+and a line a thread tells the places it was found at (the four innermost frames, with their counts) followed by the whole
+stack of the first place, every frame by its place in its image (`UIKitCore+0x1234abcd`), which is the same whatever
+address the shared cache is loaded at, with dladdr's name after it when it has one that is not `<redacted>`. A look
+stops a thread only for two calls and a read of its own stack: until v258 the sampler read a thread once, with a call
+into the kernel for every frame record while the thread was stopped, which took a quarter of a second and more at some
+samples (the sampler itself made frames drop). One look every hundred milliseconds would stand at the same phase of the
+120 Hz frames each time (twelve frames): the instants are left to chance. The first 40 busy seconds of a process are
+told, then one in four; a report tells one second and always has its threads. The library's own thread is never looked
+at: until v258 it was stopped whenever it was among the four busiest, and a thread that suspends itself stays suspended,
+which ended the sampling of the render server and of SpringBoard in their first minute since v254. In Notes, Settings and
+Freeform the names posted to `NSNotificationCenter` are counted (`Pong Sample: v260: notice: "<name>" posted N times
 in the last second …; posted from: Image+0x…`). In Reminders, Freeform, Notes and Settings the views of the
 keyboard's host are read 250 ms after UIKit's last change and reported when they change. **The system keyboard is
 laid out, drawn and touched in the application's own process** (the stacks of v258 run in MobileNotes from
@@ -152,8 +154,12 @@ laid out, drawn and touched in the application's own process** (the stacks of v2
 `UIRemoteKeyboardWindow`, `UIInputSetHostView` and the star; InputUI has no star), so in the same four processes
 eight methods are wrapped and what UIKit made is read after its work: the screen traits of the keyboard, the size
 computed for an input mode, the input mode at a show, the frames of the views with the views below the star and its
-keyplane view, the keyplane changes, the key a hit test finds (`Pong Sample: v259: keys: …`); nothing is sent to an
-object that does not say it answers. An abort of the process says its frames (`Pong Sample: v259: abort: signal 6;
+keyplane view, the keyplane changes, the key a hit test finds (`Pong Sample: v260: keys: …`); nothing is sent to an
+object that does not say it answers. The reference size of the screen is asked once of GraphicsServices and
+MobileGestalt, after the first line of the keyboard and never before, each answer read with the readers that ask the
+object first (**v259 asked first and sent `count` to the canvas sizes of MobileGestalt, which are data: Notes, Settings
+and Reminders died nine times**; it also sent `autorelease` to the answers, which are autoreleased by their maker,
+which alone breaks the autorelease pool). An abort of the process says its frames (`Pong Sample: v260: abort: signal 6;
 the frames of this thread, innermost first: Image+0x… …`), and the reason of an exception keeps its bytes outside the
 lower code page as `\xHH`. The look of v254 at the keyboard (which asked UIKit for the application, its windows and
 the screen) killed every process in which it began; it is gone since v257.
@@ -484,12 +490,49 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   transaction 473 block for block), the flash script in its 16 stand-in situations. Nothing of it observed on the
   phone at the time of writing.
 
+- v259 on the phone (installed at 20:52 after two attempts that wrote nothing: the transfer of the TWRP image was
+  aborted over USB and the phone stayed in fastboot without answering until it was restarted; log of 21:08): no
+  panic; the patch verified; **the tracer of the keyboard ended every process in which the keyboard first appeared:
+  its first act was the question to GraphicsServices and MobileGestalt, which sent `count` to the canvas sizes (data):
+  `NSInvalidArgumentException: -[__NSCFData count]: unrecognized selector`, from `+[UIKBScreenTraits
+  traitsWithScreen:orientation:]`. Nine deaths (Preferences 112.9, 115.8, 483.4, 856.9 s; MobileNotes 120.3, 124.6,
+  497.1, 834.9 s; Reminders 666.4 s). No line of the keyboard's traits, size, input mode, views or keys was had.**
+  **The profiles, the first with stacks:** in the boot (43 to 59 s, 88 s) the hottest thread of backboardd is the
+  reader of the log capture (`libpong-logcap-v247.dylib`: `read`, and `sysctlbyname` for every line), 195 to 631 ms of
+  a second; in the seconds of interaction the commit thread of Core Animation uses 320 to 503 ms of a second and the
+  Metal bridge's `metal2vulkan-queue-wait` and `metal2vulkan-scheduler` threads 80 to 200 ms each. The queue-wait
+  thread's stack: `vk_common_WaitSemaphores`, `vk_sync_timeline_wait`, `darwin_sync_wait`, `dw_wait_fence_raw`,
+  `IOConnectCallStructMethod` into the GPU driver, whose `NativeAdrenoRing::wait` is a loop without a sleep (it polls
+  the fence and cleans and invalidates its memory on every turn: a thread waiting for the GPU spends processor time for
+  the whole wait); the commit thread is also found in the bridge's lowering of a frame (`RenderLowering::draw`,
+  `tu_CmdBeginRenderPass2`) and in `nmb_render_pipeline_new_with_options`, which reads the shader cache store from
+  disk while a frame is drawn. Two faults of the sampler: the watches stayed through quiet seconds (one thread with
+  224 looks) and after the first twenty busy seconds the reports had no thread (SpringBoard's six later samples). And
+  one look every hundred milliseconds stood at the same phase of the 120 Hz frames each time: the commit thread was
+  found waiting in its run loop in 137 of 152 looks while it used 408 ms of the second.
+- v260 (`images/v260-unified/`, sha256 `e62faa06…`, kernel UUID `1A7FC2F1-…`, checkpoint `thor-v260`, tree
+  `bd36c5f1`): the sampler is `libpong-sample-v260.dylib` (`thor/libraries/sample260`): (1) the question to
+  GraphicsServices and MobileGestalt is asked once, after the first line that has to do with the keyboard; each answer
+  is read through the readers that ask the object first, and used as it comes; the reading runs in the host test with
+  the answers of the test (a dictionary, a number and data), where it caught the second fault: an `autorelease` sent
+  to the answers breaks the pool; (2) a watch is told or given up at every busy tick and begun again at a quiet one,
+  and the next busy second is told by a count of busy ticks: every told report has its threads; (3) sixteen looks a
+  second at chance instants, the tenths from one deadline to the next; (4) the first 40 busy seconds are told, then one
+  in four. `/chosen thor-gpu-cache-parallel` stays 1; the driver is v258's. Verified on the Mac: the sampler's host
+  test of four programs (the burning thread with sixteen looks in each of at least eight seconds, none a stop of a
+  millisecond; the keyboard read in the application after the stand-ins' work and the question once after it; a
+  program without the classes; the exception in Chinese and the abort; the same 1021 bytes on three passing runs), the
+  kernel strings against the built kernel and the parent's (83 carried, 4 new, 3 gone), every check of `package.py`,
+  the loader test (APPLIED, rc=0; the clone equals the phone's window of transaction 473 block for block), the flash
+  script in its 16 stand-in situations. The kit holds v258 (not v259) as the image to go back to. Nothing of it
+  observed on the phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
-second before the line that heads them. The frames of an abort (`Pong Sample:
-v259: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
+v260: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
