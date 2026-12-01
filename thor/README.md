@@ -763,12 +763,29 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   five libraries), `thor/tests/serve`, `thor/tests/cachelanes` (51 checks in each of three builds), the loader test, the
   flash script in its 16 stand-in situations. Nothing of v268 has run on the phone at the time of writing.
 
+- v269 (`images/v269-unified/`, sha256 `77a9f813…`, kernel UUID `F970F406…`, checkpoint `thor-v269`, tree `b7fbcd91`): **a Metal device for
+  two poster extensions; the switcher of the globe wrapped; the idle seconds looked at.** v268 ran on the phone (1238 s).
+  (1) In the picker of the wallpapers AegirPoster (an abort, eight times) and KaleidoscopePoster (a memory fault, eight
+  times) died again and again and PosterBoard aborted when the picker opened: neither extension is among the processes the
+  Metal plugin gives a device to. The OS patch of v269 (the first change of the system volume since v251: 104 blocks, the
+  commit and four superblocks of transaction 477) adds both to `PongAdrenoMetal.clients`; `bsd/kern/kern_exec.c` and the log
+  capture library (rebuilt under its name) capture their lines. (2) The lists of keyboards were right from the start of
+  v268 and the globe still took the emoji keyboard: the event is ended by UIKit's `UIInputSwitcher`, in the keyboard's own
+  process, which takes the controller's next input mode only when its own list of available modes holds it. The thread
+  sampler (rebuilt under its name) wraps `-[UIInputSwitcher inputModeIdentifierWithNextFlag:]` in kbd and where the
+  keyboard is traced: a selectable keyboard that the list lacks is added and UIKit is asked again; its host test has a
+  program for it. (3) The idle seconds of the desktop were never looked at on v268 (a condition written the wrong way
+  round). Verified on the Mac: the kernel strings against the built kernel and the parent's (120 carried, 1 new), every
+  check of `package.py` (the host tests of five libraries), `thor/tests/serve`, `thor/tests/cachelanes`, the OS patch applied
+  to a clone of the phone's window with the loader's own code (APPLIED, equal to the changed copy), the loader test, the
+  flash script in its 16 stand-in situations. Nothing of v269 has run on the phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v268: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v269: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
