@@ -683,12 +683,28 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   its 16 stand-in situations.  The brightness and the report of the panel-off time are compiled and read, not
   run.  Nothing of v264 has run on the phone at the time of writing.
 
+- v265 (`images/v265-unified/`, sha256 `91f6a83e…`, kernel UUID `3A5AABA3…`, checkpoint `thor-v265`, tree `90e7d295`): **v264
+  did not boot.** Its first start on the phone (2026-12-01 09:21) ended about four seconds in with a kernel panic,
+  `OSKext class: Kext com.apple.driver.AppleARMPlatform … class AppleARMBacklight is a duplicate; kext __kernel__
+  already has a class by that name` (OSMetaClass.cpp:896): the kernel collection has a class of that name of its own in
+  the kext `com.apple.driver.AppleARMPlatform` (it has no personality in the collection and is never started: backboardd
+  logs 'no backlight found'), and v264 declared a class under the same name for the brightness of the panel. The
+  check before v264 looked in the source tree only. v265 is v264 without it: `iokit/Kernel/MiniIOMobileFramebuffer.cpp`
+  is the file of v263 again with one line more (its power path tells `thor_load.h` when the panel goes off and on),
+  `/chosen` has no `thor-panel-brightness`, and the panel keeps its brightness. How backboardd is to be given a
+  backlight of Apple's class is not settled (that class wants backlight functions, enable and update, which this port
+  does not provide). Everything else is v264's, and nothing of it has run on the phone: `/chosen thor-modem-keep = 1`
+  (the modem kept up and asked to go online), the log capture of v264 (SpringBoard in stability mode) and `THOR LOAD
+  V264` while the panel is off. Verified on the Mac: the kernel strings against the built kernel and the parent's (107
+  carried, 1 new, 5 gone), every check of `package.py`, the loader test, the flash script in its 16 stand-in
+  situations.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v264: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v265: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet

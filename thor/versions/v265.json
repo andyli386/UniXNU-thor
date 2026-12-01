@@ -1,7 +1,7 @@
 {
  "version": 265,
  "release": "v265-unified",
- "checkpoint": "thor-v264",
+ "checkpoint": "thor-v265",
  "title": "Thor v265 - v264 without the brightness service (v264 did not boot: the class AppleARMBacklight is the system's own in com.apple.driver.AppleARMPlatform); the modem is kept up after its watch and asked to go online (/chosen thor-modem-keep = 1), the desktop keeps its last lines for its death (stability mode of the log capture), and the processor time is reported while the panel is off",
  "parent": "images/v264-unified/boot-thor-unixnu-v264-unified.img",
  "parent_sha256": "4d3ac040d354619facc56655693d293b682551f90916878a93a3940a3c07d7fa",
@@ -305,7 +305,11 @@
   "gpu_cache": "the GPU driver's cache maintenance of the imported surfaces of a submit (134 MB in seven whole-screen surfaces for the render server, cleaned before the submit and invalidated after it) is walked by the caller and by a worker thread in parallel, each half: the walk of the driver that was made for it (V173), asked for by /chosen thor-gpu-cache-parallel = 1 ('PONG GPU CACHE WORKER V258: /chosen thor-gpu-cache-parallel asks for the parallel walk', 'PONG GPU CACHE WORKER: samples=<n> assisted=<n> bytes=<n> worker=<0|1> elapsed_us=<n> ...').  It ran on the phone in v258 with a right picture: 111616 samples assisted of 111616; the publish took 2.0 to 2.3 ms and the acquire 2.1 to 2.3 ms a frame (2.9 and 2.8 in v257).  v259 changes nothing of it: the switch stays 1",
   "keyboard_width": "/private/var/pong/libpong-kbdwidth-v262.dylib in SpringBoard and in every application (the executable under /Applications, /System/Applications or in an application's container; not after a process's twelfth start): one hook, +[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:].  The system keyboard is laid out, drawn and touched in the process that shows it, and UIKit gives its container the width of the device's class (414 points: the iPhone the artwork names) where the panel is 480 wide: in v260 and v261 the container was 414 wide around a keyboard laid out for 480, centred at 33 and then at 0 (the misalignment the user saw) and its numbers page would not come, in every application but the four in which the sampler raised the width.  When UIKit made the keyboard narrower than the width the screen traits give (keyboardWidth), and the traits are not those of a floating or a split keyboard, the width of the screen is returned; the height stays.  The traits are read only when the object says it answers; the library is quiet where UIKit is not there; the first three raises and the wrapping are reported under PONG KEYBOARD lines ('PONG KEYBOARD <process>[pid]: Pong Keyboard: v262: in <process>: 1 of 1 methods of the keyboard's size are wrapped (...)', '... the keyboard for en_US@sw=QWERTY;hw=Automatic was made 414 by 226 for a screen 480 points wide; 480 by 226 is returned (1)')"
  },
- "expected": {},
+ "expected": {
+  "kernel_uuid": "3A5AABA3-627A-3BD7-A8C7-5241E5CAFAA0",
+  "kernel_sha256": "161bf8aa097d07f0b49c911939e5afd48fd4f1f584d8c5fb27a64b9777fcf813",
+  "image_sha256": "91f6a83e0a5661e25b62b87eb19122f317fd3458fd2e59e95eb18d367b11933a"
+ },
  "chosen_removed": [
   "thor-panel-brightness"
  ],
