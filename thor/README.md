@@ -722,12 +722,34 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   `function-backlight_enable1` and `function-backlight_update`. Nothing of v265 or v266 has run on the phone at the
   time of writing.
 
+- v267 (`images/v267-unified/`, sha256 `56ea91e0…`, kernel UUID `A71EBCD2…`, checkpoint `thor-v267`, tree `b9675b6f`): **the lists of
+  keyboards, four lanes for the GPU driver's cache maintenance, three faults of v264 to v266.** v266 ran on the phone
+  (532 s): the brightness can be changed; the user wrote that the Chinese keyboard came the first time and could not
+  be switched to again, that frames still drop and that it still gets hot. (1) `thor/libraries/kbdwidth267` is the
+  keyboard's library (the width of v262 and, in SpringBoard, the lists): the stock `AppleKeyboards` named the iPhone's
+  ten-key Pinyin layout, which this iPadOS has not got, and so did the order the globe follows
+  (`KeyboardsCurrentAndNext` was the English keyboard twice at the end of the boot on v266); every name of a keyboard
+  in the five values that begins with the ten-key Pinyin's identifier is made to begin with the Pinyin layout's
+  identifier (through CoreFoundation's preferences; a value is written only when something in it changed), and the
+  keyboard's settings notifications are posted. (2) `drivers/PongAdreno` (`submit/NativeAdrenoCacheLanes.h`,
+  `/chosen thor-gpu-cache-lanes = 4`): the memories of a phase of a submit's cache maintenance (362 MB in 37 maps for
+  the render server on v266, 5.9 ms for a publish and as much for an acquire) are taken one at a time by the caller
+  and three thread calls; the work is the same, the wait of the submitting thread shorter. (3) `bsd/kern/thor_load.h`
+  makes its deadline in seconds (it came every ten milliseconds); a step of a brightness fade is held at the panel's
+  minimum and the first level after the boot is not faded (`iokit/Kernel/MiniIOMobileFramebuffer.cpp`, THOR BACKLIGHT
+  V267 lines); `drivers/PongPower` asks the modem to go online until it is (v264 to v266 asked once and the modem
+  refused with QMI error 52) and logs the answers in hexadecimal (THOR SERVE V267 lines). Verified on the Mac: the
+  kernel strings against the built kernel and the parent's (104 carried, 15 new, 12 gone), every check of
+  `package.py` (the host tests of five libraries), `thor/tests/serve` (71 checks), `thor/tests/cachelanes` (three
+  builds, one under ThreadSanitizer), the loader test, the flash script in its 16 stand-in situations. Nothing of
+  v267 has run on the phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v266: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v267: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
