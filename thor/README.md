@@ -780,12 +780,34 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   to a clone of the phone's window with the loader's own code (APPLIED, equal to the changed copy), the loader test, the
   flash script in its 16 stand-in situations. Nothing of v269 has run on the phone at the time of writing.
 
+- v270 (`images/v270-unified/`, sha256 `75c43d65…`, kernel UUID `3F8D8CC1…`, checkpoint `thor-v270`, tree `14a883c5`): **the panel is lit
+  with its first frame; the live wallpaper of the lock screen at 10 frames a second; the switcher of the globe wrapped
+  in InputUI and SpringBoard and looked for again.** v269 ran on the phone (498 s): its OS patch was applied (104
+  records) and neither poster extension died again. (1) At a wake of the panel display on was sent as soon as backboardd
+  asked for it, with a framebuffer that had been made black when the panel was put out: black for 112 to 122 ms, then
+  the lock screen (104.769 s on, 104.891 s the first frame; again 308.49 and 308.60). `iokit/Kernel/MiniIOMobileFramebuffer.cpp`:
+  a request to light the panel waits under the swap lock; the presenter lights it after the first frame it shows, or
+  when no frame came within 400 ms as before; a request to put the panel out ends a wait; `THOR FB POWER V270` says
+  for sixteen lights whether a frame came. (2) MercuryPosterExtension, the live wallpaper of the lock screen, renders
+  every frame of its display link with 15.7 ms of the GPU (33 to 36 ms a submit) while the submits of the render
+  server waited 15 to 25 ms behind them. The thread sampler (rebuilt under its name) goes into that process
+  (`bsd/kern/kern_exec.c`, `kern_exit.c`) and holds the range of `-[CADisplayLink setPreferredFrameRateRange:]` at 10
+  frames a second. (3) On v269 the hook of the globe's switcher was armed in kbd when the library was loaded and no
+  class of UIKit was there (0 of 1 wrapped), and no tap on the globe is in the log at all. The sampler wraps the
+  switcher in InputUI and SpringBoard too, looks again once a second in the first thirty seconds (a method is wrapped
+  once), and says every touch-up of the globe key as the star of the keyboard hands it on. The host test has a program
+  for the display link (`hosttest/MercuryPosterExtension.m`) and one whose class of the switcher is made at run time
+  (`hosttest/late.m`: without the guard the hook calls itself and the program dies). Verified on the Mac: the kernel
+  strings against the built kernel and the parent's (121 carried, 1 new), every check of `package.py` (the host tests
+  of five libraries), the loader test, the flash script in its stand-in situations. Nothing of v270 has run on the
+  phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v269: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v270: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
