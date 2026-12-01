@@ -699,12 +699,35 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   carried, 1 new, 5 gone), every check of `package.py`, the loader test, the flash script in its 16 stand-in
   situations.
 
+- v266 (`images/v266-unified/`, sha256 `29f61ed6…`, kernel UUID `5B20EC9D…`, checkpoint `thor-v266`, tree `ced87cb7`): **the brightness
+  again, the way the community's port did it.** `iokit/Kernel/MiniIOMobileFramebuffer.cpp` has the class
+  `ThorPanelBacklight` (`/chosen thor-panel-brightness = 1`): a class of its own name whose published object
+  answers, by `getMetaClass()`, that it is of Apple's class `AppleARMBacklight`, which CoreBrightness looks for and
+  this port never starts (the collection has it in `com.apple.driver.AppleARMPlatform`, with no personality). This is
+  `drivers/PongPower/PongBacklight.cpp` of the community (`README.backlight.md`; their services62 ended as v264 did,
+  their services85 lost the desktop when the first backlight appeared, their services92: 'the user confirmed that the
+  brightness control works'): the UI adapter in the image (v158, embedded in the kernel) guards CoreBrightness at its
+  start for a service whose `PongPanel` is 'NT37705 Visionox / SM8475 DSI0', so the service carries that marker
+  although this panel is another one. Its thread waits for Apple's class (30 s at most), publishes `IODisplayParameters`
+  brightness {0, 2047}, the name `AppleARMBacklight`, `NativeSandboxGrantProcess` = backboardd (the kernel's grant
+  stands in for the sandbox's verdict on setting the properties), the marker, and registers; `setProperties` takes
+  `brightness`, `FadePeriod` (16.16 seconds, at most five) and the optional `backlight-level`; a level goes to the
+  panel as one DCS long write `51 <level >> 8> <level & 0xff>` (eleven bits, the higher byte first: read in the kernel
+  of the phone's Android family), never below 4 and 0 is 4 too, at most one command in 20 ms, along a fade, through
+  the gated command path of the refresh switch; nothing is sent before iOS asks for a level. Everything else is
+  v265's. Verified on the Mac: the kernel strings against the built kernel and the parent's (108 carried, 8 new), every
+  check of `package.py`, the loader test, the flash script in its 16 stand-in situations; read in the collection with
+  `llvm-objdump` and a scanner of `adrp`/`add`: Apple's class overrides thirteen of IOService's 168 virtual functions,
+  has one of its own, and its `start` asks its provider for functions named `function-backlight_enable`,
+  `function-backlight_enable1` and `function-backlight_update`. Nothing of v265 or v266 has run on the phone at the
+  time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v265: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v266: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
