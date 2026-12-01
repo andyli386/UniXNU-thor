@@ -8,7 +8,16 @@
 __attribute__((noinline)) static void
 pong_thrower(void)
 {
-	[NSException raise:@"PongTestException" format:@"在备忘录里归档这个对象"];
+	/* v271: an error under the exception, as under the one that ends Notes (a sentence of reason only), and a second
+	 * entry whose text is in Chinese: the library says the domain, the code, the description, the reason, the debug
+	 * description and every other entry, each letter outside the lower code page as an escape */
+	NSError *under = [NSError errorWithDomain:@"PongTestDomain" code:3851 userInfo:@{
+		@"NSDebugDescription" : @"property list written with an object of class PongTest",
+		NSLocalizedDescriptionKey : @"the data could not be written because its format is incorrect",
+		NSLocalizedFailureReasonErrorKey : @"a PongTest object was in the property list",
+	}];
+	[[NSException exceptionWithName:@"PongTestException" reason:@"在备忘录里归档这个对象"
+	                              userInfo:@{ @"pong-note" : @"a note in Chinese: 备忘录", @"NSUnderlyingErrorKey" : under }] raise];
 }
 
 int

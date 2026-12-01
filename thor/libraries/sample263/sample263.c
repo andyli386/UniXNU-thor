@@ -1320,6 +1320,141 @@ abort_handler(int signal_number, __unused siginfo_t *info, void *context)
 	__atomic_store_n(&inside, 0, __ATOMIC_RELEASE);
 }
 
+/* The letters of a string as the kernel's channel takes them: one byte for a letter of the lower code page only, a
+ * letter outside it as an escape (\xHH, one escape for a byte).  Returns the length written. */
+static size_t
+escaped(const char *letters, char *out, size_t size)
+{
+	size_t at = 0;
+	if (letters) {
+		for (size_t i = 0; letters[i] && at + 5 <= size; ++i) {
+			const unsigned char letter = (unsigned char)letters[i];
+			if (letter < 0x20 || letter > 0x7e) {
+				at += (size_t)snprintf(out + at, size - at, "\\x%02x", letter);
+			} else {
+				out[at++] = (char)letter;
+			}
+		}
+	}
+	out[at] = 0;
+	return at;
+}
+
+/* Appends text to a line that has `used` bytes: never past its end.  Returns the new length. */
+static size_t
+put(char *line, size_t size, size_t used, const char *text)
+{
+	if (!text || !*text) {
+		return used;
+	}
+	if (used >= size) {
+		return size - 1;
+	}
+	const size_t room = size - 1 - used, length = strlen(text);
+	memcpy(line + used, text, length < room ? length : room);
+	used += length < room ? length : room;
+	line[used] = 0;
+	return used;
+}
+
+/* The letters of the string that `object` answers to `tell` (domain, localizedDescription, description, ...), or a
+ * null pointer when there is none.  The answer is an object: its letters are read only through UTF8String. */
+static const char *
+letters_of(id object, SEL tell)
+{
+	const id string = ((id (*)(id, SEL))objc_msgSend)(object, tell);
+	return string ? ((const char *(*)(id, SEL))objc_msgSend)(string, sel_UTF8String) : NULL;
+}
+
+/* v271: what an exception carries beside its name and its reason.  Notes ended at every start of v268 and v269 by
+ * an exception whose reason is one sentence ("the data could not be written because its format is incorrect"): the
+ * error under it, in the userInfo, names the domain, the code and the debug description.  The entries are written in
+ * the order of their keys, so that the same exception gives the same lines; an error says its domain, its code, its
+ * description, its reason, its debug description and the error under it.  At most three lines; an own autorelease
+ * pool, for the handler may run on a thread that has none. */
+static void
+report_user_info(id exception)
+{
+	const SEL plain = sel_registerName("description"), object_for = sel_registerName("objectForKey:");
+	const SEL alloc = sel_registerName("alloc"), init = sel_registerName("init"), drain = sel_registerName("drain");
+	const SEL with_text = sel_registerName("initWithUTF8String:");
+	const id pools = (id)objc_getClass("NSAutoreleasePool"), strings = (id)objc_getClass("NSString");
+	const id pool = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(pools, alloc), init);
+	const id info = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("userInfo"));
+	const SEL all_keys = sel_registerName("allKeys"), sorted = sel_registerName("sortedArrayUsingSelector:"), compare = sel_registerName("compare:");
+	const id ordered = ((id (*)(id, SEL, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(info, all_keys), sorted, compare);
+	const unsigned count = count_of(ordered);
+	if (count) {
+		const SEL domain = sel_registerName("domain"), code = sel_registerName("code");
+		const SEL description = sel_registerName("localizedDescription"), failure = sel_registerName("localizedFailureReason");
+		const id debug_key = ((id (*)(id, SEL, const char *))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(strings, alloc), with_text, "NSDebugDescription");
+		const id underlying_key = ((id (*)(id, SEL, const char *))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(strings, alloc), with_text, "NSUnderlyingErrorKey");
+		static const char *const first_prefix = SAMPLE_PREFIX "abort: the exception's userInfo: ";
+		static const char *const next_prefix = SAMPLE_PREFIX "abort:   ";
+		char line[900], piece[320], key_text[80], number[64];
+		size_t used = put(line, sizeof line, 0, first_prefix);
+		bool any = false;
+		unsigned lines = 0;
+		for (unsigned i = 0; i < count && i < 12 && lines < 3; ++i) {
+			const id key = object_at(ordered, i);
+			const id value = ((id (*)(id, SEL, id))objc_msgSend)(info, object_for, key);
+			(void)escaped(letters_of(key, plain), key_text, sizeof key_text);
+			/* a line of the channel is at most 1000 bytes: an entry that does not fit begins a new line */
+			if (any && used + strlen(key_text) + 400 > sizeof line) {
+				(void)!emit_line("%.*s", (int)used, line);
+				lines++;
+				used = put(line, sizeof line, 0, next_prefix);
+				any = false;
+			}
+			if (any) {
+				used = put(line, sizeof line, used, "; ");
+			}
+			any = true;
+			used = put(line, sizeof line, used, key_text);
+			used = put(line, sizeof line, used, " = ");
+			if (value && class_respondsToSelector(object_getClass(value), domain)) {
+				(void)escaped(letters_of(value, domain), piece, sizeof piece);
+				used = put(line, sizeof line, used, "Error Domain=");
+				used = put(line, sizeof line, used, piece);
+				(void)snprintf(number, sizeof number, " Code=%ld", ((long (*)(id, SEL))objc_msgSend)(value, code));
+				used = put(line, sizeof line, used, number);
+				static const char *const names[2] = { "; description: ", "; reason: " };
+				for (unsigned k = 0; k < 2; ++k) {
+					(void)escaped(letters_of(value, k ? failure : description), piece, sizeof piece);
+					if (piece[0]) {
+						used = put(line, sizeof line, used, names[k]);
+						used = put(line, sizeof line, used, piece);
+					}
+				}
+				const id inner = ((id (*)(id, SEL))objc_msgSend)(value, sel_registerName("userInfo"));
+				const id debug = ((id (*)(id, SEL, id))objc_msgSend)(inner, object_for, debug_key);
+				if (debug) {
+					(void)escaped(letters_of(debug, plain), piece, sizeof piece);
+					if (piece[0]) {
+						used = put(line, sizeof line, used, "; NSDebugDescription: ");
+						used = put(line, sizeof line, used, piece);
+					}
+				}
+				const id under = ((id (*)(id, SEL, id))objc_msgSend)(inner, object_for, underlying_key);
+				if (under && class_respondsToSelector(object_getClass(under), domain)) {
+					(void)escaped(letters_of(under, domain), piece, sizeof piece);
+					used = put(line, sizeof line, used, "; under it: Error Domain=");
+					used = put(line, sizeof line, used, piece);
+					(void)snprintf(number, sizeof number, " Code=%ld", ((long (*)(id, SEL))objc_msgSend)(under, code));
+					used = put(line, sizeof line, used, number);
+				}
+			} else {
+				(void)escaped(letters_of(value, plain), piece, sizeof piece);
+				used = put(line, sizeof line, used, piece);
+			}
+		}
+		if (any) {
+			(void)!emit_line("%.*s", (int)used, line);
+		}
+	}
+	((void (*)(id, SEL))objc_msgSend)(pool, drain);
+}
+
 static void
 uncaught_handler(id exception)
 {
@@ -1336,16 +1471,7 @@ uncaught_handler(id exception)
 			 * (that of Notes in v258) is written as \xHH, one escape for a byte */
 			const char *letters = ((const char *(*)(id, SEL))objc_msgSend)(reason_object, sel_UTF8String);
 			if (letters) {
-				size_t at = 0;
-				for (size_t i = 0; letters[i] && at < sizeof reason_text - 5; ++i) {
-					const unsigned char letter = (unsigned char)letters[i];
-					if (letter < 0x20 || letter > 0x7e) {
-						at += (size_t)snprintf(reason_text + at, sizeof reason_text - at, "\\x%02x", letter);
-					} else {
-						reason_text[at++] = letters[i];
-					}
-				}
-				reason_text[at] = 0;
+				(void)escaped(letters, reason_text, sizeof reason_text);
 				reason = reason_text;
 			}
 		}
@@ -1363,6 +1489,9 @@ uncaught_handler(id exception)
 		}
 	}
 	report_frames(start, SAMPLE_PREFIX "abort:   ", stack, frames);
+	if (exception) {
+		report_user_info(exception);
+	}
 	if (uncaught_previous) {
 		uncaught_previous(exception);
 	}

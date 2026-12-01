@@ -212,7 +212,10 @@ status=$(sh -c 'DYLD_INSERT_LIBRARIES="$1" "$2" > "$3" 2> "$4"; echo $?' _ "$wor
 test "$status" = 134
 grep -q '^Pong Sample: v263: abort: an exception was not caught: PongTestException: \\xe5\\x9c\\xa8\\xe5\\xa4\\x87\\xe5\\xbf\\x98\\xe5\\xbd\\x95\\xe9\\x87\\x8c\\xe5\\xbd\\x92\\xe6\\xa1\\xa3\\xe8\\xbf\\x99\\xe4\\xb8\\xaa\\xe5\\xaf\\xb9\\xe8\\xb1\\xa1; its call stack, innermost first: .*crash-exception+0x[0-9a-f]*' "$work/err3"
 grep -q '^Pong Sample: v263: abort: signal 6; the frames of this thread, innermost first: libsystem_kernel\.dylib+0x[0-9a-f]* .*crash-exception+0x[0-9a-f]*' "$work/err3"
-test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err3")" = 2
+test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err3")" = 3
+# v271: the error under the exception and the other entry of its userInfo, in the order of the keys, every letter
+# outside the lower code page as an escape
+grep -F -x -- 'Pong Sample: v263: abort: the exception'"'"'s userInfo: NSUnderlyingErrorKey = Error Domain=PongTestDomain Code=3851; description: the data could not be written because its format is incorrect; reason: a PongTest object was in the property list; NSDebugDescription: property list written with an object of class PongTest; pong-note = a note in Chinese: \xe5\xa4\x87\xe5\xbf\x98\xe5\xbd\x95' "$work/err3"
 # the other lines are Foundation's own report of the exception (it goes on after the library's handler)
 test "$(grep -v '^Pong Sample: v263: ' "$work/err3" | grep -vc -E '^(\*\*\* |[[:space:]]*[0-9]+[[:space:]]|[[:space:]]*[()][[:space:]]*$|libc\+\+abi)')" = 0
 

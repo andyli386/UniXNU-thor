@@ -51,6 +51,20 @@ int main(void)
 		level1((volatile int *)0x123456789);
 		return 0;
 	}
+	if (!strcmp(name, "runningboardd")) {
+		/* v271: the lines of the daemon that suspends and resumes applications: only those with a word of the
+		   life of a process are passed on */
+		fprintf(stderr, "noise: a line about nothing at all\n");
+		fprintf(stderr, "RBProcess: app<com.apple.Preferences>:324 Ignoring suspend because this process is not lifecycle managed\n");
+		fprintf(stderr, "RBProcess: app<com.apple.Preferences>:324 Suspending task.\n");
+		fprintf(stderr, "[assertion] a line about an assertion and nothing else\n");
+		fprintf(stderr, "RBProcess: app<com.apple.Preferences>:324 Resuming task.\n");
+		fprintf(stderr, "RBProcess: app<com.apple.Preferences>:324 pid_resume() returned unexpected error 5: Input/output error\n");
+		fprintf(stderr, "RBProcess: Received termination request from SpringBoard on app<com.apple.Preferences>:324 with context exit\n");
+		fprintf(stderr, "noise: the last line\n");
+		usleep(400000);
+		return 0;
+	}
 	if (!strcmp(name, "SpringBoard")) {
 		fprintf(stderr, "noise: a line about nothing at all\n");
 		fprintf(stderr, "SpringBoard: an error line of the noisy kind\n");

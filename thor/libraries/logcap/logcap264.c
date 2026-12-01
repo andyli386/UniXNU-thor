@@ -30,6 +30,12 @@
  * opened (2026-11-27 19:52).  It is in crash mode now: its last 40 lines, the signal, the registers and the
  * frames are passed on when it dies.  Matched by name alone (its path was not read from this system).
  *
+ * v271 (2026-12-01): runningboardd is captured in a mode of its own (MODE_LIFECYCLE): its lines with a word of the
+ * life of a process (suspending, resuming, terminating, exiting) are passed on, up to 400, and its os_log is
+ * mirrored for half an hour.  Why: nine watchdog reports of Settings over seven boots ("Failed to terminate
+ * gracefully after 5.0s") show the application suspended by runningboardd at the moment of the kill, and nothing in
+ * the kernel's log says whether a resume was asked for.  The other processes keep their policy of v264.
+ *
  * The rest of this header is v245's.
  *
  * Pong log capture v245: v244 with PosterBoard added to the processes whose death is reported, and the
@@ -80,7 +86,7 @@
 #define FRAME_LINES 8            /* six frame records to a line */
 #define ALT_STACK_BYTES 65536
 
-enum { MODE_KEYWORDS = 1, MODE_CRASH = 2, MODE_STABILITY = 4 };
+enum { MODE_KEYWORDS = 1, MODE_CRASH = 2, MODE_STABILITY = 4, MODE_LIFECYCLE = 8 };
 
 struct policy {
 	const char *name;
@@ -120,6 +126,12 @@ static const struct policy policies[] = {
 	 * had no Metal device: one capture a start says why if they still die with one. */
 	{ "AegirPoster", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0, 0 },
 	{ "KaleidoscopePoster", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0, 0 },
+	/* v271: the daemon that suspends applications (pid_suspend) and resumes them.  On v268 and before, Settings was
+	 * killed by the exit watchdog ("Failed to terminate gracefully after 5.0s", nine reports over seven boots) while
+	 * it was suspended by this daemon: nothing in the kernel's log says whether a resume was asked for and what
+	 * pid_resume() answered.  Its os_log is mirrored for half an hour; lines with a word of the life of a process
+	 * are passed on (lifecycle_words).  Mode 8 only: no last lines are kept for a death. */
+	{ "runningboardd", MODE_LIFECYCLE, 400, 0, 1800, 0, 0, 0 },
 };
 /* In lower case: a line belongs to a group when it contains one of its words (case-insensitive). */
 static const char *const wallpaper_words[] = {
@@ -137,6 +149,12 @@ static const char *const indicators[] = {
 	"metal", "mtl", "pencil", "pkcanvas", "unsupport", "invalid", "nil", "denied", "not allowed",
 	/* v245: the keyboard asks for a layout the system does not have ("... resulted in (null)") */
 	"(null)", "layoutstar", "keyboardname", "mtlcompute", "pipeline", "function", "library",
+};
+/* v271: the words of the life of a process as runningboardd tells it ("Suspending task.", "Resuming task.",
+ * "pid_resume() returned error %d", "Received termination request from ...", "termination reported by launchd").
+ * In lower case, as the other lists. */
+static const char *const lifecycle_words[] = {
+	"suspend", "resum", "terminat", "exit", "watchdog", "graceful", "launchd",
 };
 /* v264: what tells of a desktop that dies or is restarted.  In lower case, as the other lists. */
 static const char *const stability_words[] = {
@@ -321,6 +339,12 @@ take_line(const char *line, size_t bytes)
 			__atomic_add_fetch(&passed, 1U, __ATOMIC_RELAXED);
 			keep = true;
 		}
+	}
+	if ((me->mode & MODE_LIFECYCLE) && !keep &&
+	    contains(line, bytes, lifecycle_words, sizeof lifecycle_words / sizeof lifecycle_words[0]) &&
+	    __atomic_load_n(&passed, __ATOMIC_RELAXED) < me->lines) {
+		__atomic_add_fetch(&passed, 1U, __ATOMIC_RELAXED);
+		keep = true;
 	}
 	if ((me->mode & MODE_KEYWORDS) && !keep) {
 		size_t count = sizeof wallpaper_words / sizeof wallpaper_words[0];
