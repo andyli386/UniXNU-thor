@@ -4,7 +4,8 @@
    wrapped.  The program makes the class of the switcher two seconds in, as a class made at run time, and the library
    looks again once a second in its first seconds.  The star's method, wrapped when the library was loaded, must not be
    wrapped a second time (then the hook would call itself and the program would not end).  The program prints what it
-   handed on and what the switcher answered. */
+   handed on and what the switcher answered.  v273: it lives fourteen seconds, until the library has measured in it the
+   cost of a call into the kernel (at the twelfth tick), which its line must say is this process's. */
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -52,8 +53,10 @@ main(void)
 		objc_registerClassPair(late);
 		id switcher = [[late alloc] init];
 		NSString *first = ((id (*)(id, SEL, BOOL))objc_msgSend)(switcher, @selector(inputModeIdentifierWithNextFlag:), YES);
-		/* the library looks again once a second: three seconds are enough for two looks */
-		sleep(3);
+		/* the library looks again once a second: two seconds are enough for two looks.  v273: the program then lives
+		 * on to its fourteenth second, for at its twelfth the library measures in this process what a call into the
+		 * kernel costs and names the process in its line: until v272 the look again had written "again" over that name. */
+		sleep(14);
 		NSString *second = ((id (*)(id, SEL, BOOL))objc_msgSend)(switcher, @selector(inputModeIdentifierWithNextFlag:), YES);
 		tap();
 		printf("1 the star handed on %u touch-ups (one before the switcher's class was there, one after it came)\n", star.handed);

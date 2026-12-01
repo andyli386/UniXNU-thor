@@ -20,6 +20,12 @@
 # stand-in of a display link of another name, whose frame rate range the library holds at 10 a second).  And the look
 # again (late.m: the class of the switcher is made at run time two seconds in; the library wraps it in a later look and
 # does not wrap the star a second time).
+# v273: the program of the look again lives fourteen seconds, until the library has measured in it the cost of a call into
+# the kernel (at the twelfth tick): its line names the process, which until v272 the look again had written over with
+# "again".  And a seventh program (hostile.m, four modes) ends by what Apple's own exceptions never carry: a key that
+# compares not under a false error whose domain is a number, sixteen long entries, a userInfo that is an array, an
+# object that is no exception.  Every object is asked first (an exception thrown in the handler of one ends the process
+# without a line), at most three lines are given to a userInfo, and the program still ends by SIGABRT.
 set -euo pipefail
 trap 'echo "host test of the library of v263: the check that failed (line $LINENO): $BASH_COMMAND" >&2' ERR
 here=$(cd "$(dirname "$0")" && pwd)
@@ -28,7 +34,7 @@ work=$(mktemp -d)
 missing() { echo "host test of the library of v263: the check that failed: this line is not in $1: $2" >&2; return 1; }
 show() {
   local status=$?
-  for f in out err out2 err2 out3 err3 out4 err4 out5 err5 out6 err6 out7 err7; do
+  for f in out err out2 err2 out3 err3 out4 err4 out5 err5 out6 err6 out7 err7 out8 err8; do
     if [ "$status" != 0 ] && [ -e "$work/$f" ]; then
       echo "host test of the library of v263: check failed (exit status $status); $f:" >&2
       sed 's/^/   /' "$work/$f" | tail -n 60 >&2 || true
@@ -38,10 +44,14 @@ show() {
 }
 trap show EXIT
 xcrun clang -dynamiclib -Os -Wall -Wextra -Werror -DPONG_SAMPLE_HOSTTEST "$here/../sample263.c" -lobjc -framework CoreFoundation -o "$work/libpong-sample.dylib"
-for program in main noprobe crash-exception crash-abort switcher MercuryPosterExtension late; do
+for program in main noprobe crash-exception crash-abort switcher MercuryPosterExtension late hostile; do
   # the program of main.m is called hostsample: its image names its frames
   xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/$program.m" -o "$work/$([ "$program" = main ] && echo hostsample || echo "$program")"
 done
+# v273: the program of the look again runs its fourteen seconds in the background while the others run
+status=0
+DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/late" >"$work/out7" 2>"$work/err7" &
+late_pid=$!
 status=0
 DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/hostsample" >"$work/out" 2>"$work/err" || status=$?
 test "$status" = 0
@@ -270,7 +280,7 @@ echo "== wallpaper: exit status 0; the live wallpaper's display link is held at 
 # v270: the look again: the star is wrapped when the library is loaded (it says so); the class of the switcher is made
 # two seconds in, and the library looks again once a second in its first seconds; the star is not wrapped twice
 status=0
-DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/late" >"$work/out7" 2>"$work/err7" || status=$?
+wait "$late_pid" || status=$?
 test "$status" = 0
 has7() { grep -F -x -- "$1" "$work/out7" >/dev/null || missing "out7" "$1"; }
 has7 '1 the star handed on 2 touch-ups (one before the switcher'"'"'s class was there, one after it came)'
@@ -283,12 +293,61 @@ has_fixed7 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed 
 has_fixed7 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed on by the star (2; a long press 0)'
 grep -q -F 'Pong Sample: v263: switcher: in again: 1 of 1 methods of the globe'"'"'s switcher are wrapped (' "$work/fixed7" || { echo "host test of the library of v263: the check that failed: the look again did not wrap the switcher made at run time" >&2; exit 1; }
 test "$(grep -c "touch-up is handed on by the star" "$work/fixed7")" = 2
-echo "== late: exit status 0; the star handed on two touch-ups (wrapped once), the switcher made at run time is wrapped by a look again"
+# v273: the cost of a call into the kernel, measured once in this process at the twelfth tick, names the process: the
+# look again, asked with "again", must not have written that over its name (until v272 the line said "in again")
+grep -q '^Pong Sample: v263: cost of a call in late (wall us and processor us for one call): getpid [0-9.]*/[0-9.]*; sysctlbyname [0-9.]*/[0-9.]*; ' "$work/fixed7" || { echo "host test of the library of v263: the check that failed: the cost of a call is not said in the name of the program late after a look again (the line is: $(grep '^Pong Sample: v263: cost of a call' "$work/fixed7"))" >&2; exit 1; }
+test "$(grep -c 'cost of a call in again' "$work/fixed7")" = 0
+test "$(grep -c 'cost of a call' "$work/fixed7")" = 1
+echo "== late: exit status 0; the star handed on two touch-ups (wrapped once), the switcher made at run time is wrapped by a look again, and the cost of a call into the kernel is said in the name of the process after it"
+
+# v273: hostile.m, four modes.  Until v272 the library sorted the keys of a userInfo by compare:, read as an error
+# anything that answered domain and code (and its domain as a string), asked the userInfo for allKeys as if it were a
+# dictionary, and sent name and reason to whatever was thrown; and it wrote a fourth line after three.  Each mode ends by
+# SIGABRT with no line of another kind and no line too long for the channel.
+hostile() {
+  hostile_status=$(sh -c 'DYLD_INSERT_LIBRARIES="$1" "$2" "$3" > "$4" 2> "$5"; echo $?' _ "$work/libpong-sample.dylib" \
+      "$work/hostile" "$1" "$work/out8" "$work/err8" 2>/dev/null)
+  if [ "$hostile_status" != 134 ] || [ "$(awk '{ if (length($0) > 1000) bad++ } END { print bad + 0 }' "$work/err8")" != 0 ] || \
+     [ "$(grep -v '^Pong Sample: v263: ' "$work/err8" | grep -vc -E '^(\*\*\* |[[:space:]]*[0-9]+[[:space:]]|[[:space:]]*[()][[:space:]]*$|libc\+\+abi)')" != 0 ]; then
+    echo "host test of the library of v263: the check that failed: the hostile mode $1 did not end by SIGABRT with no line of another kind and none too long" >&2
+    return 1
+  fi
+}
+count8() { grep -F -x -c -- "$1" "$2" || true; }      # the line, the file
+hostile keys
+test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err8")" = 3
+# the exception is named with Chinese letters: in its name too, every byte outside the lower code page is an escape
+grep -q '^Pong Sample: v263: abort: an exception was not caught: Pong\\xe5\\xa4\\x87\\xe5\\xbf\\x98\\xe5\\xbd\\x95Exception: hostile; its call stack, innermost first: CoreFoundation+0x[0-9a-f]* libobjc\.A\.dylib+0x[0-9a-f]* hostile+0x[0-9a-f]* ' "$work/err8" || { echo "host test of the library of v263: the check that failed: the name of an exception with Chinese letters is not written as escapes" >&2; exit 1; }
+# the keys in the order of their letters, by this library itself: the one that compares not has its place; the false
+# error says its description (it is no NSError, though it answers domain and code); NSNull, a number and a Chinese
+# string say what they are; a key without letters comes last, by its class; the error under the error whose own
+# userInfo holds things that are not errors
+sed -E 's/description: [^;]*\(PongOuter error 5\.\);/description: (the description Foundation gives an error of no userInfo);/' "$work/err8" >"$work/fixed8"
+test "$(count8 'Pong Sample: v263: abort: the exception'"'"'s userInfo: NSUnderlyingErrorKey = Error Domain=PongOuter Code=5; description: (the description Foundation gives an error of no userInfo); pong-fake = a fake error; pong-note = a note in Chinese: \xe5\xa4\x87\xe5\xbf\x98\xe5\xbd\x95; pong-null = <null>; pong-number = 3851; pong.key.1 = the value of a key that compares not; pong.under = Error Domain=PongUnder Code=91; description: outer description; reason: outer reason; NSDebugDescription: the debug text; <PongMuteKey> = the value of a key without letters' "$work/fixed8")" = 1
+# sixteen entries of 143 letters (a value of 140): three lines (five entries each) and the last counts the one not written;
+# and the x's of every value whole (122 after "entry": none cut by the end of a line)
+hostile long
+test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err8")" = 5
+test "$(grep -c '^Pong Sample: v263: abort: .*userInfo: pong-00 = 00 value of the entryx*; pong-01 = 01 value of the entryx*; pong-02 = 02 value of the entryx*; pong-03 = 03 value of the entryx*; pong-04 = 04 value of the entryx*$' "$work/err8")" = 1
+test "$(grep -c '^Pong Sample: v263: abort:   pong-05 = 05 value of the entryx*; pong-06 = 06 value of the entryx*; pong-07 = 07 value of the entryx*; pong-08 = 08 value of the entryx*; pong-09 = 09 value of the entryx*$' "$work/err8")" = 1
+test "$(grep -c '^Pong Sample: v263: abort:   pong-10 = 10 value of the entryx*; pong-11 = 11 value of the entryx*; pong-12 = 12 value of the entryx*; pong-13 = 13 value of the entryx*; pong-14 = 14 value of the entryx*; 1 more not written$' "$work/err8")" = 1
+test "$(awk '{ n = split($0, t, /[ ;]/); for (i = 1; i <= n; i++) if (t[i] ~ /^entryx+$/) { if (length(t[i]) != 127) bad++; values++ } } END { print bad + 0, values + 0 }' "$work/err8")" = "0 15"
+# a userInfo that is an array: no line for it; the thrown thing is said by its class and its description
+hostile array
+test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err8")" = 2
+sed -E 's/not caught: [A-Za-z_0-9]+: /not caught: <its class>: /' "$work/err8" >"$work/fixed8"
+test "$(count8 'Pong Sample: v263: abort: an exception was not caught: <its class>: (\x0a    one\x0a); its call stack, innermost first:' "$work/fixed8")" = 1
+# an object that is no exception is thrown, of a class with Chinese letters in its name: its class and its description,
+# escaped; no call stack
+hostile object
+test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err8")" = 2
+test "$(count8 'Pong Sample: v263: abort: an exception was not caught: PongThrown\xe5\xa4\x87\xe5\xbf\x98\xe5\xbd\x95: an object that is not an exception; its call stack, innermost first:' "$work/err8")" = 1
+echo "== hostile: four modes, each ended by SIGABRT; the keys of a userInfo in the order of their letters with a key that compares not and one without letters last; a name with Chinese letters is escaped; a false error says its description; NSNull, a number and a Chinese string are said; sixteen long entries take three lines and the last counts the one not written; a userInfo that is an array and an object that is no exception end without the library throwing"
 # no line of the library is longer than the channel takes, and every line carries the prefix
 for f in err err2 err4 err5 err6 err7; do
   test "$(awk '{ if (length($0) > 1000) bad++ } END { print bad + 0 }' "$work/$f")" = 0
   test "$(grep -vc '^Pong Sample: v263: ' "$work/$f")" = 0
 done
 grep '^Pong Sample: v263: ' "$work/err3" | awk '{ if (length($0) > 1000) bad++ } END { exit bad + 0 }'
-echo "== hostsample: exit status 0; the burning thread was the busiest in at least eight seconds and had sixteen looks at chance instants in each of them, none a stop of a millisecond, with its user's and kernel's time told apart and its places named by each frame's place in its image and the stack of the first place; the library's own thread was never looked at; the cost of a call into the kernel was measured once, and the cost of a change of thread (a thread that only runs in user mode was stopped twenty times and found in user code in at least fifteen of them, with eight threads of the lowest priority running too; another thread was woken and answered; two milliseconds in user mode were counted as the user's time); the storm of pong.storm was reported; the keyboard's layout was read after UIKit's work in the application that shows it (the traits of the screen, the size for an input mode with its width raised to the screen's and the keyboard's default size, the keyplanes asked for, the input mode at the show, the views with those below the star and below its keyplane view, the key hit, the change of keyplane), the next input mode the globe takes was read from the controller of the input modes with its lists, the test of v263 was made on the sampler's own thread (a thread that ended between the listing and the watch kept no watch: with the program asking for the guard exceptions iOS delivers, no port the library had no right to was named), and the question to MobileGestalt once, with the answers of the test; the host views as the stand-ins place them, three times; a program without the classes had nothing wrapped; a program that ended by an exception whose reason is in Chinese said it byte by byte as escapes and one that ended by abort said its frames, and both still died of SIGABRT"
+echo "== hostsample: exit status 0; the burning thread was the busiest in at least eight seconds and had sixteen looks at chance instants in each of them, none a stop of a millisecond, with its user's and kernel's time told apart and its places named by each frame's place in its image and the stack of the first place; the library's own thread was never looked at; the cost of a call into the kernel was measured once, and the cost of a change of thread (a thread that only runs in user mode was stopped twenty times and found in user code in at least fifteen of them, with eight threads of the lowest priority running too; another thread was woken and answered; two milliseconds in user mode were counted as the user's time); the storm of pong.storm was reported; the keyboard's layout was read after UIKit's work in the application that shows it (the traits of the screen, the size for an input mode with its width raised to the screen's and the keyboard's default size, the keyplanes asked for, the input mode at the show, the views with those below the star and below its keyplane view, the key hit, the change of keyplane), the next input mode the globe takes was read from the controller of the input modes with its lists, the test of v263 was made on the sampler's own thread (a thread that ended between the listing and the watch kept no watch: with the program asking for the guard exceptions iOS delivers, no port the library had no right to was named), and the question to MobileGestalt once, with the answers of the test; the host views as the stand-ins place them, three times; a program without the classes had nothing wrapped; a program that ended by an exception whose reason is in Chinese said it byte by byte as escapes and one that ended by abort said its frames, and both still died of SIGABRT; after a look again the cost of a call is said in the name of the process; four hostile throws (a key that compares not, a false error, sixteen long entries, a userInfo that is an array, an object that is no exception) took no exception out of the library and still died of SIGABRT"
 echo "host test of the library of v263 passed"

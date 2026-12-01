@@ -36,6 +36,11 @@
  * gracefully after 5.0s") show the application suspended by runningboardd at the moment of the kill, and nothing in
  * the kernel's log says whether a resume was asked for.  The other processes keep their policy of v264.
  *
+ * v273 (2026-12-02): when the thread of the phases cannot be made, the mirroring of os_log is switched off at once
+ * and the handlers of a fatal signal are armed there and then (until v272 the mirroring stayed on, with info and
+ * debug messages, for the life of the process); the first line of a captured process says so.  The host test reads
+ * that line now too (it goes to its file as it goes to the kernel's channel).
+ *
  * The rest of this header is v245's.
  *
  * Pong log capture v245: v244 with PosterBoard added to the processes whose death is reported, and the
@@ -643,14 +648,40 @@ log_capture(void)
 	 * a process writes itself (an uncaught exception's reason, for one) is seen. */
 	const int mirrored = pong_trace_flags(1, 1);
 	pthread_t phases;
-	if (pthread_create(&phases, NULL, mirror_phases, (void *)me) == 0) {
+	/* v273: without the thread of the phases nobody would switch the mirroring off, nor down from info and debug to the
+	 * default level, nor arm the handlers for a fatal signal: until v272 a thread that could not be made left the
+	 * mirroring on for the life of the process.  It is switched off at once and the handlers are armed here.  (The host
+	 * test makes no thread: PONG_LOGCAP_TEST_NO_PHASES, with its file.) */
+	bool phased = true;
+	if ((test_file && getenv("PONG_LOGCAP_TEST_NO_PHASES")) || pthread_create(&phases, NULL, mirror_phases, (void *)me) != 0) {
+		(void)pong_trace_flags(0, 0);
+		arm_fatal_handlers();
+		phased = false;
+	} else {
 		(void)pthread_detach(phases);
 	}
-	char line[160];
+	const char *mirror = "not mirrored";
+	if (mirrored) {
+		mirror = phased ? "mirrored" : "off again: the thread of its phases could not be made";
+	} else if (!phased) {
+		mirror = "not mirrored; the thread of its phases could not be made";
+	}
+	char line[256];
 	int length = snprintf(line, sizeof line, "Pong Probe: log v264: capturing the error output of %s (mode %d, up to %u and %u lines, %u s, os_log %s%s)",
-	    me->name, me->mode, me->lines, me->other_lines, me->seconds, mirrored ? "mirrored" : "not mirrored",
-	    me->verbose_lines ? "; every line at first" : "");
-	if (length > 0 && (size_t)length < sizeof line && !test_file) {
-		(void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)length + 1);
+	    me->name, me->mode, me->lines, me->other_lines, me->seconds, mirror, me->verbose_lines ? "; every line at first" : "");
+	if (length > 0 && (size_t)length < sizeof line) {
+		if (test_file) {
+			/* v273: the host test's file gets this line as it is (it carries the kernel channel's prefix itself), so
+			 * that the test reads what the phone's log gets first */
+			int fd = open(test_file, O_WRONLY | O_APPEND | O_CREAT, 0644);
+			if (fd >= 0) {
+				ssize_t ignored = write(fd, line, (size_t)length);
+				ignored = write(fd, "\n", 1);
+				(void)ignored;
+				close(fd);
+			}
+		} else {
+			(void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)length + 1);
+		}
 	}
 }

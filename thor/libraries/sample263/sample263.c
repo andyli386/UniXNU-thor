@@ -97,6 +97,15 @@
  * takes no right is not made (the first three such threads are told), and a right once taken is let go with
  * mach_port_deallocate, which works for a dead name as well.
  *
+ * v273 (2026-12-02; found by an independent review of the libraries of v270 to v272): what an uncaught exception says
+ * can no longer throw (an exception thrown in the handler of one ends the process without a line).  The keys of a
+ * userInfo are put in the order of their letters by this library itself (until v272 they were sorted by compare:,
+ * which a key may not answer); a value is read as an error only when it is an NSError; a userInfo that is no
+ * dictionary gives no line; an object that is no exception is said by its class and its description; and at most
+ * three lines are written, the last counting what was not written (until v272 a fourth came after three).  And the
+ * later looks of the globe's switcher no longer write "again" over the name of the process, which the lines of the
+ * costs print.
+ *
  * Limits: the first 40 busy seconds are each told, then one in four (no look is taken in a second that will not be
  * told); at most 2000 lines a
  * process in one boot; the first three seconds after the library is loaded are not looked at.  The kernel takes the
@@ -1357,141 +1366,283 @@ put(char *line, size_t size, size_t used, const char *text)
 	return used;
 }
 
+/* v273: the lines of an abort use it before the tracer's own reads (it is defined with them, below) */
+static bool key_answers(id object, SEL getter);
+
+/* v273: whether `object` is of the class named (isKindOfClass:, which the object answers itself).  A value of a
+ * userInfo is read as an error only when it is an NSError: until v272 anything that answered domain and code was,
+ * and the answer to domain was read as a string whatever it was. */
+static bool
+of_class(id object, const char *class_name)
+{
+	const Class wanted = (Class)objc_getClass(class_name);
+	const SEL is_kind = sel_registerName("isKindOfClass:");
+	return object && wanted && class_respondsToSelector(object_getClass(object), is_kind) &&
+	    ((BOOL (*)(id, SEL, Class))objc_msgSend)(object, is_kind, wanted);
+}
+
 /* The letters of the string that `object` answers to `tell` (domain, localizedDescription, description, ...), or a
- * null pointer when there is none.  The answer is an object: its letters are read only through UTF8String. */
+ * null pointer when there is none.  The answer is an object: its letters are read only through UTF8String.
+ * v273: an object that does not answer `tell`, or that answers anything but a string, gives nothing.  An exception
+ * thrown in the handler of one is thrown where nothing catches it: the process would end without a line. */
 static const char *
 letters_of(id object, SEL tell)
 {
+	if (!key_answers(object, tell)) {
+		return NULL;
+	}
 	const id string = ((id (*)(id, SEL))objc_msgSend)(object, tell);
-	return string ? ((const char *(*)(id, SEL))objc_msgSend)(string, sel_UTF8String) : NULL;
+	return key_answers(string, sel_UTF8String) ? ((const char *(*)(id, SEL))objc_msgSend)(string, sel_UTF8String) : NULL;
 }
 
 /* v271: what an exception carries beside its name and its reason.  Notes ended at every start of v268 and v269 by
  * an exception whose reason is one sentence ("the data could not be written because its format is incorrect"): the
- * error under it, in the userInfo, names the domain, the code and the debug description.  The entries are written in
- * the order of their keys, so that the same exception gives the same lines; an error says its domain, its code, its
- * description, its reason, its debug description and the error under it.  At most three lines; an own autorelease
- * pool, for the handler may run on a thread that has none. */
+ * error under it, in the userInfo, names the domain, the code and the debug description.  At most three lines; an own
+ * autorelease pool, for the handler may run on a thread that has none.
+ * v273: nothing here sends a message the object may not answer, so nothing here throws (until v272 the keys were
+ * sorted by compare:, which a key may not answer; the userInfo was asked for allKeys though it may be no dictionary;
+ * and the last line came after three, so four were written).  The entries are put in the order of their keys' letters
+ * by this library itself; what is not written is counted in the last line. */
+#define USERINFO_KEYS 60         /* the most entries of one userInfo that are read */
+#define USERINFO_LINES 3         /* the lines one userInfo is given */
+
+/* One entry of a userInfo: its key, its value and the letters of the key, for the order. */
+struct userinfo_entry {
+	id key, value;
+	const char *text;
+};
+
+/* The value of the entry of `dictionary` whose key says `name`, or nil. */
+static id
+entry_of(id dictionary, const char *name, SEL all_keys, SEL object_for, SEL plain)
+{
+	if (!key_answers(dictionary, all_keys) || !key_answers(dictionary, object_for)) {
+		return nil;
+	}
+	const id keys = ((id (*)(id, SEL))objc_msgSend)(dictionary, all_keys);
+	if (!key_answers(keys, sel_count) || !key_answers(keys, sel_objectAtIndex)) {
+		return nil;
+	}
+	for (unsigned i = 0; i < count_of(keys); ++i) {
+		const id key = object_at(keys, i);
+		const char *letters = letters_of(key, plain);
+		if (letters && !strcmp(letters, name)) {
+			return ((id (*)(id, SEL, id))objc_msgSend)(dictionary, object_for, key);
+		}
+	}
+	return nil;
+}
+
+/* Appends to `out` what an NSError says: its domain, its code, its description, its reason, its debug description
+ * and the error under it.  Returns the new length. */
+static size_t
+put_error(char *out, size_t size, size_t used, id error, SEL all_keys, SEL object_for, SEL plain)
+{
+	const SEL domain = sel_registerName("domain"), code = sel_registerName("code");
+	const SEL user_info = sel_registerName("userInfo");
+	char piece[320], number[64];
+	(void)escaped(letters_of(error, domain), piece, sizeof piece);
+	used = put(out, size, used, "Error Domain=");
+	used = put(out, size, used, piece);
+	if (key_answers(error, code)) {
+		(void)snprintf(number, sizeof number, " Code=%ld", ((long (*)(id, SEL))objc_msgSend)(error, code));
+		used = put(out, size, used, number);
+	}
+	static const char *const names[2] = {"; description: ", "; reason: "};
+	const SEL tells[2] = {sel_registerName("localizedDescription"), sel_registerName("localizedFailureReason")};
+	for (unsigned k = 0; k < 2; ++k) {
+		(void)escaped(letters_of(error, tells[k]), piece, sizeof piece);
+		if (piece[0]) {
+			used = put(out, size, used, names[k]);
+			used = put(out, size, used, piece);
+		}
+	}
+	const id inner = key_answers(error, user_info) ? ((id (*)(id, SEL))objc_msgSend)(error, user_info) : nil;
+	(void)escaped(letters_of(entry_of(inner, "NSDebugDescription", all_keys, object_for, plain), plain), piece, sizeof piece);
+	if (piece[0]) {
+		used = put(out, size, used, "; NSDebugDescription: ");
+		used = put(out, size, used, piece);
+	}
+	const id under = entry_of(inner, "NSUnderlyingErrorKey", all_keys, object_for, plain);
+	if (of_class(under, "NSError")) {
+		(void)escaped(letters_of(under, domain), piece, sizeof piece);
+		used = put(out, size, used, "; under it: Error Domain=");
+		used = put(out, size, used, piece);
+		if (key_answers(under, code)) {
+			(void)snprintf(number, sizeof number, " Code=%ld", ((long (*)(id, SEL))objc_msgSend)(under, code));
+			used = put(out, size, used, number);
+		}
+	}
+	return used;
+}
+
+static void
+userinfo_lines(id exception)
+{
+	const SEL plain = sel_registerName("description"), object_for = sel_registerName("objectForKey:");
+	const SEL user_info = sel_registerName("userInfo"), all_keys = sel_registerName("allKeys");
+	if (!key_answers(exception, user_info)) {
+		return;
+	}
+	const id info = ((id (*)(id, SEL))objc_msgSend)(exception, user_info);
+	if (!key_answers(info, all_keys) || !key_answers(info, object_for)) {
+		return;
+	}
+	const id keys = ((id (*)(id, SEL))objc_msgSend)(info, all_keys);
+	if (!key_answers(keys, sel_count) || !key_answers(keys, sel_objectAtIndex)) {
+		return;
+	}
+	const unsigned whole = count_of(keys);
+	struct userinfo_entry entries[USERINFO_KEYS];
+	unsigned count = 0;
+	for (unsigned i = 0; i < whole && count < USERINFO_KEYS; ++i) {
+		entries[count].key = object_at(keys, i);
+		entries[count].value = ((id (*)(id, SEL, id))objc_msgSend)(info, object_for, entries[count].key);
+		entries[count].text = letters_of(entries[count].key, plain);
+		++count;
+	}
+	/* The order of the keys' letters (the same exception gives the same lines); a key without letters comes after
+	 * every key with letters: it does not move, and every key with letters moves past it (v273: the first forms of this
+	 * sort put such a key at the front, or left it where the dictionary had enumerated it). */
+	for (unsigned i = 1; i < count; ++i) {
+		const struct userinfo_entry one = entries[i];
+		unsigned j = i;
+		for (; j > 0; j--) {
+			const char *before = entries[j - 1].text;
+			if (!one.text || (before && strcmp(before, one.text) <= 0)) {
+				break;
+			}
+			entries[j] = entries[j - 1];
+		}
+		entries[j] = one;
+	}
+
+	static const char *const starts[USERINFO_LINES] = {SAMPLE_PREFIX "abort: the exception's userInfo: ", SAMPLE_PREFIX "abort:   "};
+	char line[900], entry_text[640], piece[320], number[64];
+	unsigned lines = 0;             /* the lines written so far: the next is the one after them */
+	size_t used = put(line, sizeof line, 0, starts[0]);
+	bool any = false;
+	unsigned i = 0;
+	for (; i < count; ++i) {
+		size_t written = 0;
+		if (entries[i].text) {
+			/* the letters it was ordered by (a description asked twice may not be the same) */
+			(void)escaped(entries[i].text, piece, sizeof piece);
+			written = put(entry_text, sizeof entry_text, 0, piece);
+		} else {
+			/* a key without letters: its class, escaped as every other text is */
+			const char *class_name = class_getName(object_getClass(entries[i].key));
+			char name_text[136];
+			(void)escaped(class_name ? class_name : "?", name_text, sizeof name_text);
+			(void)snprintf(piece, sizeof piece, "<%.120s>", name_text);
+			written = put(entry_text, sizeof entry_text, 0, piece);
+		}
+		written = put(entry_text, sizeof entry_text, written, " = ");
+		if (of_class(entries[i].value, "NSError")) {
+			written = put_error(entry_text, sizeof entry_text, written, entries[i].value, all_keys, object_for, plain);
+		} else {
+			(void)escaped(letters_of(entries[i].value, plain), piece, sizeof piece);
+			written = put(entry_text, sizeof entry_text, written, piece);
+		}
+		/* a line of the channel is at most 1000 bytes: an entry that does not fit begins a new line, until the last
+		 * line; there the entry and those after it are counted */
+		if (any && used + written + 48 > sizeof line) {
+			if (lines + 1 >= USERINFO_LINES) {
+				break;
+			}
+			(void)!emit_line("%.*s", (int)used, line);
+			++lines;
+			used = put(line, sizeof line, 0, starts[1]);
+			any = false;
+		}
+		if (any) {
+			used = put(line, sizeof line, used, "; ");
+		}
+		used = put(line, sizeof line, used, entry_text);
+		any = true;
+	}
+	const unsigned not_written = whole - i;
+	if (not_written) {
+		(void)snprintf(number, sizeof number, "; %u more not written", not_written);
+		used = put(line, sizeof line, used, number);
+		any = true;
+	}
+	if (any) {
+		(void)!emit_line("%.*s", (int)used, line);
+	}
+}
+
 static void
 report_user_info(id exception)
 {
-	const SEL plain = sel_registerName("description"), object_for = sel_registerName("objectForKey:");
 	const SEL alloc = sel_registerName("alloc"), init = sel_registerName("init"), drain = sel_registerName("drain");
-	const SEL with_text = sel_registerName("initWithUTF8String:");
-	const id pools = (id)objc_getClass("NSAutoreleasePool"), strings = (id)objc_getClass("NSString");
+	const id pools = (id)objc_getClass("NSAutoreleasePool");
 	const id pool = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(pools, alloc), init);
-	const id info = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("userInfo"));
-	const SEL all_keys = sel_registerName("allKeys"), sorted = sel_registerName("sortedArrayUsingSelector:"), compare = sel_registerName("compare:");
-	const id ordered = ((id (*)(id, SEL, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(info, all_keys), sorted, compare);
-	const unsigned count = count_of(ordered);
-	if (count) {
-		const SEL domain = sel_registerName("domain"), code = sel_registerName("code");
-		const SEL description = sel_registerName("localizedDescription"), failure = sel_registerName("localizedFailureReason");
-		const id debug_key = ((id (*)(id, SEL, const char *))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(strings, alloc), with_text, "NSDebugDescription");
-		const id underlying_key = ((id (*)(id, SEL, const char *))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(strings, alloc), with_text, "NSUnderlyingErrorKey");
-		static const char *const first_prefix = SAMPLE_PREFIX "abort: the exception's userInfo: ";
-		static const char *const next_prefix = SAMPLE_PREFIX "abort:   ";
-		char line[900], piece[320], key_text[80], number[64];
-		size_t used = put(line, sizeof line, 0, first_prefix);
-		bool any = false;
-		unsigned lines = 0;
-		for (unsigned i = 0; i < count && i < 12 && lines < 3; ++i) {
-			const id key = object_at(ordered, i);
-			const id value = ((id (*)(id, SEL, id))objc_msgSend)(info, object_for, key);
-			(void)escaped(letters_of(key, plain), key_text, sizeof key_text);
-			/* a line of the channel is at most 1000 bytes: an entry that does not fit begins a new line */
-			if (any && used + strlen(key_text) + 400 > sizeof line) {
-				(void)!emit_line("%.*s", (int)used, line);
-				lines++;
-				used = put(line, sizeof line, 0, next_prefix);
-				any = false;
-			}
-			if (any) {
-				used = put(line, sizeof line, used, "; ");
-			}
-			any = true;
-			used = put(line, sizeof line, used, key_text);
-			used = put(line, sizeof line, used, " = ");
-			if (value && class_respondsToSelector(object_getClass(value), domain)) {
-				(void)escaped(letters_of(value, domain), piece, sizeof piece);
-				used = put(line, sizeof line, used, "Error Domain=");
-				used = put(line, sizeof line, used, piece);
-				(void)snprintf(number, sizeof number, " Code=%ld", ((long (*)(id, SEL))objc_msgSend)(value, code));
-				used = put(line, sizeof line, used, number);
-				static const char *const names[2] = { "; description: ", "; reason: " };
-				for (unsigned k = 0; k < 2; ++k) {
-					(void)escaped(letters_of(value, k ? failure : description), piece, sizeof piece);
-					if (piece[0]) {
-						used = put(line, sizeof line, used, names[k]);
-						used = put(line, sizeof line, used, piece);
-					}
-				}
-				const id inner = ((id (*)(id, SEL))objc_msgSend)(value, sel_registerName("userInfo"));
-				const id debug = ((id (*)(id, SEL, id))objc_msgSend)(inner, object_for, debug_key);
-				if (debug) {
-					(void)escaped(letters_of(debug, plain), piece, sizeof piece);
-					if (piece[0]) {
-						used = put(line, sizeof line, used, "; NSDebugDescription: ");
-						used = put(line, sizeof line, used, piece);
-					}
-				}
-				const id under = ((id (*)(id, SEL, id))objc_msgSend)(inner, object_for, underlying_key);
-				if (under && class_respondsToSelector(object_getClass(under), domain)) {
-					(void)escaped(letters_of(under, domain), piece, sizeof piece);
-					used = put(line, sizeof line, used, "; under it: Error Domain=");
-					used = put(line, sizeof line, used, piece);
-					(void)snprintf(number, sizeof number, " Code=%ld", ((long (*)(id, SEL))objc_msgSend)(under, code));
-					used = put(line, sizeof line, used, number);
-				}
-			} else {
-				(void)escaped(letters_of(value, plain), piece, sizeof piece);
-				used = put(line, sizeof line, used, piece);
-			}
-		}
-		if (any) {
-			(void)!emit_line("%.*s", (int)used, line);
-		}
-	}
+	userinfo_lines(exception);
 	((void (*)(id, SEL))objc_msgSend)(pool, drain);
 }
 
 static void
 uncaught_handler(id exception)
 {
-	char start[960], reason_text[704];
-	const char *name = "?", *reason = "?";
-	if (exception) {
-		const id name_object = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("name"));
-		const id reason_object = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("reason"));
-		if (name_object) {
-			name = ((const char *(*)(id, SEL))objc_msgSend)(name_object, sel_UTF8String);
+	char start[1000], name_text[264], reason_text[704];
+	const char *name = NULL, *reason = NULL;
+	/* v273: anything can be thrown, not only an exception: an object without a name is said by its class and its
+	 * description, and no message is sent that the object may not answer.  The name (and the class) is written as
+	 * every other text is, a byte outside the lower code page as an escape: the kernel would make it a '?'. */
+	const char *letters = letters_of(exception, sel_registerName("name"));
+	if (!letters && exception) {
+		letters = class_getName(object_getClass(exception));
+	}
+	if (letters) {
+		/* at most sixty bytes of it, never cut in the middle of a letter of more than one byte */
+		char cut[64];
+		size_t at = 0;
+		while (letters[at] && at < 60) {
+			++at;
 		}
-		if (reason_object) {
-			/* the kernel's channel takes one byte for a letter of the lower code page only: a reason in Chinese
-			 * (that of Notes in v258) is written as \xHH, one escape for a byte */
-			const char *letters = ((const char *(*)(id, SEL))objc_msgSend)(reason_object, sel_UTF8String);
-			if (letters) {
-				(void)escaped(letters, reason_text, sizeof reason_text);
-				reason = reason_text;
-			}
+		while (at > 0 && ((unsigned char)letters[at] & 0xc0) == 0x80) {
+			--at;
+		}
+		memcpy(cut, letters, at);
+		cut[at] = 0;
+		(void)escaped(cut, name_text, sizeof name_text);
+		name = name_text;
+	}
+	letters = letters_of(exception, sel_registerName("reason"));
+	if (letters) {
+		/* the kernel's channel takes one byte for a letter of the lower code page only: a reason in Chinese
+		 * (that of Notes in v258) is written as \xHH, one escape for a byte */
+		(void)escaped(letters, reason_text, sizeof reason_text);
+		reason = reason_text;
+	} else {
+		letters = letters_of(exception, sel_registerName("description"));
+		if (letters) {
+			(void)escaped(letters, reason_text, sizeof reason_text);
+			reason = reason_text;
 		}
 	}
-	snprintf(start, sizeof start, SAMPLE_PREFIX "abort: an exception was not caught: %.60s: %.700s; its call stack, innermost first:",
-	    name, reason);
+	/* the reason takes what is left of the line, at most its seven hundred bytes */
+	const int head = snprintf(NULL, 0, SAMPLE_PREFIX "abort: an exception was not caught: %s: ", name ? name : "?");
+	int room = head > 0 ? (int)sizeof start - 1 - head - (int)strlen("; its call stack, innermost first:") : 0;
+	if (room > 700) {
+		room = 700;
+	}
+	snprintf(start, sizeof start, SAMPLE_PREFIX "abort: an exception was not caught: %s: %.*s; its call stack, innermost first:",
+	    name ? name : "?", room, reason ? reason : "?");
 	uint64_t stack[ABORT_FRAMES];
 	unsigned frames = 0;
-	if (exception) {
-		const SEL number_value = sel_registerName("unsignedLongValue");
-		const id addresses = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("callStackReturnAddresses"));
-		const unsigned count = count_of(addresses);
-		for (unsigned i = 0; i < count && frames < ABORT_FRAMES; ++i) {
-			stack[frames++] = (uint64_t)((unsigned long (*)(id, SEL))objc_msgSend)(object_at(addresses, i), number_value);
+	const SEL number_value = sel_registerName("unsignedLongValue"), addresses_of = sel_registerName("callStackReturnAddresses");
+	const id addresses = key_answers(exception, addresses_of) ? ((id (*)(id, SEL))objc_msgSend)(exception, addresses_of) : nil;
+	const unsigned count = key_answers(addresses, sel_count) ? count_of(addresses) : 0;
+	for (unsigned i = 0; i < count && frames < ABORT_FRAMES; ++i) {
+		const id one = key_answers(addresses, sel_objectAtIndex) ? object_at(addresses, i) : nil;
+		if (key_answers(one, number_value)) {
+			stack[frames++] = (uint64_t)((unsigned long (*)(id, SEL))objc_msgSend)(one, number_value);
 		}
 	}
 	report_frames(start, SAMPLE_PREFIX "abort:   ", stack, frames);
-	if (exception) {
-		report_user_info(exception);
-	}
+	report_user_info(exception);
 	if (uncaught_previous) {
 		uncaught_previous(exception);
 	}
@@ -2487,7 +2638,8 @@ static unsigned
 switcher_install(const char *name)
 {
 	unsigned hooked = 0;
-	(void)snprintf(process_name, sizeof process_name, "%s", name ? name : "?");
+	/* v273: the process's name is written by the first look only (below): the later looks are asked with "again", and
+	 * until v272 they wrote it over the name, which the lines of the costs print */
 	sel_currentInputMode = sel_registerName("currentInputMode");
 	sel_enabledInputModeIdentifiers = sel_registerName("enabledInputModeIdentifiers");
 	sel_activeInputModes = sel_registerName("activeInputModes");
@@ -3227,6 +3379,9 @@ sample_start(void)
 	sel_count = sel_registerName("count");
 	sel_objectAtIndex = sel_registerName("objectAtIndex:");
 	sel_bounds = sel_registerName("bounds");
+	/* v273: the lines of an abort ask every object first; in a process where the keyboard is not traced this selector
+	 * was never made */
+	sel_responds = sel_registerName("respondsToSelector:");
 
 	if (notice_on) {
 		notice_install(name ? name : "?");

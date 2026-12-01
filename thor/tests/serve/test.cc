@@ -1,4 +1,5 @@
-// Host harness of ThorMssServe.inc's QRTR/QMI layer (the v237 intake's; the eighth group is v264's and v267's: the kept modem).
+// Host harness of ThorMssServe.inc's QRTR/QMI layer (the v237 intake's; the eighth group is v264's and v267's: the kept modem;
+// the ninth (v273) the file service of the modem, a probe).
 #define THOR_SERVE_HOST_TEST 1
 #include "mock.h"
 #include "QcomScm.h"
@@ -74,8 +75,8 @@ int main()
     printf("[1] modem HELLO -> our HELLO, locator and rmtfs announcements\n");
     const vector<uint8_t> hello = bytes((const uint32_t[]){2, 0, 0, 0, 0}, 5);
     deliver(packet(2, 0, kControl, 0xffffffffu, kControl, hello));
-    expect(gSent.size() == 3, "exactly three packets follow the HELLO");
-    if (gSent.size() == 3) {
+    expect(gSent.size() == 4, "exactly four packets follow the HELLO");
+    if (gSent.size() == 4) {
         const auto &h = gSent[0];
         expect(h.type == 2 && h.srcNode == 1 && h.srcPort == kControl && h.dstNode == 0xffffffffu && h.dstPort == kControl && h.body.size() == 20,
                "our HELLO is version 1 from node 1 to the broadcast control port");
@@ -86,9 +87,14 @@ int main()
                "locator NEW_SERVER: service 0x40 instance 0x101 node 1 port 0x4002 to the modem control port");
         expect(gSent[2].type == 4 && rd32(&gSent[2].body[4]) == 14 && rd32(&gSent[2].body[8]) == 1 && rd32(&gSent[2].body[12]) == 1 &&
                rd32(&gSent[2].body[16]) == 0x4001, "rmtfs NEW_SERVER: service 14 instance 1 node 1 port 0x4001");
+        // v273: the file service is announced too (a probe: nothing is served)
+        expect(gSent[3].type == 4 && rd32(&gSent[3].body[0]) == 4 && rd32(&gSent[3].body[4]) == 4096 && rd32(&gSent[3].body[8]) == 1 &&
+               rd32(&gSent[3].body[12]) == 1 && rd32(&gSent[3].body[16]) == kTftpPort && gSent[3].srcPort == kControl &&
+               gSent[3].dstNode == 0 && gSent[3].dstPort == kControl,
+               "tftp NEW_SERVER: service 4096 instance 1 node 1 port 0x4006 to the modem control port");
     }
     deliver(packet(2, 0, kControl, 0xffffffffu, kControl, hello));
-    expect(gSent.size() == 3, "a repeated HELLO changes nothing");
+    expect(gSent.size() == 4, "a repeated HELLO changes nothing");
 
     printf("[2] service advertisements\n");
     deliver(packet(4, 0, kControl, 1, kControl, server(66, 0xb401, 0, 2)));
@@ -201,8 +207,8 @@ int main()
         deliver(packet(2, 0, kControl, 0xffffffffu, kControl, hello));
         expect(gSent.empty() && pending() == 1 && !gHello && !gAnnounced, "HELLO waits and nothing is announced yet");
         gAccept = true; pump();
-        expect(gSent.size() == 3 && gSent[0].type == 2 && gSent[1].type == 4 && gSent[2].type == 4 && gHello && gAnnounced && pending() == 0,
-               "HELLO, locator and rmtfs announcements leave together afterwards");
+        expect(gSent.size() == 4 && gSent[0].type == 2 && gSent[1].type == 4 && gSent[2].type == 4 && gSent[3].type == 4 &&
+               gHello && gAnnounced && pending() == 0, "HELLO, locator, rmtfs and tftp announcements leave together afterwards");
         gSent.resize(count);
     }
 
@@ -333,6 +339,38 @@ int main()
         expect(at.size() == 32 && at[1] - at[0] == 10000 && at[29] - at[28] == 10000 && at[30] - at[29] == 60000 && at[31] - at[30] == 60000,
                "a modem that does not come online is asked every ten seconds thirty times, then once a minute");
         gKeep = false;
+        gSent.clear();
+    }
+
+    printf("[9] v273: the file service of the modem (a probe: a request is said and refused)\n");
+    {
+        gSent.clear();
+        vector<uint8_t> rrq = {0, 1};                       // a read request in TFTP's big-endian numbers
+        const char *name = "mcfg_sw/oem_sw/Thor/test.mbn", *options = "octet";
+        rrq.insert(rrq.end(), name, name + strlen(name) + 1);
+        rrq.insert(rrq.end(), options, options + strlen(options) + 1);
+        deliver(packet(1, 0, 0x77, 1, kTftpPort, rrq));
+        const vector<uint8_t> want = {0, 5, 0, 1, 'n', 'o', 't', ' ', 's', 'e', 'r', 'v', 'e', 'd', 0};
+        // the body is padded to four bytes on the wire: the packet ends with one zero more
+        const auto same = [&](const Sent &s) {
+            return s.body.size() == want.size() + 1 && equal(want.begin(), want.end(), s.body.begin()) && s.body.back() == 0;
+        };
+        expect(gSent.size() == 1 && only().type == 1 && only().srcNode == 1 && only().srcPort == kTftpPort && only().dstNode == 0 &&
+               only().dstPort == 0x77 && same(only()),
+               "a read request is refused from the file service's port with an error packet (file not found)");
+        expect(gTftpRequests == 1 && gTftpLogged == 1, "the request is counted and said once");
+        if (gLogs.empty() || gLogs.back() != "THOR SERVE V273: tftp request 1 opcode=1 from 0:0x77 bytes=37: mcfg_sw/oem_sw/Thor/test.mbn|octet|\n")
+            printf("  said: %s\n", gLogs.empty() ? "(nothing)" : gLogs.back().c_str());
+        expect(!gLogs.empty() && gLogs.back() == "THOR SERVE V273: tftp request 1 opcode=1 from 0:0x77 bytes=37: mcfg_sw/oem_sw/Thor/test.mbn|octet|\n",
+               "the request is said with the file's name and its options (a closing zero as a bar)");
+        gSent.clear();
+        deliver(packet(1, 0, 0x77, 1, kTftpPort, vector<uint8_t>{0, 2, 'x', 0}));
+        expect(gSent.size() == 1 && same(only()) && gTftpRequests == 2, "a write request is refused the same way");
+        gSent.clear();
+        deliver(packet(1, 0, 0x77, 1, kTftpPort, vector<uint8_t>{0, 4, 0, 1}));
+        expect(gSent.empty() && gTftpRequests == 3, "an acknowledgement is counted and not answered");
+        deliver(packet(1, 0, 0x77, 1, kTftpPort, vector<uint8_t>{0}));
+        expect(gSent.empty() && gTftpRequests == 4, "a packet of one byte is counted and not answered");
         gSent.clear();
     }
 
