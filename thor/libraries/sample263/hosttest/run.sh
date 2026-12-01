@@ -20,7 +20,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 show() {
   local status=$?
-  for f in out err out2 err2 out3 err3 out4 err4; do
+  for f in out err out2 err2 out3 err3 out4 err4 out5 err5; do
     if [ "$status" != 0 ] && [ -e "$work/$f" ]; then
       echo "host test of the library of v263: check failed (exit status $status); $f:" >&2
       sed 's/^/   /' "$work/$f" | tail -n 60 >&2 || true
@@ -30,7 +30,7 @@ show() {
 }
 trap show EXIT
 xcrun clang -dynamiclib -Os -Wall -Wextra -Werror -DPONG_SAMPLE_HOSTTEST "$here/../sample263.c" -lobjc -framework CoreFoundation -o "$work/libpong-sample.dylib"
-for program in main noprobe crash-exception crash-abort; do
+for program in main noprobe crash-exception crash-abort switcher; do
   # the program of main.m is called hostsample: its image names its frames
   xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/$program.m" -o "$work/$([ "$program" = main ] && echo hostsample || echo "$program")"
 done
@@ -216,8 +216,28 @@ test "$status" = 134
 grep -q '^Pong Sample: v263: abort: signal 6; the frames of this thread, innermost first: libsystem_kernel\.dylib+0x[0-9a-f]* libsystem_pthread\.dylib+0x[0-9a-f]* libsystem_c\.dylib+0x[0-9a-f]* crash-abort+0x[0-9a-f]* crash-abort+0x[0-9a-f]*' "$work/err4"
 test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err4")" = 1
 
-# no line of the library is longer than the channel takes, and every line carries the prefix
-for f in err err2 err4; do
+# v269: the switcher of the globe in a program of its own (the library wraps its method there: the stand-ins are the
+# controller of the input modes with the lists of v268, the switcher whose list lacks the Chinese keyboard, the modes)
+status=0
+DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/switcher" >"$work/out5" 2>"$work/err5" || status=$?
+test "$status" = 0
+has5() { grep -F -x -- "$1" "$work/out5" >/dev/null; }
+has5 '1 the list lacks the Chinese keyboard (added, asked again): the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+has5 '2 the list is whole now (UIKit'"'"'s first answer stands): the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+has5 '3 the other direction (the list is not touched): the globe takes (nothing); the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+has5 '4 a selectable keyboard the controller has no mode for (not added): the globe takes emoji@sw=Emoji; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji'
+has5 '5 only the emoji keyboard is missing (not added): the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+test "$(wc -l < "$work/out5" | tr -d ' ')" = 5
+sed -E 's/ at t=[0-9]+ms//' "$work/err5" >"$work/fixed5"
+has_fixed5() { grep -F -- "$1" "$work/fixed5" >/dev/null; }
+test "$(grep -c 'Pong Sample: v263: switcher: the globe asks for the next keyboard' "$work/fixed5")" = 4
+has_fixed5 'Pong Sample: v263: switcher: in switcher: 1 of 1 methods of the globe'"'"'s switcher are wrapped (the next keyboard is asked of UIKit first; a keyboard that is enabled and selectable and missing from the switcher'"'"'s list is added to it)'
+has_fixed5 'Pong Sample: v263: switcher: the globe asks for the next keyboard (1; the switcher is of class UIInputSwitcher): its list holds en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; selectable: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; the controller holds en_US@sw=QWERTY;hw=Automatic; next to use zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; missing and added: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US (PongTestMode; a hardware layout: __NSCFConstantString); UIKit'"'"'s first answer was emoji@sw=Emoji; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+has_fixed5 'missing and not added: (none); UIKit'"'"'s first answer was zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+has_fixed5 'missing and not added: zz_ZZ-Ghost@sw=Ghost (the controller has no mode for it; a hardware layout: none); UIKit'"'"'s first answer was emoji@sw=Emoji; the answer that stands is emoji@sw=Emoji'
+has_fixed5 'missing and not added: emoji@sw=Emoji (PongTestMode; a hardware layout: none); UIKit'"'"'s first answer was zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+echo "== switcher: exit status 0; the globe takes the Chinese keyboard when the switcher's list lacks it (added, asked again), UIKit's first answer stands when the list is whole, the other direction is not touched, a keyboard without a mode and the emoji keyboard are not added"
+for f in err err2 err4 err5; do
   test "$(awk '{ if (length($0) > 1000) bad++ } END { print bad + 0 }' "$work/$f")" = 0
   test "$(grep -vc '^Pong Sample: v263: ' "$work/$f")" = 0
 done

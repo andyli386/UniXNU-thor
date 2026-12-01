@@ -149,7 +149,8 @@
 #define SAMPLE_IDLE_AFTER_MS 150000
 static bool idle_on;                                   /* set at the start: backboardd and SpringBoard */
 static unsigned idle_left = SAMPLE_IDLE_SECONDS;       /* idle seconds still to be looked at */
-static bool idle_was;                                   /* the second before was not an idle one looked at */
+static bool idle_was;                                   /* the second before was an idle one looked at */
+static bool switcher_on;                                /* v269: the switcher of the globe is wrapped here */
 #define SAMPLE_DENSE 40         /* busy seconds each told; then one in four */
 #define SAMPLE_SPARSE 4         /* busy seconds between two told ones after the dense ones */
 #define SAMPLE_QUIET 8          /* quiet seconds a watch is kept through, for the next busy one */
@@ -675,7 +676,7 @@ tick(unsigned number)
 
 	const bool busy = total >= SAMPLE_THRESHOLD_MS;
 	const bool idle = !busy && idle_on && total >= SAMPLE_IDLE_MS && now_ms() - started_ms >= SAMPLE_IDLE_AFTER_MS &&
-	    idle_was && __atomic_load_n(&idle_left, __ATOMIC_RELAXED) > 0;
+	    !idle_was && __atomic_load_n(&idle_left, __ATOMIC_RELAXED) > 0;
 	idle_was = idle;
 	/* The looks of the second that ended are told now when this second is a busy one and the watch was made for a
 	 * second that would be told.  A watch is kept through quiet seconds (at most SAMPLE_QUIET of them) so that no
@@ -2045,12 +2046,31 @@ star_hit_hook(id self, SEL command, id touch)
 
 /* v262: the input modes a getter of the controller gives, as text for a line: strings, or modes that name themselves
  * (at most twelve; a list is never cut in the middle of a name). */
+/* v269: an identifier (a string) or a mode that names itself, as text. */
+static const char *
+identifier_text(id object, char *out, size_t capacity)
+{
+	return key_answers(object, sel_UTF8String) ? key_text(object, out, capacity) : mode_text(object, out, capacity);
+}
+
+/* v269: a getter with one object argument, and a flag getter with one argument: asked only of an object that answers. */
+static id
+key_give2(id object, SEL getter, id argument)
+{
+	return ((id (*)(id, SEL, id))objc_msgSend)(object, getter, argument);
+}
+
+static bool
+key_flag_with(id object, SEL getter, id argument)
+{
+	return ((bool (*)(id, SEL, id))objc_msgSend)(object, getter, argument);
+}
+
 static void
-mode_list(id controller, SEL getter, char *out, size_t capacity)
+array_text(id list, char *out, size_t capacity)
 {
 	out[0] = 0;
 	size_t used = 0;
-	const id list = key_give(controller, getter);
 	const unsigned count = key_answers(list, sel_count) ? count_of(list) : 0;
 	for (unsigned i = 0; i < count && i < 12 && capacity - used > 100; ++i) {
 		const id one = object_at(list, i);
@@ -2063,6 +2083,12 @@ mode_list(id controller, SEL getter, char *out, size_t capacity)
 		(void)snprintf(out + used, capacity - used, "%s%s", i ? ", " : "", text);
 		used = strlen(out);
 	}
+}
+
+static void
+mode_list(id controller, SEL getter, char *out, size_t capacity)
+{
+	array_text(key_give(controller, getter), out, capacity);
 }
 
 /* A name for the line, or "(none)". */
@@ -2170,6 +2196,133 @@ trace_method(const char *class_name, const char *selector, bool class_method, IM
 	*original = method_getImplementation(method);
 	method_setImplementation(method, hook);
 	return true;
+}
+
+/* ---- v269: the switcher of the globe ---------------------------------------------------------------------------- *
+ * Where the globe key ends (read in UIKit of 22H374): -[UIInputSwitcher handleGlobeKeyEvent:switcherIsVisible:] asks
+ * inputModeIdentifierWithNextFlag: for the keyboard to switch to.  With the flag it is the identifier of the controller's
+ * next input mode to use when the switcher's own list of available modes holds it, and otherwise the next of that list.
+ * On v266, v267 and v268 that list did not hold the Chinese keyboard: the one tap on the globe always brought the emoji
+ * keyboard, with the lists of keyboards right or not.  The hook lets UIKit's own method answer first; when the answer is
+ * not a keyboard that is enabled and selectable, and such a keyboard is missing from the list, it is added to it and the
+ * method is asked again (once: the second answer stands).  Everything is read only while UIKit is in that method. */
+static id (*switcher_original)(id, SEL, bool);
+static SEL sel_availableInputModes, sel_setAvailableInputModes, sel_sharedInputModeController, sel_inputModeWithIdentifier,
+    sel_hardwareLayout, sel_isEmojiInputMode, sel_containsObject, sel_arrayByAddingObjectsFromArray, sel_arrayWithObjects_count;
+
+static id
+switcher_hook(id self, SEL command, bool next)
+{
+	static unsigned reports;
+	const id first = switcher_original(self, command, next);
+	if (!next) {
+		return first;
+	}
+	/* class_respondsToSelector asks about the instances of a class: a class method is the metaclass's */
+	Class controllers = objc_getClass("UIKeyboardInputModeController");
+	if (!controllers || !class_respondsToSelector(object_getClass((id)controllers), sel_sharedInputModeController) ||
+	    !key_answers(self, sel_availableInputModes) || !key_answers(self, sel_setAvailableInputModes)) {
+		return first;
+	}
+	const id controller = ((id (*)(id, SEL))objc_msgSend)((id)controllers, sel_sharedInputModeController);
+	if (!controller) {
+		return first;
+	}
+	const id list = key_give(self, sel_availableInputModes);
+	/* The list is read as text now: once the switcher is given another list it lets this one go, and the pointer to
+	 * it would dangle (the host test found exactly that). */
+	char available[400], selectable_text[400], current[160], planned[160], first_text[160], result_text[160];
+	array_text(list, available, sizeof available);
+	mode_list(controller, sel_activeUserSelectableInputModeIdentifiers, selectable_text, sizeof selectable_text);
+	(void)mode_text(key_give(controller, sel_currentInputMode), current, sizeof current);
+	(void)mode_text(key_give(controller, sel_nextInputModeToUse), planned, sizeof planned);
+	(void)identifier_text(first, first_text, sizeof first_text);
+	const id selectable = key_give(controller, sel_activeUserSelectableInputModeIdentifiers);
+	const bool lists = key_answers(list, sel_count) && key_answers(list, sel_containsObject) &&
+	    key_answers(selectable, sel_count) && key_answers(list, sel_arrayByAddingObjectsFromArray);
+	const unsigned count = lists ? count_of(selectable) : 0;
+	id wanted[4];
+	unsigned wanted_count = 0;
+	char added[400];
+	added[0] = 0;
+	size_t used = 0;
+	for (unsigned i = 0; i < count && wanted_count < 4; ++i) {
+		const id one = object_at(selectable, i);
+		if (!key_answers(one, sel_UTF8String) || key_flag_with(list, sel_containsObject, one)) {
+			continue;                           /* the list holds it already */
+		}
+		const id mode = key_answers(controller, sel_inputModeWithIdentifier) ? key_give2(controller, sel_inputModeWithIdentifier, one) : NULL;
+		char text[160];
+		(void)key_text(one, text, sizeof text);
+		const bool emoji = mode && key_answers(mode, sel_isEmojiInputMode) && key_flag_with(mode, sel_isEmojiInputMode, NULL);
+		const id hardware = mode && key_answers(mode, sel_hardwareLayout) ? key_give(mode, sel_hardwareLayout) : NULL;
+		if (used + strlen(text) + 96 < sizeof added) {
+			used += (size_t)snprintf(added + used, sizeof added - used, "%s%s (%s; a hardware layout: %s)", wanted_count ? ", " : "",
+			    text, mode ? class_getName(object_getClass(mode)) : "the controller has no mode for it",
+			    hardware ? class_getName(object_getClass(hardware)) : "none");
+		}
+		if (!mode || emoji) {
+			continue;                           /* the emoji keyboard keeps the place UIKit gave it */
+		}
+		wanted[wanted_count++] = one;
+	}
+	id result = first;
+	bool asked_again = false;
+	if (wanted_count) {
+		const id more = ((id (*)(id, SEL, id))objc_msgSend)(list, sel_arrayByAddingObjectsFromArray,
+		    ((id (*)(id, SEL, id *, unsigned))objc_msgSend)((id)objc_getClass("NSArray"), sel_arrayWithObjects_count, wanted, wanted_count));
+		((void (*)(id, SEL, id))objc_msgSend)(self, sel_setAvailableInputModes, more);
+		result = switcher_original(self, command, next);
+		asked_again = true;
+	}
+	if (reports < TRACE_MODES) {
+		reports++;
+		(void)identifier_text(result, result_text, sizeof result_text);
+		(void)!emit_line(SAMPLE_PREFIX "switcher: the globe asks for the next keyboard (%u at t=%llums; the switcher is of class %s): "
+		    "its list holds %s; selectable: %s; the controller holds %s; next to use %s; missing and %s: %s; UIKit's first answer was %s; "
+		    "the answer that stands is %s", reports, (unsigned long long)(now_ms() - started_ms), class_getName(object_getClass(self)),
+		    or_none(available), or_none(selectable_text), or_none(current), or_none(planned), asked_again ? "added" : "not added",
+		    or_none(added), or_none(first_text), or_none(result_text));
+	}
+	return result;
+}
+
+/* In the keyboard's own process (which decides) and in the applications whose keyboard is traced. */
+static unsigned
+switcher_install(const char *name)
+{
+	unsigned hooked = 0;
+	(void)snprintf(process_name, sizeof process_name, "%s", name ? name : "?");
+	sel_currentInputMode = sel_registerName("currentInputMode");
+	sel_enabledInputModeIdentifiers = sel_registerName("enabledInputModeIdentifiers");
+	sel_activeInputModes = sel_registerName("activeInputModes");
+	sel_activeUserSelectableInputModeIdentifiers = sel_registerName("activeUserSelectableInputModeIdentifiers");
+	sel_lastUsedInputMode = sel_registerName("lastUsedInputMode");
+	sel_nextInputModeToUse = sel_registerName("nextInputModeToUse");
+	sel_availableInputModes = sel_registerName("availableInputModes");
+	sel_setAvailableInputModes = sel_registerName("setAvailableInputModes:");
+	sel_sharedInputModeController = sel_registerName("sharedInputModeController");
+	sel_inputModeWithIdentifier = sel_registerName("inputModeWithIdentifier:");
+	sel_hardwareLayout = sel_registerName("hardwareLayout");
+	sel_isEmojiInputMode = sel_registerName("isEmojiInputMode");
+	sel_containsObject = sel_registerName("containsObject:");
+	sel_arrayByAddingObjectsFromArray = sel_registerName("arrayByAddingObjectsFromArray:");
+	sel_arrayWithObjects_count = sel_registerName("arrayWithObjects:count:");
+	hooked += trace_method("UIInputSwitcher", "inputModeIdentifierWithNextFlag:", false, (IMP)switcher_hook, (IMP *)&switcher_original);
+	(void)!emit_line(SAMPLE_PREFIX "switcher: in %s: %u of 1 methods of the globe's switcher are wrapped (the next keyboard is asked of "
+	    "UIKit first; a keyboard that is enabled and selectable and missing from the switcher's list is added to it)", name, hooked);
+	return hooked;
+}
+
+/* Where the keyboard is not traced (the keyboard's own process): the controller's answer to the globe is logged too. */
+static unsigned
+globe_install(const char *name)
+{
+	const unsigned hooked = trace_method("UIKeyboardInputModeController", "nextInputModeInPreferenceListForTraits:updatePreference:skipEmoji:",
+	    false, (IMP)next_mode_hook, (IMP *)&next_mode_original);
+	(void)!emit_line(SAMPLE_PREFIX "keys: in %s: %u of 1 methods of the controller of the input modes are wrapped (the next input mode "
+	    "the globe takes)", name, hooked);
+	return hooked;
 }
 
 static unsigned
@@ -2807,6 +2960,7 @@ sample_start(void)
 	static const char *const probe_names[] = { NULL };
 	static const char *const trace_names[] = { NULL };
 	static const char *const idle_names[] = { NULL };
+	static const char *const switcher_names[] = { NULL };
 #else
 	static const char *const notice_names[] = { "MobileNotes", "Preferences", "Freeform" };
 	/* the passive report of the keyboard's host view: where the user sees the keyboard (Notes and Settings), and
@@ -2817,12 +2971,15 @@ sample_start(void)
 	/* the keyboard is laid out, drawn and touched in the application that shows it */
 	static const char *const trace_names[] = { "MobileNotes", "Preferences", "Reminders", "Freeform" };
 	static const char *const idle_names[] = { "backboardd", "SpringBoard" };
+	/* v269: the switcher of the globe: in the keyboard's own process (which decides) and where the keyboard is traced */
+	static const char *const switcher_names[] = { "kbd", "MobileNotes", "Preferences", "Reminders", "Freeform" };
 #endif
 	started_ms = now_ms();
 	main_port = mach_thread_self();
 	const char *name = getprogname();
 	notice_on = named(name, notice_names, sizeof(notice_names) / sizeof(notice_names[0]));
 	idle_on = named(name, idle_names, sizeof(idle_names) / sizeof(idle_names[0]));
+	switcher_on = named(name, switcher_names, sizeof(switcher_names) / sizeof(switcher_names[0]));
 	const bool probe_on = named(name, probe_names, sizeof(probe_names) / sizeof(probe_names[0]));
 	const bool trace_on = named(name, trace_names, sizeof(trace_names) / sizeof(trace_names[0]));
 #ifdef PONG_SAMPLE_HOSTTEST
@@ -2849,6 +3006,10 @@ sample_start(void)
 	}
 	if (trace_on || trace_always) {
 		(void)!trace_install(name ? name : "?");
+		(void)!switcher_install(name ? name : "?");
+	} else if (switcher_on) {
+		(void)!switcher_install(name ? name : "?");
+		(void)!globe_install(name ? name : "?");
 	}
 	abort_install();
 

@@ -115,6 +115,11 @@ static const struct policy policies[] = {
 	{ "WeatherPoster", MODE_KEYWORDS | MODE_CRASH, 200, 100, 0, 0, 0, 0 },
 	{ "MercuryPosterExtension", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0, 0 },
 	{ "LegacyPoster", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0, 0 },
+	/* v269: the two poster extensions that died at every start on v268 (AegirPoster by an abort six times while the
+	 * system came up and four times in the picker of the wallpapers; KaleidoscopePoster by a memory fault), when they
+	 * had no Metal device: one capture a start says why if they still die with one. */
+	{ "AegirPoster", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0, 0 },
+	{ "KaleidoscopePoster", MODE_KEYWORDS | MODE_CRASH, 250, 150, 0, 0, 0, 0 },
 };
 /* In lower case: a line belongs to a group when it contains one of its words (case-insensitive). */
 static const char *const wallpaper_words[] = {
