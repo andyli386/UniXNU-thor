@@ -2207,6 +2207,72 @@ trace_method(const char *class_name, const char *selector, bool class_method, IM
  * not a keyboard that is enabled and selectable, and such a keyboard is missing from the list, it is added to it and the
  * method is asked again (once: the second answer stands).  Everything is read only while UIKit is in that method. */
 static id (*switcher_original)(id, SEL, bool);
+static bool switcher_hooked;
+static unsigned switcher_tries;
+static void (*globe_action_original)(id, SEL, id, id, double, double, bool, id, id);
+
+/* v270: the globe key's touch-up, as the star of the application hands it on (-[UIKeyboardLayoutStar
+ * continueFromInternationalActionForTouchUp:withActions:timestamp:interval:didLongPress:prevActions:executionContext:]): said
+ * at most once a second, so that a tap on the key is in the log whatever application shows the keyboard. */
+static void
+globe_action_hook(id self, SEL command, id touch_up, id actions, double timestamp, double interval, bool long_press, id prev, id context)
+{
+	static unsigned reports;
+	static double last;
+	globe_action_original(self, command, touch_up, actions, timestamp, interval, long_press, prev, context);
+	const double now = now_us() / 1000000.0;
+	if (reports < 40 && now - last >= 1.0) {
+		reports++;
+		last = now;
+		(void)!emit_line(SAMPLE_PREFIX "switcher: the globe key's touch-up is handed on by the star (%u at t=%llums; a long press %d)", reports,
+		    (unsigned long long)(now_ms() - started_ms), long_press ? 1 : 0);
+	}
+}
+
+/* v270: the live wallpaper's display link.  CAFrameRateRange is three floats (v0, v1, v2 on arm64). */
+#define SAMPLE_WALLPAPER_HZ 10.0f
+#ifdef PONG_SAMPLE_HOSTTEST
+#define SAMPLE_DISPLAYLINK_CLASS "PongTestDisplayLink"   /* this Mac loads QuartzCore with Foundation: a stand-in of another name */
+#else
+#define SAMPLE_DISPLAYLINK_CLASS "CADisplayLink"
+#endif
+static void (*wallpaper_rate_original)(id, SEL, float, float, float);
+static unsigned wallpaper_rate_reports;
+static bool wallpaper_on, wallpaper_hooked;
+static unsigned wallpaper_tries;
+
+static void
+wallpaper_rate_hook(id self, SEL command, float minimum, float maximum, float preferred)
+{
+	const float asked[3] = {minimum, maximum, preferred};
+	if (maximum > SAMPLE_WALLPAPER_HZ) maximum = SAMPLE_WALLPAPER_HZ;
+	if (preferred > SAMPLE_WALLPAPER_HZ) preferred = SAMPLE_WALLPAPER_HZ;
+	if (minimum > maximum) minimum = maximum;
+	wallpaper_rate_original(self, command, minimum, maximum, preferred);
+	if (wallpaper_rate_reports < 8) {
+		wallpaper_rate_reports++;
+		(void)!emit_line(SAMPLE_PREFIX "wallpaper: the live wallpaper's frame rate range (minimum %.0f, maximum %.0f, preferred %.0f) is made (%.0f, %.0f, %.0f)",
+		    asked[0], asked[1], asked[2], minimum, maximum, preferred);
+	}
+}
+
+static unsigned
+wallpaper_install(const char *name)
+{
+	/* wrapped once (the pointer of the original says whether it was); looked for again while it is not, for the class
+	 * may be loaded after this library; said at the first look and at every look that finds it */
+	const unsigned look = wallpaper_tries++;
+	unsigned hooked = 1;
+	if (!wallpaper_rate_original) {
+		hooked = trace_method(SAMPLE_DISPLAYLINK_CLASS, "setPreferredFrameRateRange:", false, (IMP)wallpaper_rate_hook,
+		    (IMP *)&wallpaper_rate_original);
+	}
+	if (look == 0 || hooked) {
+		(void)!emit_line(SAMPLE_PREFIX "wallpaper: in %s: %u of 1 methods of the display link are wrapped (the live wallpaper's frame rate is held at %.0f a second)",
+		    name, hooked, (double)SAMPLE_WALLPAPER_HZ);
+	}
+	return hooked;
+}
 static SEL sel_availableInputModes, sel_setAvailableInputModes, sel_sharedInputModeController, sel_inputModeWithIdentifier,
     sel_hardwareLayout, sel_isEmojiInputMode, sel_containsObject, sel_arrayByAddingObjectsFromArray, sel_arrayWithObjects_count;
 
@@ -2308,9 +2374,26 @@ switcher_install(const char *name)
 	sel_containsObject = sel_registerName("containsObject:");
 	sel_arrayByAddingObjectsFromArray = sel_registerName("arrayByAddingObjectsFromArray:");
 	sel_arrayWithObjects_count = sel_registerName("arrayWithObjects:count:");
-	hooked += trace_method("UIInputSwitcher", "inputModeIdentifierWithNextFlag:", false, (IMP)switcher_hook, (IMP *)&switcher_original);
-	(void)!emit_line(SAMPLE_PREFIX "switcher: in %s: %u of 1 methods of the globe's switcher are wrapped (the next keyboard is asked of "
-	    "UIKit first; a keyboard that is enabled and selectable and missing from the switcher's list is added to it)", name, hooked);
+	const unsigned again = switcher_tries++;
+	if (again == 0) {
+		(void)snprintf(process_name, sizeof process_name, "%s", name ? name : "?");
+	}
+	/* a method is wrapped once: on a later look the pointer of the original says whether it was (a second wrap would
+	 * make the hook call itself) */
+	if (!switcher_original) {
+		hooked += trace_method("UIInputSwitcher", "inputModeIdentifierWithNextFlag:", false, (IMP)switcher_hook, (IMP *)&switcher_original);
+	}
+	if (!globe_action_original) {
+		(void)trace_method("UIKeyboardLayoutStar", "continueFromInternationalActionForTouchUp:withActions:timestamp:interval:didLongPress:prevActions:executionContext:",
+		    false, (IMP)globe_action_hook, (IMP *)&globe_action_original);
+	}
+	/* the first look, a look every ten, and every look that finds the switcher is said (a look every second in the first
+	 * thirty seconds would be thirty lines for nothing) */
+	if (again % 10 == 0 || hooked) {
+		(void)!emit_line(SAMPLE_PREFIX "switcher: in %s: %u of 1 methods of the globe's switcher are wrapped (the next keyboard is asked of "
+		    "UIKit first; a keyboard that is enabled and selectable and missing from the switcher's list is added to it; look %u)", name, hooked,
+		    again + 1);
+	}
 	return hooked;
 }
 
@@ -2921,6 +3004,15 @@ sampler(void *unused)
 				abort_chain();
 			}
 			tick(ticks);
+			/* v270: the classes that were not there when the library was loaded are looked for again, once a second
+			 * for the first thirty seconds */
+			if (switcher_on && !switcher_hooked && ticks <= SAMPLE_SKIP_SECONDS + 30) {
+				switcher_hooked = switcher_install("again") != 0;
+			}
+			/* the display link of the live wallpaper is looked for again too */
+			if (wallpaper_on && !wallpaper_hooked && ticks <= SAMPLE_SKIP_SECONDS + 30) {
+				wallpaper_hooked = wallpaper_install("again") != 0;
+			}
 			notice_report(ticks);
 #ifdef PONG_SAMPLE_HOSTTEST
 			if (ticks == 11) {
@@ -2960,7 +3052,10 @@ sample_start(void)
 	static const char *const probe_names[] = { NULL };
 	static const char *const trace_names[] = { NULL };
 	static const char *const idle_names[] = { NULL };
-	static const char *const switcher_names[] = { NULL };
+	/* v270: the program "late" makes the class of the switcher at run time: the look again runs there */
+	static const char *const switcher_names[] = { "late", NULL };
+	/* the program of the test is called as the extension of the phone */
+	static const char *const wallpaper_names[] = { "MercuryPosterExtension" };
 #else
 	static const char *const notice_names[] = { "MobileNotes", "Preferences", "Freeform" };
 	/* the passive report of the keyboard's host view: where the user sees the keyboard (Notes and Settings), and
@@ -2971,8 +3066,14 @@ sample_start(void)
 	/* the keyboard is laid out, drawn and touched in the application that shows it */
 	static const char *const trace_names[] = { "MobileNotes", "Preferences", "Reminders", "Freeform" };
 	static const char *const idle_names[] = { "backboardd", "SpringBoard" };
-	/* v269: the switcher of the globe: in the keyboard's own process (which decides) and where the keyboard is traced */
-	static const char *const switcher_names[] = { "kbd", "MobileNotes", "Preferences", "Reminders", "Freeform" };
+	/* v269: the switcher of the globe: in the keyboard's own process and where the keyboard is traced.  v270: the classes
+	 * of UIKit are not in kbd when this library is loaded there (nothing could be wrapped), so the hook is tried again
+	 * in the first seconds; and the switcher is wrapped in InputUI (where the keyboard's own logic runs on this system)
+	 * and in SpringBoard too. */
+	static const char *const switcher_names[] = { "kbd", "InputUI", "SpringBoard", "MobileNotes", "Preferences", "Reminders", "Freeform" };
+	/* v270: the live wallpaper of the lock screen (MercuryPosterExtension) renders every frame of its display link with
+	 * 15.7 ms of GPU time: its frame rate is held at 10 a second. */
+	static const char *const wallpaper_names[] = { "MercuryPosterExtension" };
 #endif
 	started_ms = now_ms();
 	main_port = mach_thread_self();
@@ -3006,10 +3107,14 @@ sample_start(void)
 	}
 	if (trace_on || trace_always) {
 		(void)!trace_install(name ? name : "?");
-		(void)!switcher_install(name ? name : "?");
+		switcher_hooked = switcher_install(name ? name : "?") != 0;
 	} else if (switcher_on) {
-		(void)!switcher_install(name ? name : "?");
+		switcher_hooked = switcher_install(name ? name : "?") != 0;
 		(void)!globe_install(name ? name : "?");
+	}
+	wallpaper_on = named(name, wallpaper_names, sizeof(wallpaper_names) / sizeof(wallpaper_names[0]));
+	if (wallpaper_on) {
+		wallpaper_hooked = wallpaper_install(name ? name : "?") != 0;
 	}
 	abort_install();
 

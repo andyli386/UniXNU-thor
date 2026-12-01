@@ -63,6 +63,22 @@
 }
 @end
 
+/* v270: the star of the application, which hands the globe key's touch-up on; it counts the calls. */
+@interface UIKeyboardLayoutStar : NSObject
+@property (nonatomic) unsigned handed;
+- (void)continueFromInternationalActionForTouchUp:(id)touch_up withActions:(id)actions timestamp:(double)timestamp interval:(double)interval
+    didLongPress:(BOOL)long_press prevActions:(id)prev executionContext:(id)context;
+@end
+
+@implementation UIKeyboardLayoutStar
+- (void)continueFromInternationalActionForTouchUp:(id)touch_up withActions:(id)actions timestamp:(double)timestamp interval:(double)interval
+    didLongPress:(BOOL)long_press prevActions:(id)prev executionContext:(id)context
+{
+	(void)touch_up; (void)actions; (void)timestamp; (void)interval; (void)prev; (void)context;
+	self.handed += long_press ? 100 : 1;
+}
+@end
+
 static UIKeyboardInputModeController *controller;
 static UIInputSwitcher *switcher;
 
@@ -91,6 +107,12 @@ main(void)
 		take("1 the list lacks the Chinese keyboard (added, asked again)", YES);
 		take("2 the list is whole now (UIKit's first answer stands)", YES);
 		take("3 the other direction (the list is not touched)", NO);
+
+		/* v270: the globe key's touch-up reaches the star's international action: a tap and a long press */
+		UIKeyboardLayoutStar *star = [[UIKeyboardLayoutStar alloc] init];
+		[star continueFromInternationalActionForTouchUp:nil withActions:nil timestamp:0 interval:0 didLongPress:NO prevActions:nil executionContext:nil];
+		[star continueFromInternationalActionForTouchUp:nil withActions:nil timestamp:0 interval:0 didLongPress:YES prevActions:nil executionContext:nil];
+		printf("6 the globe key's touch-up is handed on by the star: %u (a tap and a long press)\n", star.handed);
 
 		/* a keyboard the controller has no mode for is selectable: not added, UIKit's answer stands */
 		NSString *ghost = @"zz_ZZ-Ghost@sw=Ghost";

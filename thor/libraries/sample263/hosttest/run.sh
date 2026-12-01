@@ -14,13 +14,21 @@
 # exception whose reason is in Chinese and that nothing catches, and end by a call of abort.  The lines go to the
 # error output and are compared here.  What this script prints is the same on every passing run; when a check fails,
 # the program's output and the reported lines are printed first.
+# v269 and v270: three programs more.  The switcher of the globe (switcher.m: stand-ins of the controller of the input modes
+# with the lists of v268, of the switcher whose list lacks the Chinese keyboard, and of the star of the keyboard, whose
+# touch-up of the globe key the library says).  The live wallpaper of the lock screen (MercuryPosterExtension.m: a
+# stand-in of a display link of another name, whose frame rate range the library holds at 10 a second).  And the look
+# again (late.m: the class of the switcher is made at run time two seconds in; the library wraps it in a later look and
+# does not wrap the star a second time).
 set -euo pipefail
 trap 'echo "host test of the library of v263: the check that failed (line $LINENO): $BASH_COMMAND" >&2' ERR
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
+# a check in a function is not reached by the trap above: the function says the line it does not find
+missing() { echo "host test of the library of v263: the check that failed: this line is not in $1: $2" >&2; return 1; }
 show() {
   local status=$?
-  for f in out err out2 err2 out3 err3 out4 err4 out5 err5; do
+  for f in out err out2 err2 out3 err3 out4 err4 out5 err5 out6 err6 out7 err7; do
     if [ "$status" != 0 ] && [ -e "$work/$f" ]; then
       echo "host test of the library of v263: check failed (exit status $status); $f:" >&2
       sed 's/^/   /' "$work/$f" | tail -n 60 >&2 || true
@@ -30,7 +38,7 @@ show() {
 }
 trap show EXIT
 xcrun clang -dynamiclib -Os -Wall -Wextra -Werror -DPONG_SAMPLE_HOSTTEST "$here/../sample263.c" -lobjc -framework CoreFoundation -o "$work/libpong-sample.dylib"
-for program in main noprobe crash-exception crash-abort switcher; do
+for program in main noprobe crash-exception crash-abort switcher MercuryPosterExtension late; do
   # the program of main.m is called hostsample: its image names its frames
   xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/$program.m" -o "$work/$([ "$program" = main ] && echo hostsample || echo "$program")"
 done
@@ -40,7 +48,7 @@ test "$status" = 0
 # the time of each line is not compared
 sed -E 's/ at t=[0-9]+ms/ at t=…ms/g; s/\(hit [0-9]+ at/(hit N at/' "$work/err" >"$work/fixed"
 fixed="$work/fixed"
-has() { grep -F -x -- "$1" "$fixed" >/dev/null; }
+has() { grep -F -x -- "$1" "$fixed" >/dev/null || missing "the lines of the main program" "$1"; }
 count() { grep -F -x -c -- "$1" "$fixed" || true; }
 
 # the library said what it does, under its prefix
@@ -188,7 +196,7 @@ status=0
 DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/noprobe" >"$work/out2" 2>"$work/err2" || status=$?
 test "$status" = 0
 test "$(grep -F -x -c -- 'probless: no class of the keyboard'"'"'s views is in this process; the program ends' "$work/out2")" = 1
-has2() { grep -F -x -- "$1" "$work/err2" >/dev/null; }
+has2() { grep -F -x -- "$1" "$work/err2" >/dev/null || missing "err2" "$1"; }
 has2 'Pong Sample: v263: keys: in noprobe: 0 of 4 methods of the keyboard'"'"'s views are wrapped (the views are read 250 ms after UIKit'"'"'s own work: their frame, their bounds and the views below; nothing is asked of UIKit otherwise; at most 10 reports)'
 has2 'Pong Sample: v263: keys: in noprobe: 0 of 11 methods of the keyboard are wrapped (read after UIKit'"'"'s own work: the traits of the screen, the size of the keyboard with its width raised to the screen'"'"'s, the keyplanes asked for, the input mode, the frames of the views, the keyplane changes, the keys hit, the next input mode the globe takes)'
 test "$(grep -c 'keys: report\|read for the first time\|abort: ' "$work/err2" || true)" = 0
@@ -221,23 +229,60 @@ test "$(grep -c '^Pong Sample: v263: abort: ' "$work/err4")" = 1
 status=0
 DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/switcher" >"$work/out5" 2>"$work/err5" || status=$?
 test "$status" = 0
-has5() { grep -F -x -- "$1" "$work/out5" >/dev/null; }
+has5() { grep -F -x -- "$1" "$work/out5" >/dev/null || missing "out5" "$1"; }
 has5 '1 the list lacks the Chinese keyboard (added, asked again): the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 has5 '2 the list is whole now (UIKit'"'"'s first answer stands): the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 has5 '3 the other direction (the list is not touched): the globe takes (nothing); the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 has5 '4 a selectable keyboard the controller has no mode for (not added): the globe takes emoji@sw=Emoji; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji'
 has5 '5 only the emoji keyboard is missing (not added): the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
-test "$(wc -l < "$work/out5" | tr -d ' ')" = 5
+test "$(wc -l < "$work/out5" | tr -d ' ')" = 6
 sed -E 's/ at t=[0-9]+ms//' "$work/err5" >"$work/fixed5"
-has_fixed5() { grep -F -- "$1" "$work/fixed5" >/dev/null; }
+has_fixed5() { grep -F -- "$1" "$work/fixed5" >/dev/null || missing "fixed5" "$1"; }
 test "$(grep -c 'Pong Sample: v263: switcher: the globe asks for the next keyboard' "$work/fixed5")" = 4
-has_fixed5 'Pong Sample: v263: switcher: in switcher: 1 of 1 methods of the globe'"'"'s switcher are wrapped (the next keyboard is asked of UIKit first; a keyboard that is enabled and selectable and missing from the switcher'"'"'s list is added to it)'
+has_fixed5 'Pong Sample: v263: switcher: in switcher: 1 of 1 methods of the globe'"'"'s switcher are wrapped (the next keyboard is asked of UIKit first; a keyboard that is enabled and selectable and missing from the switcher'"'"'s list is added to it; look 1)'
+has_fixed5 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed on by the star (1; a long press 0)'
+has5 '6 the globe key'"'"'s touch-up is handed on by the star: 101 (a tap and a long press)'
 has_fixed5 'Pong Sample: v263: switcher: the globe asks for the next keyboard (1; the switcher is of class UIInputSwitcher): its list holds en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; selectable: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; the controller holds en_US@sw=QWERTY;hw=Automatic; next to use zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; missing and added: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US (PongTestMode; a hardware layout: __NSCFConstantString); UIKit'"'"'s first answer was emoji@sw=Emoji; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 has_fixed5 'missing and not added: (none); UIKit'"'"'s first answer was zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 has_fixed5 'missing and not added: zz_ZZ-Ghost@sw=Ghost (the controller has no mode for it; a hardware layout: none); UIKit'"'"'s first answer was emoji@sw=Emoji; the answer that stands is emoji@sw=Emoji'
 has_fixed5 'missing and not added: emoji@sw=Emoji (PongTestMode; a hardware layout: none); UIKit'"'"'s first answer was zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
-echo "== switcher: exit status 0; the globe takes the Chinese keyboard when the switcher's list lacks it (added, asked again), UIKit's first answer stands when the list is whole, the other direction is not touched, a keyboard without a mode and the emoji keyboard are not added"
-for f in err err2 err4 err5; do
+echo "== switcher: exit status 0; the globe takes the Chinese keyboard when the switcher's list lacks it (added, asked again), UIKit's first answer stands when the list is whole, the other direction is not touched, a keyboard without a mode and the emoji keyboard are not added; the globe key's touch-up is handed on by the star"
+# v270: the live wallpaper's display link: the library holds its frame rate range at 10 a second (the program is
+# called as the extension of the phone; the stand-in of the display link has another name on this Mac)
+status=0
+DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/MercuryPosterExtension" >"$work/out6" 2>"$work/err6" || status=$?
+test "$status" = 0
+has6() { grep -F -x -- "$1" "$work/out6" >/dev/null || missing "out6" "$1"; }
+has6 '1 the lock screen'"'"'s live wallpaper: asked (60, 120, 120); the link now holds (10, 10, 10)'
+has6 '2 a range already low: asked (5, 8, 8); the link now holds (5, 8, 8)'
+has6 '3 a wide range: asked (2, 60, 30); the link now holds (2, 10, 10)'
+test "$(wc -l < "$work/out6" | tr -d ' ')" = 3
+sed -E 's/ at t=[0-9]+ms//' "$work/err6" >"$work/fixed6"
+has_fixed6() { grep -F -- "$1" "$work/fixed6" >/dev/null || missing "fixed6" "$1"; }
+has_fixed6 'Pong Sample: v263: wallpaper: in MercuryPosterExtension: 1 of 1 methods of the display link are wrapped (the live wallpaper'"'"'s frame rate is held at 10 a second)'
+has_fixed6 'Pong Sample: v263: wallpaper: the live wallpaper'"'"'s frame rate range (minimum 60, maximum 120, preferred 120) is made (10, 10, 10)'
+has_fixed6 'Pong Sample: v263: wallpaper: the live wallpaper'"'"'s frame rate range (minimum 2, maximum 60, preferred 30) is made (2, 10, 10)'
+echo "== wallpaper: exit status 0; the live wallpaper's display link is held at 10 frames a second (60 to 120 asked: 10 given; a range already low stays; a wide range keeps its minimum and takes 10)"
+
+# v270: the look again: the star is wrapped when the library is loaded (it says so); the class of the switcher is made
+# two seconds in, and the library looks again once a second in its first seconds; the star is not wrapped twice
+status=0
+DYLD_INSERT_LIBRARIES="$work/libpong-sample.dylib" "$work/late" >"$work/out7" 2>"$work/err7" || status=$?
+test "$status" = 0
+has7() { grep -F -x -- "$1" "$work/out7" >/dev/null || missing "out7" "$1"; }
+has7 '1 the star handed on 2 touch-ups (one before the switcher'"'"'s class was there, one after it came)'
+has7 '2 the switcher made at run time answers emoji@sw=Emoji before the look again and emoji@sw=Emoji after it'
+test "$(wc -l < "$work/out7" | tr -d ' ')" = 2
+sed -E 's/ at t=[0-9]+ms//' "$work/err7" >"$work/fixed7"
+has_fixed7() { grep -F -- "$1" "$work/fixed7" >/dev/null || missing "fixed7" "$1"; }
+has_fixed7 'Pong Sample: v263: switcher: in late: 0 of 1 methods of the globe'"'"'s switcher are wrapped (the next keyboard is asked of UIKit first; a keyboard that is enabled and selectable and missing from the switcher'"'"'s list is added to it; look 1)'
+has_fixed7 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed on by the star (1; a long press 0)'
+has_fixed7 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed on by the star (2; a long press 0)'
+grep -q -F 'Pong Sample: v263: switcher: in again: 1 of 1 methods of the globe'"'"'s switcher are wrapped (' "$work/fixed7" || { echo "host test of the library of v263: the check that failed: the look again did not wrap the switcher made at run time" >&2; exit 1; }
+test "$(grep -c "touch-up is handed on by the star" "$work/fixed7")" = 2
+echo "== late: exit status 0; the star handed on two touch-ups (wrapped once), the switcher made at run time is wrapped by a look again"
+# no line of the library is longer than the channel takes, and every line carries the prefix
+for f in err err2 err4 err5 err6 err7; do
   test "$(awk '{ if (length($0) > 1000) bad++ } END { print bad + 0 }' "$work/$f")" = 0
   test "$(grep -vc '^Pong Sample: v263: ' "$work/$f")" = 0
 done
