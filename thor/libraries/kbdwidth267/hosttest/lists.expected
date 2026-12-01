@@ -1,5 +1,10 @@
 as Notes: 0 names changed (0, 0, 0, 0, 0), 0 of 0 domains written, 0 values set, 0 notifications posted:
    read 0 values, synchronized:
+as backboardd: 3 names changed (1, 1, 1, 0, 0), 2 of 2 domains written, 3 values set, 3 notifications posted: AppleKeyboardsPreferencesChangedNotification AppleKeyboardsSettingsChangedNotification AppleKeyboardsInternalSettingsChangedNotification
+   read 5 values, synchronized: kCFPreferencesAnyApplication com.apple.keyboard.preferences
+after (backboardd): AppleKeyboards = zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US | en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji
+after (backboardd): KeyboardsCurrentAndNext = en_US@sw=QWERTY;hw=Automatic | en_US@sw=QWERTY;hw=Automatic | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US
+after (backboardd): KeyboardLayoutLastUsedForKeyboard = en_US = en_US@sw=QWERTZ;hw=Automatic | zh_Hans-Pinyin = zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US
 as SpringBoard: 3 names changed (1, 1, 1, 0, 0), 2 of 2 domains written, 3 values set, 3 notifications posted: AppleKeyboardsPreferencesChangedNotification AppleKeyboardsSettingsChangedNotification AppleKeyboardsInternalSettingsChangedNotification
    read 5 values, synchronized: kCFPreferencesAnyApplication com.apple.keyboard.preferences
 after: AppleKeyboards = zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US | en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji

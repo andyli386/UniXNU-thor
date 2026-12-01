@@ -138,6 +138,18 @@
 #define SAMPLE_LINES 2000       /* lines a process may report in one boot */
 #define SAMPLE_ROOM (1 + SAMPLE_TOP * 8)   /* lines one sample needs at most */
 #define SAMPLE_THRESHOLD_MS 200 /* a second in which the process used this much is looked at */
+/* v268: what asks for frames while nobody touches the phone.  The desktop made ten frames a second while it was untouched on
+ * v266 and v267 (backboardd a tenth of a second of processor time a second, the kernel as much), and no line says what asks
+ * for them.  In backboardd and SpringBoard a second under the threshold that used this much is looked at like a busy one:
+ * twelve such seconds in each, not before this many seconds since the library was loaded (the start of the system is
+ * busy in both without anybody touching the phone), and never two in a row (every one costs lines of the process).
+ * The line of such a sample says "(a second with 10 ms or more)". */
+#define SAMPLE_IDLE_MS 10
+#define SAMPLE_IDLE_SECONDS 12
+#define SAMPLE_IDLE_AFTER_MS 150000
+static bool idle_on;                                   /* set at the start: backboardd and SpringBoard */
+static unsigned idle_left = SAMPLE_IDLE_SECONDS;       /* idle seconds still to be looked at */
+static bool idle_was;                                   /* the second before was not an idle one looked at */
 #define SAMPLE_DENSE 40         /* busy seconds each told; then one in four */
 #define SAMPLE_SPARSE 4         /* busy seconds between two told ones after the dense ones */
 #define SAMPLE_QUIET 8          /* quiet seconds a watch is kept through, for the next busy one */
@@ -662,16 +674,19 @@ tick(unsigned number)
 	vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(*list));
 
 	const bool busy = total >= SAMPLE_THRESHOLD_MS;
+	const bool idle = !busy && idle_on && total >= SAMPLE_IDLE_MS && now_ms() - started_ms >= SAMPLE_IDLE_AFTER_MS &&
+	    idle_was && __atomic_load_n(&idle_left, __ATOMIC_RELAXED) > 0;
+	idle_was = idle;
 	/* The looks of the second that ended are told now when this second is a busy one and the watch was made for a
 	 * second that would be told.  A watch is kept through quiet seconds (at most SAMPLE_QUIET of them) so that no
 	 * look of the next busy second is lost, and its counts start again at every tick: a report tells one second.
 	 * A thread that was watched keeps a right of its port until it is told or given up. */
-	if (busy || quiet >= SAMPLE_QUIET) {
-		if (busy && watching_told && watching_count && __atomic_load_n(&lines, __ATOMIC_RELAXED) + SAMPLE_ROOM <= SAMPLE_LINES) {
+	if (busy || idle || quiet >= SAMPLE_QUIET) {
+		if ((busy || idle) && watching_told && watching_count && __atomic_load_n(&lines, __ATOMIC_RELAXED) + SAMPLE_ROOM <= SAMPLE_LINES) {
 			samples++;
 			if (emit_line(SAMPLE_PREFIX "t=%llums: %lldms of processor time in the last second, %u threads; sample %u "
 			    "(a second with %d ms or more)", (unsigned long long)(now_ms() - started_ms), (long long)total, count,
-			    samples, SAMPLE_THRESHOLD_MS)) {
+			    samples, busy ? SAMPLE_THRESHOLD_MS : SAMPLE_IDLE_MS)) {
 				for (unsigned k = 0; k < watching_count; ++k) {
 					report_thread(&watching[k], k + 1);
 				}
@@ -689,6 +704,16 @@ tick(unsigned number)
 		}
 	}
 	if (!busy) {
+		if (idle) {
+			/* v268: this idle second is told, and every thread that used a millisecond is looked at in the next one */
+			(void)__atomic_fetch_sub(&idle_left, 1, __ATOMIC_RELAXED);
+			watching_told = true;
+			for (unsigned k = 0; k < SAMPLE_TOP; ++k) {
+				if (hottest[k].ms >= 1) {
+					watch(hottest[k].port, hottest[k].ms);
+				}
+			}
+		}
 		return;
 	}
 	busy_seconds++;
@@ -2764,7 +2789,8 @@ named(const char *name, const char *const *names, unsigned count)
 		return false;
 	}
 	for (unsigned i = 0; i < count; ++i) {
-		if (!strcmp(name, names[i])) {
+		/* v268: the host test names no process (a list of one empty place): it is not asked */
+		if (names[i] && !strcmp(name, names[i])) {
 			return true;
 		}
 	}
@@ -2780,6 +2806,7 @@ sample_start(void)
 	static const char *const notice_names[] = { NULL };
 	static const char *const probe_names[] = { NULL };
 	static const char *const trace_names[] = { NULL };
+	static const char *const idle_names[] = { NULL };
 #else
 	static const char *const notice_names[] = { "MobileNotes", "Preferences", "Freeform" };
 	/* the passive report of the keyboard's host view: where the user sees the keyboard (Notes and Settings), and
@@ -2789,11 +2816,13 @@ sample_start(void)
 	static const char *const probe_names[] = { "Reminders", "Freeform", "MobileNotes", "Preferences" };
 	/* the keyboard is laid out, drawn and touched in the application that shows it */
 	static const char *const trace_names[] = { "MobileNotes", "Preferences", "Reminders", "Freeform" };
+	static const char *const idle_names[] = { "backboardd", "SpringBoard" };
 #endif
 	started_ms = now_ms();
 	main_port = mach_thread_self();
 	const char *name = getprogname();
 	notice_on = named(name, notice_names, sizeof(notice_names) / sizeof(notice_names[0]));
+	idle_on = named(name, idle_names, sizeof(idle_names) / sizeof(idle_names[0]));
 	const bool probe_on = named(name, probe_names, sizeof(probe_names) / sizeof(probe_names[0]));
 	const bool trace_on = named(name, trace_names, sizeof(trace_names) / sizeof(trace_names[0]));
 #ifdef PONG_SAMPLE_HOSTTEST

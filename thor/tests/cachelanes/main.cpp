@@ -4,6 +4,7 @@
 // at the same time; an item fails.  In every phase each item is maintained exactly once and the lanes come back free; when
 // one item fails, it and the items before it are maintained exactly once, no item twice, and the failure is returned.
 // A caller that is refused the lanes (they are not started, or another caller holds them) maintains the items itself.
+// v268: each lane has a number (the caller 0, a worker 1, 2 or 3): no item is ever maintained by a higher one.
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -49,8 +50,13 @@ struct Item {
 	unsigned spin = 0;
 };
 
-static int maintain(void *, void *item)
+static std::atomic<unsigned> lane_mask{0};   /* the lanes that maintained an item: bit 0 the caller, 1 to 3 workers */
+static std::atomic<unsigned> bad_lanes{0};
+
+static int maintain(void *, void *item, unsigned lane)
 {
+	if (lane >= NativeAdrenoCacheLanes::most) bad_lanes.fetch_add(1, std::memory_order_relaxed);
+	lane_mask.fetch_or(1u << lane, std::memory_order_relaxed);
 	auto *it = static_cast<Item *>(item);
 	it->maintained.fetch_add(1, std::memory_order_relaxed);
 	volatile unsigned sum = 0;
@@ -67,7 +73,7 @@ static bool phase(std::vector<Item> &items, size_t bytes, int &status)
 	if (!ran) {
 		status = 0;
 		for (auto &it : items) {
-			const int one = maintain(nullptr, &it);
+			const int one = maintain(nullptr, &it, 0);
 			if (one && !status) status = one;
 		}
 	}
@@ -199,6 +205,8 @@ int main()
 		tally(items, none, once, twice);
 		laneReadyFlag = true;
 		expect(!ran && once == 6 && status == 0, "the caller is refused the lanes and maintains the items itself");
+	expect(bad_lanes.load() == 0, "no lane was above the three workers (v268: a lane has a number of its own)");
+	expect((lane_mask.load() & 1u) != 0, "the caller is lane 0");
 	}
 
 	/* The workers of the last phases are let to end before the program's own variables go. */

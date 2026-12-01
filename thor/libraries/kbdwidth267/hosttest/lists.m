@@ -148,7 +148,14 @@ main(void)
 		if (r.changed || sets || posts) {
 			printf("FAIL: another process than SpringBoard changed something\n");
 		}
+		/* v268: backboardd, which starts before the keyboard's own process: the same three names, in each of three values */
+		load_phone();
+		r = run("backboardd");
+		printf("after (backboardd): AppleKeyboards = %s\n", shown(@"(global)|AppleKeyboards").UTF8String);
+		printf("after (backboardd): KeyboardsCurrentAndNext = %s\n", shown(@"com.apple.keyboard.preferences|KeyboardsCurrentAndNext").UTF8String);
+		printf("after (backboardd): KeyboardLayoutLastUsedForKeyboard = %s\n", shown(@"com.apple.keyboard.preferences|KeyboardLayoutLastUsedForKeyboard").UTF8String);
 		/* SpringBoard: one name in each of three values */
+		load_phone();
 		r = run("SpringBoard");
 		printf("after: AppleKeyboards = %s\n", shown(@"(global)|AppleKeyboards").UTF8String);
 		printf("after: KeyboardsCurrentAndNext = %s\n", shown(@"com.apple.keyboard.preferences|KeyboardsCurrentAndNext").UTF8String);

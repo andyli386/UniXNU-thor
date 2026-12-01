@@ -27,8 +27,11 @@
  * globe took the emoji keyboard from English and from Chinese; the Chinese keyboard came the first time it was
  * added in Settings and could not be reached again ("切换到英语键盘后就找不到切换按钮了").
  *
- * What the library does about the lists.  In SpringBoard, when the library is loaded and again after 15, 60 and
- * 240 seconds: five values are read through CoreFoundation's preferences (AppleKeyboards of the global domain;
+ * What the library does about the lists.  In backboardd first (v268: the keyboard's own process, which decides where the
+ * globe goes, starts at 44 s, before SpringBoard, and keeps the lists it read at its start: on v267 the lists were made
+ * right in SpringBoard at 63 s and the globe still took the emoji keyboard), when the library is loaded and again after
+ * 2, 5, 10 and 20 seconds; then in SpringBoard, when the library is loaded and again after 15, 60 and 240 seconds:
+ * five values are read through CoreFoundation's preferences (AppleKeyboards of the global domain;
  * KeyboardsCurrentAndNext, KeyboardLayoutLastUsedForKeyboard, KeyboardLastUsedForLanguage and KeyboardLastUsed of
  * com.apple.keyboard.preferences); every name of a keyboard that begins with the ten-key Pinyin's identifier is made
  * to begin with the Pinyin layout's identifier instead (what follows, the hardware keyboard, stays); a value is
@@ -38,8 +41,8 @@
  * through a table, which the host test replaces: the test never touches this Mac's preferences.
  *
  * The kernel puts the library into every application (the executable under /Applications, /System/Applications or in
- * an application's container) and into SpringBoard; a process that keeps coming back is not given it after its twelfth
- * start.  Lines go to the kernel's channel under "Pong Keyboard: " (PONG KEYBOARD <process>[pid]: ...).
+ * an application's container), into SpringBoard and, for the lists, into backboardd; a process that keeps coming back
+ * is not given it after its twelfth start.  Lines go to the kernel's channel under "Pong Keyboard: " (PONG KEYBOARD <process>[pid]: ...).
  * Needs libSystem, libobjc and CoreFoundation.  Host test: hosttest/run.sh (PONG_KBDWIDTH_HOSTTEST: the lines go to the
  * error output; a stand-in of the star answers with the device's width; the preferences are a store of the test).
  */
@@ -178,8 +181,12 @@ lists_post(const char *name)
 }
 
 static struct pong_kbd_lists_calls lists_calls = {lists_copy, lists_set, lists_synchronize, lists_post};
-static const char *lists_process = "SpringBoard";
+/* Where the lists are made: backboardd, which starts before the keyboard's own process, and SpringBoard. */
+static const char *const lists_places[] = {"backboardd", "SpringBoard"};
 static const char *(*lists_name)(void) = getprogname;
+
+static unsigned lists_place(void);
+static const char *lists_process(void);
 
 struct pong_kbd_lists_result {
 	unsigned changed;              /* names made to name the layout that is here */
@@ -345,7 +352,7 @@ lists_report(const struct pong_kbd_lists_result *result)
 		if (!quiet_said) {
 			quiet_said = true;
 			(void)!emit_line(KEYBOARD_PREFIX "in %s the lists of keyboards were checked: none names the ten-key Pinyin "
-			    "layout, which this system has not got (nothing is written)", lists_process);
+			    "layout, which this system has not got (nothing is written)", lists_process());
 		}
 		return;
 	}
@@ -357,15 +364,32 @@ lists_report(const struct pong_kbd_lists_result *result)
 	(void)!emit_line(KEYBOARD_PREFIX "in %s the lists of keyboards named the ten-key Pinyin layout, which this system "
 	    "has not got (the stock list of an iPhone): %u names are made to name the Pinyin layout that is here, in "
 	    "AppleKeyboards, KeyboardsCurrentAndNext, KeyboardLayoutLastUsedForKeyboard, KeyboardLastUsedForLanguage and "
-	    "KeyboardLastUsed (%s); the preferences were written (%u of %u domains); %u notifications are posted", lists_process,
+	    "KeyboardLastUsed (%s); the preferences were written (%u of %u domains); %u notifications are posted", lists_process(),
 	    result->changed, what, result->written, result->domains, result->posted);
 }
 
-static bool
-lists_in_springboard(void)
+/* In which of the two places this process is: 0 nowhere, 1 backboardd, 2 SpringBoard. */
+static unsigned
+lists_place(void)
 {
 	const char *name = lists_name();
-	return name && !strcmp(name, lists_process);
+	if (!name) {
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof lists_places / sizeof lists_places[0]; ++i) {
+		if (!strcmp(name, lists_places[i])) {
+			return i + 1;
+		}
+	}
+	return 0;
+}
+
+/* The process's name for the lines (the test names its stand-ins). */
+static const char *
+lists_process(void)
+{
+	const char *name = lists_name();
+	return name ? name : "?";
 }
 
 #ifndef PONG_KBDWIDTH_HOSTTEST
@@ -373,7 +397,7 @@ static void
 lists_check(void *unused)
 {
 	(void)unused;
-	if (!lists_in_springboard()) {
+	if (!lists_place()) {
 		return;
 	}
 	struct pong_kbd_lists_result result = lists_fix();
@@ -400,10 +424,9 @@ __attribute__((visibility("default")))
 struct pong_kbd_lists_result
 pong_kbd_lists_run(void)
 {
-	const bool springboard = lists_in_springboard();
 	struct pong_kbd_lists_result result;
 	memset(&result, 0, sizeof result);
-	if (!springboard) {
+	if (!lists_place()) {
 		return result;
 	}
 	result = lists_fix();
@@ -417,12 +440,16 @@ static void
 keyboard_lists_load(void)
 {
 #ifndef PONG_KBDWIDTH_HOSTTEST
-	if (!lists_in_springboard()) {
+	const unsigned place = lists_place();
+	if (!place) {
 		return;
 	}
-	/* at once, and again while the system starts: a process that has the lists from before the first change (the
-	 * keyboard's own process) may write its own copy back once it is told; a check costs five reads and writes
-	 * only when something names the layout that is not there */
+	/* at once, and again while the system starts: in backboardd closely (the keyboard's own process comes 12 s
+	 * after it), in SpringBoard more widely; a check costs five reads and writes only when something names the
+	 * layout that is not there */
+	static const uint64_t again_early[] = {2, 5, 10, 20}, again_late[] = {15, 60, 240};
+	const uint64_t *const again = place == 1 ? again_early : again_late;
+	const unsigned again_count = place == 1 ? 4 : 3;
 	static dispatch_queue_t queue;
 	if (!queue) {
 		queue = dispatch_queue_create("pong.keyboard.lists", DISPATCH_QUEUE_SERIAL);
@@ -430,8 +457,7 @@ keyboard_lists_load(void)
 	if (!queue) {
 		return;
 	}
-	const uint64_t again[] = {15, 60, 240};
-	for (unsigned i = 0; i < sizeof again / sizeof again[0]; ++i) {
+	for (unsigned i = 0; i < again_count; ++i) {
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)again[i] * NSEC_PER_SEC), queue, ^{
 			lists_check(NULL);
 		});

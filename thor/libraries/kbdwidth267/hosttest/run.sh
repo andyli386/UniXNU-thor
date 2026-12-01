@@ -38,10 +38,11 @@ has_out2() { grep -F -x -- "$1" "$work/out2" >/dev/null; }
 has_out2 'no class of the keyboard is here; the program ends'
 test "$(grep -vc '^Pong Keyboard: v267: ' "$work/err2")" = 0
 test "$(grep -c 'Pong Keyboard' "$work/err2")" = 0
-# v267: the lists of keyboards.  The store of the test holds what the phone's preferences held at the end of its
-# boot on v266.  Another process than SpringBoard touches nothing; SpringBoard makes three names present (one in
-# AppleKeyboards, one in KeyboardsCurrentAndNext, one in KeyboardLayoutLastUsedForKeyboard), writes both domains and
-# posts the three notifications; a second check writes nothing.  A name alone is made present; names that are not the
+# v267 and v268: the lists of keyboards.  The store of the test holds what the phone's preferences held at the end of
+# its boot on v266.  Another process than backboardd and SpringBoard touches nothing; backboardd (v268: it starts before
+# the keyboard's own process) makes three names present (one in AppleKeyboards, one in KeyboardsCurrentAndNext, one in
+# KeyboardLayoutLastUsedForKeyboard), writes both domains and posts the three notifications; SpringBoard does the same
+# on the same values; a second check writes nothing.  A name alone is made present; names that are not the
 # ten-key Pinyin stay (another layout of the language, the same layout of another language), numbers in a list and
 # in a dictionary stay; when a domain cannot be written the line says so.
 status=0
@@ -49,7 +50,7 @@ DYLD_INSERT_LIBRARIES="$work/libpong-keyboard.dylib" "$work/lists" >"$work/out3"
 test "$status" = 0
 diff "$here/lists.expected" "$work/out3" >/dev/null
 diff "$here/lists.err.expected" "$work/err3" >/dev/null
-test "$(grep -c 'in SpringBoard the lists of keyboards' "$work/err3")" = 5
+test "$(grep -c 'the lists of keyboards' "$work/err3")" = 6
 awk '{ if (length($0) > 1000) bad++ } END { exit bad + 0 }' "$work/err3"
-echo "== lists: exit status 0; as another process than SpringBoard nothing was touched; as SpringBoard 3 names were made to name the Pinyin layout that is here (1, 1, 1, 0, 0), 2 of 2 domains written, 3 notifications posted, and nothing at the second check; a name alone was made present; names that are not the ten-key Pinyin, numbers and a dictionary's other values stayed; a domain that could not be written was counted as such"
+echo "== lists: exit status 0; as another process than backboardd and SpringBoard nothing was touched; as backboardd and as SpringBoard 3 names were made to name the Pinyin layout that is here (1, 1, 1, 0, 0), 2 of 2 domains written, 3 notifications posted, and nothing at the second check; a name alone was made present; names that are not the ten-key Pinyin, numbers and a dictionary's other values stayed; a domain that could not be written was counted as such"
 echo "host test of the keyboard's width and lists passed"
