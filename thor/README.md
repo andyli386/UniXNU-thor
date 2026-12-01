@@ -829,12 +829,41 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   `package.py`, the loader test, the flash script in its stand-in situations. Not run on a phone; nothing of v270 or v271
   has either.
 
+- v273 (`images/v273-unified/`, sha256 `c000e188…`, kernel UUID `CDD24DEF…`, checkpoint `thor-v273`, tree `8b592c9a`): **v270 to v272 with what independent
+  reviews found mended, and a probe of the modem's file service.** v270, v271 and v272 were built while the phone
+  was offline and never flashed: they must not be. (1) In the panel change of v270 the flag that says the panel is off was
+  kept the wrong way round at a screen-off, so the next request to light the panel returned as a repeat of the last one (the
+  panel dark until a reboot); the flag is what the command says, the lock of the power commands is looked up before another
+  is made, and without it the waiting flag is cleared and the panel lit all the same. (2) In the cache of prepared pages of
+  v272 the block was to be zeroed through an address that the descriptor of a system BO does not have: it is zeroed through
+  the kernel's direct map of its pages with plain stores and published as new pages are, and the cache gives its blocks back
+  when memory runs low. (3) Every client of the GPU finds a window of addresses while there is room: a process of the
+  wallpaper asks for a quarter of what is free (until v272 for 384 MiB, and five leases filled the aperture in the picker on
+  v269: the next mounts failed and the processes aborted); the hole is looked for where every client but the render server
+  was put until v272, and SpringBoard's window is a reserve (`drivers/PongAdreno`, commit 6d82f771;
+  `submit/NativeAdrenoClientWindow.h`, the host test `thor/tests/clientwindows`). (4) The kernel's diagnostic endpoint
+  names five processes as the kernel keeps their names (`bsd/kern/kern_exit.c`: p_comm keeps sixteen letters; three names
+  could never match and two poster extensions were named nowhere). (5) The two injected libraries, rebuilt under their
+  names: what an uncaught exception says can no longer throw (the keys of a userInfo in the order of their letters by the
+  library itself, only an NSError read as an error, at most three lines, names escaped), the later looks of the globe's
+  switcher no longer write "again" over the process's name, and the log capture switches its mirroring off when the thread
+  of its phases cannot be made. (6) `drivers/PongPower` (commit d2b325b4): the modem server announces a TFTP file service (QRTR
+  service 4096, instance 1: what linux-msm/tqftpserv is on a Linux phone) as a probe: a request is said and refused, nothing
+  is served. Carried unverified from v270 to v272: the panel lit with its first frame, the live wallpaper at 10 frames a
+  second, the switcher of the globe in InputUI and SpringBoard, a Metal device for PosterBoard and every poster extension
+  (the OS patch of v271, written by v273 on the phone's first boot), the error under an uncaught exception said, the lines
+  of runningboardd captured. Verified on the Mac: the kernel strings against the built kernel and the parent's (124 carried,
+  1 new), every check of `package.py` (the host tests of five libraries), `thor/tests/clientwindows` (three builds, 40
+  checks), `thor/tests/pagecache` (three builds, 90 checks), `thor/tests/cachelanes`, `thor/tests/serve` (78 checks), the OS
+  patch applied to a clone of the phone's window with the loader's own code, the loader test, the flash script in its
+  stand-in situations. Nothing of v270 to v273 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v272: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v273: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
