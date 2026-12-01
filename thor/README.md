@@ -802,12 +802,27 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   of five libraries), the loader test, the flash script in its stand-in situations. Nothing of v270 has run on the
   phone at the time of writing.
 
+- v271 (`images/v271-unified/`, sha256 `5012badf…`, kernel UUID `D42B94F3…`, checkpoint `thor-v271`, tree `1efb9377`): **a Metal device for
+  PosterBoard and every poster extension; the error under an uncaught exception said; the lines of runningboardd captured.**
+  Made while the phone was offline after v270 (which has not run yet). (1) PosterBoard ended with status 134 four times in
+  498 s on v269, each time the picker of the wallpapers opened AegirPoster: `-[PBFHomeScreenPreviewImageBuilder _imageForView:]`
+  makes a dictionary with `[device newCommandQueue]` at objects[1], and the device is nil (PosterBoard is not in
+  `PongAdrenoMetal.clients`). The OS patch of v271 (147 blocks, transaction 483, made from the window as v269 left it)
+  adds PosterBoard and the fifteen other poster extensions of the system. (2) Notes ends at every start by an exception of
+  one sentence of reason, thrown while AppIntents encodes the substitutions of LinkServices: the thread sampler (rebuilt
+  under its name) says the entries of the exception's userInfo after the call stack. (3) Nine watchdog reports of Settings
+  over seven boots (`Failed to terminate gracefully after 5.0s`) show it suspended by runningboardd at the kill: the log
+  capture (rebuilt under its name) goes into runningboardd in a mode of its own. Verified on the Mac: the kernel strings
+  against the built kernel and the parent's (122 carried, 1 new), every check of `package.py` (the host tests of five
+  libraries), the OS patch applied to a clone of the phone's window with the loader's own code (APPLIED, equal to the
+  changed copy), the loader test, the flash script in its stand-in situations. Nothing of v270 or v271 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v270: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v271: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
