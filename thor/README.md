@@ -817,12 +817,24 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   libraries), the OS patch applied to a clone of the phone's window with the loader's own code (APPLIED, equal to the
   changed copy), the loader test, the flash script in its stand-in situations. Nothing of v270 or v271 has run on the phone.
 
+- v272 (`images/v272-unified/`, sha256 `382e2cda…`, kernel UUID `517C4853…`, checkpoint `thor-v272`, tree `7a344ec4`): **the cache of prepared pages in the
+  GPU driver.** The load lines of every log since v266: kernel_task about 150 ms and backboardd about 130 in a second of
+  ten frames. In `drivers/PongAdreno` (commit 131e9b3a) a BO that is not contiguous wired system pages afresh at every allocation
+  (32 to 64 MiB: 8 to 21 ms; the render server allocates three for every frame, on its render thread when the one spare
+  was not there) and unwired them at every free. From v272 a freed BO's pages are zeroed, published and kept
+  (`submit/NativeAdrenoPageCache.h`: six slots, at most 256 MiB by `/chosen thor-gpu-bo-cache`, only while the kernel's VM
+  has headroom, back to the kernel after eight seconds without a taker), and the next BO of the same size takes them.  In XNU
+  only the witness has one line more. Verified on the Mac: the kernel links and its strings against the parent's (123 carried,
+  1 new), the host test of the table (three builds, 90 checks; two negative tests fail), `thor/tests/cachelanes`, every check of
+  `package.py`, the loader test, the flash script in its stand-in situations. Not run on a phone; nothing of v270 or v271
+  has either.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v271: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v272: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
