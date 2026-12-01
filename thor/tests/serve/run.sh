@@ -2,7 +2,8 @@
 # Host harness of the modem's serve code (drivers/PongPower/ThorMssServe.inc): kernel types and transports are
 # stubbed, the outgoing GLINK send is captured, the EFS partitions are RAM patterns.  The first seven groups are the
 # v237 intake's; the eighth (v264) is the kept modem: the request to go online byte for byte, when the mode, the SIM
-# and the network are asked, what answers make the modem online, BYE and DEL_SERVER, and HELLO answered four times.
+# and the network are asked, what answers make the modem online, BYE and DEL_SERVER, HELLO answered four times, and (v267) the
+# asks repeated until the modem is online and the refusals logged in hexadecimal.
 # usage: run.sh [<device repository>]      (default: three levels up; the sources are copied from there at every run)
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

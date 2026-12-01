@@ -1,4 +1,4 @@
-// Host harness of ThorMssServe.inc's QRTR/QMI layer (the v237 intake's; the eighth group is v264's: the kept modem).
+// Host harness of ThorMssServe.inc's QRTR/QMI layer (the v237 intake's; the eighth group is v264's and v267's: the kept modem).
 #define THOR_SERVE_HOST_TEST 1
 #include "mock.h"
 #include "QcomScm.h"
@@ -231,10 +231,12 @@ int main()
     pump();
     expect(gReqs == requests && gPdmRequests == locators && pending() == 0, "truncated packets and TLVs past the end change nothing");
 
-    printf("[8] v264: the kept modem is asked to go online, and its answers are read\n");
+    printf("[8] v264/v267: the kept modem is asked to go online until it is online, and its answers are read\n");
     {
         // How many of the packets sent go from our DMS port to the modem's DMS service.
         const auto dms = [&] { unsigned n = 0; for (const auto &p : gSent) n += p.srcPort == kDmsPort && p.dstNode == 0 && p.dstPort == 0x21; return n; };
+        const auto asks = [&] { unsigned n = 0; for (const auto &p : gSent) n += p.srcPort == kDmsPort && p.body.size() == 12 && p.body[3] == 0x2e; return n; };
+        const auto lines = [](const char *start) { unsigned n = 0; for (const auto &l : gLogs) n += l.rfind(start, 0) == 0; return n; };
         gKeep = true;
         gSent.clear();
         keep(1000);
@@ -246,46 +248,62 @@ int main()
             expect(b.size() == 12 && !memcmp(b.data(), online, 12),
                    "it is DMS Set Operating Mode: a seven-byte header with four bytes to follow, then TLV 1 one byte long, 0 (online)");
         }
-        for (const auto &l : gLogs) if (l.rfind("THOR SERVE V264: dms set operating mode online sent", 0) == 0) printf("  %s", l.c_str());
+        for (const auto &l : gLogs) if (l.rfind("THOR SERVE V267: dms set operating mode online sent", 0) == 0) printf("  %s", l.c_str());
         keep(1001);
-        expect(gSent.size() == 1, "the request to go online is sent once");
+        expect(gSent.size() == 1, "the request to go online is not repeated at once");
         keep(4000);
         expect(gSent.size() == 2 && gSent[1].srcPort == kDmsPort && gSent[1].body[3] == 0x2d && gSent[1].body.size() == 8 && gSent[1].body[5] == 0,
                "three seconds on, the mode is read (DMS Get Operating Mode, nothing to follow)");
+        keep(9000);
+        expect(dms() == 3 && asks() == 1, "five seconds after that read the mode is read again (the modem is not known to be online)");
+        keep(10999);
+        expect(dms() == 3, "the request to go online is not repeated before ten seconds have passed");
+        keep(11000);
+        expect(dms() == 4 && asks() == 2, "v267: ten seconds after the first ask the modem is asked to go online again (v264 asked once)");
         keep(16000);
         bool uim = false; for (const auto &p : gSent) uim |= p.srcPort == kUimPort && p.dstPort == 0x40 && p.body[3] == 0x2f;
         expect(uim, "fifteen seconds on, the SIM is asked (UIM Get Card Status)");
         keep(21000);
         bool nas = false; for (const auto &p : gSent) nas |= p.srcPort == kNasPort && p.dstPort == 3 && p.body[3] == 0x24;
         expect(nas, "twenty seconds on, the network is asked (NAS Get Serving System)");
-        expect(!gOnlineSeen, "nothing was answered yet: the modem is not known to be online");
-        deliver(packet(1, 0, 0x21, 1, kDmsPort, qmi(2, 1, 0x2e, tlv(2, u32(0)))));
-        expect(gDmsAnswered == 2 && !gOnlineSeen, "the answer to Set Operating Mode (no mode in it) does not make the modem online");
+        expect(!gOnlineSeen && gOnlineAsks == 3, "nothing was answered yet: the modem is not known to be online (three asks so far)");
+        const unsigned modeLinesBefore = lines("THOR SERVE V267: dms answer msg=0x2d");
+        // what the phone's modem answered to the one request of v265: QMI error 52
+        deliver(packet(1, 0, 0x21, 1, kDmsPort, qmi(2, 1, 0x2e, tlv(2, u32(52u << 16)) + tlv(0x10, vector<uint8_t>{0x01, 0x02}))));
+        expect(gDmsAnswered == 2 && !gOnlineSeen && gOnlineAsks == 3, "the answer to Set Operating Mode (no mode in it) does not make the modem online");
         deliver(packet(1, 0, 0x21, 1, kDmsPort, qmi(2, 2, 0x2d, tlv(2, u32(1)))));
         expect(!gOnlineSeen, "a failed Get Operating Mode does not either");
         deliver(packet(1, 0, 0x21, 1, kDmsPort, qmi(2, 2, 0x2d, tlv(2, u32(0)) + tlv(1, vector<uint8_t>{3}))));
         expect(!gOnlineSeen, "nor mode 3 (low power mode: what the modem is in before it is asked)");
+        deliver(packet(1, 0, 0x21, 1, kDmsPort, qmi(2, 2, 0x2d, tlv(2, u32(0)) + tlv(1, vector<uint8_t>{3}))));
+        if (lines("THOR SERVE V267: dms answer msg=0x2d") != modeLinesBefore + 2) for (const auto &l : gLogs) if (l.find("V267: dms answer") != string::npos) printf("  %s", l.c_str());
+        expect(!gOnlineSeen && lines("THOR SERVE V267: dms answer msg=0x2d") == modeLinesBefore + 2, "an answer whose parameters did not change is not logged again");
         deliver(packet(1, 0, 0x21, 1, kDmsPort, qmi(2, 2, 0x2d, tlv(2, u32(0)) + tlv(1, vector<uint8_t>{0}))));
-        expect(gDmsAnswered == 5 && gOnlineSeen, "the answer to Get Operating Mode with mode 0 does");
+        expect(gDmsAnswered == 6 && gOnlineSeen, "the answer to Get Operating Mode with mode 0 does");
         deliver(packet(1, 0, 3, 1, kNasPort, qmi(2, 9, 0x24, tlv(2, u32(0)) + tlv(1, vector<uint8_t>{0, 1, 1, 1, 0}) + tlv(0x10, vector<uint8_t>{0x01, 0x02, 0x46, 0x32}))));
         expect(gNasAnswered == 1, "the network's answer is counted");
-        bool hex = false, setLine = false;
+        bool hex = false, setLine = false, modeLine = false;
         for (const auto &l : gLogs) {
             hex |= l.find("THOR SERVE V264: nas answer msg=0x24 txn=9 result=0 error=0 parameters=22 shown=22 bytes="
                           "02 04 00 00 00 00 00 01 05 00 00 01 01 01 00 10 04 00 01 02 46 32") != string::npos;
-            setLine |= l.find("THOR SERVE V264: dms set operating mode answered txn=1 result=0 error=0") != string::npos;
+            setLine |= l.find("THOR SERVE V267: dms answer msg=0x2e txn=1 result=0 error=52 parameters=12 shown=12 bytes="
+                              "02 04 00 00 00 34 00 10 02 00 01 02 ") != string::npos;
+            modeLine |= l.find("THOR SERVE V267: dms answer msg=0x2d txn=2 result=0 error=0 parameters=11 shown=11 bytes="
+                               "02 04 00 00 00 00 00 01 01 00 03 ") != string::npos;
         }
-        expect(hex && setLine, "both are logged as they came (the network's answer in hexadecimal, to decode offline)");
+        if (!(hex && setLine && modeLine)) for (const auto &l : gLogs) if (l.find("V267: dms answer") != string::npos || l.find("V264: nas answer") != string::npos) printf("  %s", l.c_str());
+        expect(hex && setLine && modeLine,
+               "they are logged as they came (the network's answer and the modem's refusals in hexadecimal, to decode offline)");
         gSent.clear(); keep(25000);
-        expect(dms() == 0, "five seconds after a mode read nothing is read again");
-        gSent.clear(); keep(26000);
-        expect(dms() == 1, "five seconds after the last mode read the mode is read again (the modem was not online then)");
-        gSent.clear(); keep(85000);
+        expect(dms() == 1 && asks() == 0, "three seconds after the last ask the mode is read; the modem is online, so it is not asked again");
+        gSent.clear(); keep(26000); keep(31000);
         expect(dms() == 0, "once the modem is online the mode is read only after a minute");
-        gSent.clear(); keep(86000);
+        gSent.clear(); keep(85000);
         expect(dms() == 1, "a minute after that read it is read again");
+        gSent.clear(); keep(86000);
+        expect(dms() == 0, "and not before the next minute");
         deliver(packet(3, 0, kControl, 1, kControl, {}));
-        expect(gByes == 1 && !gOnlineAsked && !gOnlineSeen, "the modem's BYE is counted: the modem is to be asked again");
+        expect(gByes == 1 && gOnlineAsks == 0 && !gOnlineSeen, "the modem's BYE is counted: the modem is to be asked again");
         deliver(packet(4, 0, kControl, 1, kControl, server(kDmsService, 1, 0, 0x21)));
         gSent.clear(); keep(200000);
         expect(gSent.size() == 1 && only().srcPort == kDmsPort && only().body[3] == 0x2e,
@@ -301,6 +319,19 @@ int main()
         for (unsigned i = 0; i < 10; ++i) deliver(packet(2, 0, kControl, 0xffffffffu, kControl, hello));
         unsigned hellos = 0; for (const auto &p : gSent) hellos += p.type == 2;
         expect(gHellos == 10 && hellos == 4, "while the modem is kept, a HELLO that comes again is answered at most four times");
+        // v267: a modem that never comes online is asked every ten seconds thirty times, then once a minute
+        vector<uint64_t> at;
+        gSent.clear();
+        for (uint64_t t = 1000000; at.size() < 33 && t < 1420000; ++t) {
+            keep(t);
+            if (asks()) at.push_back(t);
+            gSent.clear();
+        }
+        if (at.size() != 32 || at[1] - at[0] != 10000 || at[29] - at[28] != 10000 || at[30] - at[29] != 60000 || at[31] - at[30] != 60000) {
+            printf("  asks=%u", unsigned(at.size())); for (const auto t : at) printf(" %llu", (unsigned long long)t); printf("\n");
+        }
+        expect(at.size() == 32 && at[1] - at[0] == 10000 && at[29] - at[28] == 10000 && at[30] - at[29] == 60000 && at[31] - at[30] == 60000,
+               "a modem that does not come online is asked every ten seconds thirty times, then once a minute");
         gKeep = false;
         gSent.clear();
     }

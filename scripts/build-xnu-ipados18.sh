@@ -195,8 +195,8 @@ if kbdwidth_runtime:
         raise ValueError('The keyboard width library requires a thin arm64 MH_DYLIB')
     # v262: the keyboard's width in SpringBoard and in every application (the container of the system keyboard as
     # wide as the screen: UIKit gives it the width of the device's class, 414 points, where the panel is 480 wide)
-    text += '#define THOR_KBDWIDTH_V262_STAGE_PATH "/private/var/pong/libpong-kbdwidth-v262.dylib"\n'
-    text += c_array('thor_kbdwidth_v262_payload', payload)
+    text += '#define THOR_KBDWIDTH_V267_STAGE_PATH "/private/var/pong/libpong-kbdwidth-v267.dylib"\n'
+    text += c_array('thor_kbdwidth_v267_payload', payload)
 wifid_runtime = os.environ.get('THOR_WIFID_RUNTIME')
 if wifid_runtime:
     with Path(wifid_runtime).open('rb') as wifid_file:
