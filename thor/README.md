@@ -744,12 +744,31 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   builds, one under ThreadSanitizer), the loader test, the flash script in its 16 stand-in situations. Nothing of
   v267 has run on the phone at the time of writing.
 
+- v268 (`images/v268-unified/`, sha256 `f96b0236…`, kernel UUID `36F14536…`, checkpoint `thor-v268`, tree `26e9975c`): **the lists of
+  keyboards in backboardd first; the lanes in every phase; the idle seconds of the desktop looked at.** v267 ran on the
+  phone (555 s) and its log told three things. (1) The lists were made right in SpringBoard at 63 s and the globe still took
+  the emoji keyboard: the decision is the keyboard's own process's (kbd, started at 44 s), whose `UIInputSwitcher` takes
+  the identifier of the controller's *next input mode to use* (read at its start, kept until a switch is made) and, when
+  that identifier is not among the available modes, the next of its own list, the emoji keyboard. `bsd/kern/kern_exec.c`
+  now puts `thor/libraries/kbdwidth267` (rebuilt under its name) into backboardd too (it starts at 31 s; no hook for the
+  width is made there), and the library makes the lists there when it is loaded and again after 2, 5, 10 and 20 seconds.
+  (2) `PONG GPU CACHE LANES V267: phases=0 refused=0`: the lanes were given only phases without a timing record and the
+  driver keeps one for every submit; `drivers/PongAdreno` (7191d02) now runs them in every phase that keeps no sample,
+  each lane with a number and a record of its own. (3) The desktop made ten frames a second while nobody touched the
+  phone (backboardd a tenth of a second of processor time a second, `kernel_task` 150 ms, SpringBoard 20 ms): the thread
+  sampler (rebuilt under its name) looks in backboardd and SpringBoard at twelve idle seconds each. The modem refused
+  every request to go online with QMI error 52 and the parameter `01 00 00 00`: in the community's pong-baseband decoder
+  (`PongModemStatus.h`) that is the physical initialization failure, 1 the RF software. Verified on the Mac: the kernel
+  strings against the built kernel and the parent's (119 carried, 1 new), every check of `package.py` (the host tests of
+  five libraries), `thor/tests/serve`, `thor/tests/cachelanes` (51 checks in each of three builds), the loader test, the
+  flash script in its 16 stand-in situations. Nothing of v268 has run on the phone at the time of writing.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v267: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v268: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
