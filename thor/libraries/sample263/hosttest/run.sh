@@ -288,13 +288,25 @@ has6() { grep -F -x -- "$1" "$work/out6" >/dev/null || missing "out6" "$1"; }
 has6 '1 the lock screen'"'"'s live wallpaper: asked (60, 120, 120); the link now holds (10, 10, 10)'
 has6 '2 a range already low: asked (5, 8, 8); the link now holds (5, 8, 8)'
 has6 '3 a wide range: asked (2, 60, 30); the link now holds (2, 10, 10)'
-test "$(wc -l < "$work/out6" | tr -d ' ')" = 3
+has6 '4 three seconds after the last touch: the link holds (2, 2, 2)'
+has6 '5 a wide range asked while the wallpaper rests: asked (2, 60, 30); the link now holds (2, 2, 2)'
+has6 '6 three seconds after a touch: the link holds (10, 10, 10)'
+test "$(wc -l < "$work/out6" | tr -d ' ')" = 6
 sed -E 's/ at t=[0-9]+ms//' "$work/err6" >"$work/fixed6"
 has_fixed6() { grep -F -- "$1" "$work/fixed6" >/dev/null || missing "fixed6" "$1"; }
 has_fixed6 'Pong Sample: v263: wallpaper: in MercuryPosterExtension: 1 of 1 methods of the display link are wrapped (the live wallpaper'"'"'s frame rate is held at 10 a second)'
 has_fixed6 'Pong Sample: v263: wallpaper: the live wallpaper'"'"'s frame rate range (minimum 60, maximum 120, preferred 120) is made (10, 10, 10)'
 has_fixed6 'Pong Sample: v263: wallpaper: the live wallpaper'"'"'s frame rate range (minimum 2, maximum 60, preferred 30) is made (2, 10, 10)'
-echo "== wallpaper: exit status 0; the live wallpaper's display link is held at 10 frames a second (60 to 120 asked: 10 given; a range already low stays; a wide range keeps its minimum and takes 10)"
+# v275: nobody touches the phone for four seconds: the link rests at two frames a second, a range asked then is held at two
+# as well, and a touch brings ten back (the thread of the library asks once a second)
+has_fixed6 'Pong Sample: v263: wallpaper: a thread of this process lets the live wallpaper rest at 2 a second after 3 s without a touch'
+has_fixed6 'Pong Sample: v263: wallpaper: nobody has touched the phone (4000 ms since the last touch): the live wallpaper'"'"'s frame rate range is made (2, 2, 2)'
+has_fixed6 'Pong Sample: v263: wallpaper: the live wallpaper'"'"'s frame rate range (minimum 2, maximum 60, preferred 30) is made (2, 2, 2)'
+has_fixed6 'Pong Sample: v263: wallpaper: a touch came (0 ms since the last touch): the live wallpaper'"'"'s frame rate range is made (10, 10, 10)'
+test "$(grep -c 'frame rate range is made (' "$work/fixed6")" = 2
+test "$(grep -c 'is made (' "$work/fixed6")" = 6
+test "$(grep -c 'wallpaper:' "$work/fixed6")" = 8
+echo "== wallpaper: exit status 0; the live wallpaper's display link is held at 10 frames a second (60 to 120 asked: 10 given; a range already low stays; a wide range keeps its minimum and takes 10); (v275) it rests at 2 after three seconds without a touch, a range asked then is held at 2, a touch brings 10 back"
 
 # v270: the look again: the star is wrapped when the library is loaded (it says so); the class of the switcher is made
 # two seconds in, and the library looks again once a second in its first seconds; the star is not wrapped twice
