@@ -938,6 +938,17 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   kernel strings (139 carried, 2 new), the sampler's host test (4191 bytes), the other host tests unchanged, the loader test, the
   flash script in its 16 stand-in situations. Nothing of v277 has run on the phone.
 
+- v278 (`images/v278-unified/`, sha256 `4c790b4f…`, kernel UUID `1833FEE5…`, checkpoint `thor-v278`, tree `37c88d19`): **the classes of the
+  globe's switch are said.** Two sessions (v275, v276) showed that a tap on the globe in Settings brings the emoji keyplane
+  and calls no method this library wraps, while in Notes the switch is a UIHUDInputSwitcher whose list was empty. With the
+  keyboard up, every process now says once, per class of UIKit whose name holds InputSwitcher, which of its methods hold
+  Globe, Switch, Emoji or Internat (`switcher: in <process>: class <c> has <selectors…>`; at most four lines). No kernel
+  edit: the kernel is the one of thor-v277. Carried from v277: the getter of the switcher's list wrapped per class, a new
+  brightness ask clearing the failures in a row, the resend of the light said when it is not sent. Not in v278: the heat
+  (a touch: 1.9 s of processor time a second), the frames, the globe key's position under the display corner, the 50 ms tap
+  delay. Verified on the Mac: the kernel strings (141 carried, 0 new), the sampler's host test (4191 bytes), the other host
+  tests unchanged, the loader test, the flash script in its 16 stand-in situations. Nothing of v278 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
