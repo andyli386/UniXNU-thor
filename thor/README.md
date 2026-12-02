@@ -925,6 +925,19 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   parent's (138 carried, 1 new), the host tests of the sampler (4191 bytes), the log capture (7504), the page cache (three builds),
   the loader test, the flash script in its 16 stand-in situations. Nothing of v276 has run on the phone.
 
+- v277 (`images/v277-unified/`, sha256 `d339497e…`, kernel UUID `49DA7E0B…`, checkpoint `thor-v277`, tree `37c88d19`): **what v276 broke.** v276
+  ended Settings and Notes when the keyboard came (NSInternalInconsistencyException 'Subclass must implement', UIInputSwitcher.m:588:
+  the library wrapped availableInputModes on UIInputSwitcher too and called its single original, the base class's assertion, for
+  every subclass), and a wake at the 1555th second lit the panel with the resend silently unsent (three failed commands in a row
+  stopped the panel's commands for the boot; the screen stayed at the minimum level until the slider). (1) **The getter is wrapped
+  per class:** only where a class implements it itself, and the implementation it had is called for its class. (2) **A new ask
+  clears the failures in a row**, and a resend that is not sent says why (`THOR BACKLIGHT V277: the resend of the light was not
+  sent (asked <n>, level <n>, held <n>, in a row <n>)`). Carried: the brightness's sixteen dictionaries, the log capture's MIB,
+  the page cache's KiB, the wallpaper's rest, the switch hook. Not in v277: the heat (a touch: 1.9 s of processor time a second),
+  the frames, the globe key's position and whether the switch reaches its decision, the 50 ms tap delay. Verified on the Mac: the
+  kernel strings (139 carried, 2 new), the sampler's host test (4191 bytes), the other host tests unchanged, the loader test, the
+  flash script in its 16 stand-in situations. Nothing of v277 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
