@@ -1,0 +1,37 @@
+#include "ThorWakeDimming.h"
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    ThorWakeDimming dim;
+    assert(dim.awake && !dim.awaitingLevel && !dim.due(1000));
+    dim.power(false);
+    assert(!dim.current(dim.generation));
+    dim.power(true);
+    const auto firstWake = dim.generation;
+    assert(dim.current(firstWake) && dim.awaitingLevel && !dim.due(1000));
+
+    dim.wakeBatch(1120, true);
+    assert(!dim.awaitingLevel && !dim.due(1119) && dim.due(1120));
+    dim.restored(false, 1170);
+    assert(!dim.due(1169) && dim.due(1170));
+    dim.restored(true, 1220);
+    assert(!dim.due(2000));
+
+    dim.power(false);
+    dim.power(true);
+    assert(!dim.current(firstWake) && dim.awaitingLevel);
+    dim.wakeBatch(2120, false);
+    assert(dim.awaitingLevel && dim.due(2120));
+    dim.restored(false, 2170);
+    dim.restored(false, 2220);
+    dim.restored(false, 2270);
+    assert(dim.restoreAttempts == 3 && !dim.due(3000));
+
+    dim.wakeBatch(3120, true);
+    dim.power(false);
+    assert(!dim.due(3120));
+    dim.power(true);
+    assert(!dim.due(3120) && dim.awaitingLevel && dim.restoreAttempts == 0);
+    std::puts("PASS: initial state, wake deadline, retries, sleep cancellation and stale generations");
+}

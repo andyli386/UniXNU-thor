@@ -1296,3 +1296,17 @@ completion = ["Host build and five packaged library test suites passed. Modem fi
 limits = ["v281 hardware test pending. No validated sensor events, cellular registration, call audio or microphone PCM on this build."]
 next_action = ["Temporarily boot thor and record keyboard, poster transitions, wake brightness, SLPI SMEM, modem transfers and AudioReach readiness."]
 evidence = [{kind = "source", reported_kind = "host-build", reference = "thor/versions/v281.json", result = "Boot image and kernel records."}, {kind = "source", reported_kind = "host-build", reference = "checkpoints/thor-v281/records/README.md", result = "v279 handset baseline and v281 hardware acceptance steps."}]
+
+[[area]]
+id = "thor-v282"
+status = "implemented"
+components = ["PongPlatform24"]
+paths = ["thor/versions/v282.json", "checkpoints/thor-v282/records/README.md", "checkpoints/thor-v282/drivers/manifest.json", "patches/xnu-ipados18/checkpoints/thor-v282/manifest.json", "thor/tests/backlight/run.sh", "thor/tests/backlight/wake.cpp", "thor/tests/serve/test.cc"]
+inputs = ["v281 boot image", "Thor L1 panel device tree and dimming commands", "libqmi UIM card-status layout", "v279 handset scanout and presentation counters"]
+configuration = ["v282 runtime patch header with the existing 147 records", "L1 wake dimming delay 120 ms"]
+procedure = ["Build the prelinked kernel and package the unified image with the versioned sources. Exercise the UIM parser, the dimming deadline/cancellation path and the OS-patch loader on a cloned volume."]
+findings = ["The v279 handset had two indistinguishable UIM fault states. During a v279 wallpaper transition the panel counter advanced 122 times while the write sequence advanced 42 times over approximately one second."]
+completion = ["Host build passed. Five packaged library test suites passed, 237 modem checks passed and backlight timing and cancellation tests passed. The v282 loader verified 147 records in a cloned system window."]
+limits = ["Device validation pending for wake flicker, frame delivery, both cards, sensor events, microphone PCM and calls."]
+next_action = ["Compare a power-button-only wake on a dim static wallpaper with a dynamic wallpaper unlock. Read per-slot UIM and per-stage presentation counters alongside their hardware observations."]
+evidence = [{kind = "source", reported_kind = "host-build", reference = "thor/versions/v282.json", result = "Kernel and unified image digests."}, {kind = "source", reported_kind = "host-build", reference = "checkpoints/thor-v282/records/README.md", result = "Changes, host results and the handset observations still needed."}]
