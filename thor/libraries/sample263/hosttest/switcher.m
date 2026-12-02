@@ -47,13 +47,16 @@
 }
 @end
 
+static unsigned baseEvents, hudEvents;
 @interface UIInputSwitcher : NSObject
+- (void)handleSwitchingKeyEvent:(id)event;
 @property (nonatomic, strong) NSArray<NSString *> *availableInputModes;
 @property (nonatomic, strong) NSString *selectedIdentifier;
 - (NSString *)inputModeIdentifierWithNextFlag:(BOOL)next;
 @end
 
 @implementation UIInputSwitcher
+- (void)handleSwitchingKeyEvent:(id)event { if (event == self) ++baseEvents; }
 - (NSString *)inputModeIdentifierWithNextFlag:(BOOL)next
 {
 	if (!next) return nil;
@@ -90,6 +93,7 @@
 @end
 
 @implementation UIHUDInputSwitcher
+- (void)handleSwitchingKeyEvent:(id)event { ++hudEvents; [super handleSwitchingKeyEvent:event]; }
 - (void)reloadInputModes { [self.view reloadInputModes]; }
 - (NSArray<NSString *> *)availableInputModes { return self.view.inputModes; }
 @end
@@ -187,6 +191,9 @@ main(void)
 			whole += locker.availableInputModes.count == 2;
 		}
 		printf("12 thirty more loads, each begun with one keyboard: %u of 30 ended with two\n", whole);
+		[locker handleSwitchingKeyEvent:locker];  /* inherited implementation */
+		[hud handleSwitchingKeyEvent:hud];        /* override + super */
+		if (baseEvents != 2 || hudEvents != 1) return 1;
 	}
 	return 0;
 }

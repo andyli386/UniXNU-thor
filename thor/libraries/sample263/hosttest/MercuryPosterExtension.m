@@ -70,6 +70,9 @@ main(void)
 		host_idle_ms = 0;
 		sleep(3);
 		print_range("6 three seconds after a touch");
+		set_range(80, 120, 120, "7 unlock animation");
+		sleep(3);
+		print_range("8 after the unlock animation");
 	}
 	return 0;
 }

@@ -2558,7 +2558,10 @@ static unsigned wallpaper_tries;
 #define SAMPLE_WALLPAPER_REST_HZ 2.0f
 static id wallpaper_link;                  /* the link the hook saw last, retained: the thread speaks to it */
 static SEL wallpaper_rate_command, wallpaper_sel_retain, wallpaper_sel_release;
+static pthread_mutex_t wallpaper_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool wallpaper_resting;
+static uint64_t wallpaper_transition_until; /* monotonic ms, zero outside a burst */
+static uint64_t wallpaper_last_transition;
 static unsigned wallpaper_rest_reports;
 static uint32_t (*wallpaper_touch_idle_ms)(void);
 #ifdef PONG_SAMPLE_HOSTTEST
@@ -2583,10 +2586,10 @@ wallpaper_touch_idle_ms_kernel(void)
 
 /* The link is held at `hz` (through the method as it was) and that is said, at most sixteen times. */
 static void
-wallpaper_hold(float hz, const char *why, uint32_t idle)
+wallpaper_hold(id link, SEL command, float hz, const char *why, uint32_t idle)
 {
 	const float minimum = hz, maximum = hz, preferred = hz;
-	wallpaper_rate_original(wallpaper_link, wallpaper_rate_command, minimum, maximum, preferred);
+	wallpaper_rate_original(link, command, minimum, maximum, preferred);
 	if (wallpaper_rest_reports < 16) {
 		wallpaper_rest_reports++;
 		(void)!emit_line(SAMPLE_PREFIX "wallpaper: %s (%u ms since the last touch): the live wallpaper's frame rate range is made (%.0f, %.0f, %.0f)",
@@ -2609,15 +2612,21 @@ wallpaper_rest(void *argument)
 			    "the live wallpaper runs at %.0f a second all the time", (double)SAMPLE_WALLPAPER_HZ);
 			return NULL;
 		}
-		if (!wallpaper_link || !wallpaper_rate_original) {
-			continue;
-		}
+		pthread_mutex_lock(&wallpaper_lock);
 		const bool rest = idle >= SAMPLE_WALLPAPER_REST_AFTER_S * 1000u;
-		if (rest == wallpaper_resting) {
+		const bool expired = wallpaper_transition_until && now_ms() >= wallpaper_transition_until;
+		if (!wallpaper_link || (rest == wallpaper_resting && !expired)) {
+			pthread_mutex_unlock(&wallpaper_lock);
 			continue;
 		}
 		wallpaper_resting = rest;
-		wallpaper_hold(rest ? SAMPLE_WALLPAPER_REST_HZ : SAMPLE_WALLPAPER_HZ, rest ? "nobody has touched the phone" : "a touch came", idle);
+		wallpaper_transition_until = 0;
+		id link = ((id (*)(id, SEL))objc_msgSend)(wallpaper_link, wallpaper_sel_retain);
+		SEL command = wallpaper_rate_command;
+		pthread_mutex_unlock(&wallpaper_lock);
+		wallpaper_hold(link, command, rest ? SAMPLE_WALLPAPER_REST_HZ : SAMPLE_WALLPAPER_HZ,
+		    rest ? "nobody has touched the phone" : expired ? "the transition ended" : "a touch came", idle);
+		((void (*)(id, SEL))objc_msgSend)(link, wallpaper_sel_release);
 	}
 }
 
@@ -2651,21 +2660,33 @@ static void
 wallpaper_rate_hook(id self, SEL command, float minimum, float maximum, float preferred)
 {
 	const float asked[3] = {minimum, maximum, preferred};
-	const float ceiling = wallpaper_resting ? SAMPLE_WALLPAPER_REST_HZ : SAMPLE_WALLPAPER_HZ;
+	/* Mercury requests at least 80 Hz during the unlock transition. Give it a
+	 * short 30 Hz window when a touch or wake is recent. A repeated request
+	 * cannot prolong a burst, and idle wallpapers retain the 2 Hz limit. */
+	const uint64_t now = now_ms();
+	const uint32_t idle = minimum >= 80.0f && wallpaper_touch_idle_ms ? wallpaper_touch_idle_ms() : UINT32_MAX;
+	pthread_mutex_lock(&wallpaper_lock);
+	if (idle < 5000 && (!wallpaper_last_transition || now - wallpaper_last_transition >= 5000)) {
+		wallpaper_resting = false;
+		wallpaper_last_transition = now;
+		wallpaper_transition_until = now + 600;
+	}
+	const float ceiling = wallpaper_resting ? SAMPLE_WALLPAPER_REST_HZ :
+	    now < wallpaper_transition_until ? 30.0f : SAMPLE_WALLPAPER_HZ;
+	id old = NULL;
+	if (self != wallpaper_link) {
+		SEL retain = sel_registerName("retain");
+		((void (*)(id, SEL))objc_msgSend)(self, retain);
+		old = wallpaper_link;
+		wallpaper_link = self;
+		wallpaper_rate_command = command;
+	}
+	pthread_mutex_unlock(&wallpaper_lock);
+	if (old) ((void (*)(id, SEL))objc_msgSend)(old, sel_registerName("release"));
 	if (maximum > ceiling) maximum = ceiling;
 	if (preferred > ceiling) preferred = ceiling;
 	if (minimum > maximum) minimum = maximum;
 	wallpaper_rate_original(self, command, minimum, maximum, preferred);
-	if (self != wallpaper_link) {              /* v275: the link of the wallpaper is kept (retained) for the thread that lets it rest */
-		wallpaper_sel_retain = sel_registerName("retain");
-		wallpaper_sel_release = sel_registerName("release");
-		((void (*)(id, SEL))objc_msgSend)(self, wallpaper_sel_retain);
-		if (wallpaper_link) {
-			((void (*)(id, SEL))objc_msgSend)(wallpaper_link, wallpaper_sel_release);
-		}
-		wallpaper_link = self;
-		wallpaper_rate_command = command;
-	}
 	if (wallpaper_rate_reports < 8) {
 		wallpaper_rate_reports++;
 		(void)!emit_line(SAMPLE_PREFIX "wallpaper: the live wallpaper's frame rate range (minimum %.0f, maximum %.0f, preferred %.0f) is made (%.0f, %.0f, %.0f)",
@@ -2868,7 +2889,8 @@ switcher_list_whole_body(id self)
  * when its list holds two keyboards or more, and on v274's first session a tap on the globe (the star took its touch-up)
  * brought the emoji keyboard: the switcher that decided then had a list this library's reload hook never saw.  The list of
  * the receiver is made whole before UIKit counts it, and what it held and holds is said. */
-static void (*switching_key_original)(id, SEL, id);
+typedef void (*SwitchKeyIMP)(id, SEL, id);
+static IMP base_key_original, inline_key_original, hud_key_original, indicator_key_original;
 static unsigned switching_key_reports;
 
 /* v276: the whole list, built from the selectable keyboards (the emoji one left out), kept while the selectable list is the
@@ -2920,9 +2942,8 @@ switcher_list_answer(void)
 /* v277: one wrapped class and the implementation it had (called back for its own instances).  A class that does not
  * implement the getter itself is not wrapped: UIInputSwitcher's own implementation is an assertion, 'Subclass must
  * implement' (UIInputSwitcher.m:588), and v276's single original called it for every subclass's instances. */
-struct available_origin { const char *name; id (*original)(id, SEL); };
-static struct available_origin available_origins[4];
-static unsigned available_origins_count;
+typedef id (*ModesIMP)(id, SEL);
+static IMP base_modes_original, inline_modes_original, hud_modes_original, indicator_modes_original;
 
 /* True when the class itself (not a superclass) has an instance method of this name. */
 static bool
@@ -2941,24 +2962,10 @@ class_defines(Class cls, const char *selector)
 	return found;
 }
 
-static id (*
-original_of(id self))(id, SEL)
-{
-	for (Class cls = object_getClass(self); cls; cls = class_getSuperclass(cls)) {
-		for (unsigned i = 0; i < available_origins_count; ++i) {
-			if (!strcmp(available_origins[i].name, class_getName(cls))) {
-				return available_origins[i].original;
-			}
-		}
-	}
-	return NULL;
-}
-
 static id
-available_modes_hook(id self, SEL command)
+available_modes_hook(id self, SEL command, IMP original)
 {
-	id (*original)(id, SEL) = original_of(self);
-	const id list = original ? original(self, command) : NULL;
+	const id list = ((ModesIMP)original)(self, command);
 	if (__atomic_load_n(&switcher_making, __ATOMIC_RELAXED)) {
 		return list;                        /* the library's own making whole reads the list as it is */
 	}
@@ -2991,7 +2998,9 @@ globe_classes(const char *process)
 	if (!all) {
 		return;
 	}
-	total = objc_getClassList(all, total);
+	const int capacity = total;
+	total = objc_getClassList(all, capacity);
+	if (total > capacity) total = capacity;
 	unsigned lines = 0;
 	for (int i = 0; i < total && lines < 4; ++i) {
 		const char *name = class_getName(all[i]);
@@ -3006,7 +3015,7 @@ globe_classes(const char *process)
 		unsigned listed = 0;
 		for (unsigned k = 0; k < count && used < sizeof text - 48; ++k) {
 			const char *sel = sel_getName(method_getName(methods[k]));
-			if (!sel || !(strstr(sel, "Globe") || strstr(sel, "Globe") || strstr(sel, "Switch") || strstr(sel, "Emoji") || strstr(sel, "Internat"))) {
+			if (!sel || !(strstr(sel, "Globe") || strstr(sel, "globe") || strstr(sel, "Switch") || strstr(sel, "Emoji") || strstr(sel, "Internat"))) {
 				continue;
 			}
 			used += (size_t)snprintf(text + used, sizeof text - used, " %s", sel);
@@ -3023,28 +3032,48 @@ globe_classes(const char *process)
 	free(all);
 }
 
+/* A super call keeps the receiver. Each replacement therefore keeps the IMP
+ * of its declaring class, independently of the receiver's runtime class. */
+struct switcher_method { const char *class_name; IMP replacement; IMP *original; };
+static void
+install_switcher_methods(const struct switcher_method *methods, unsigned count, const char *selector)
+{
+	for (unsigned i = 0; i < count; ++i) {
+		const struct switcher_method *entry = &methods[i];
+		Class cls = objc_getClass(entry->class_name);
+		if (!*entry->original && cls && class_defines(cls, selector)) {
+			(void)trace_method(entry->class_name, selector, false, entry->replacement, entry->original);
+		}
+	}
+}
+
+static id base_modes_hook(id self, SEL cmd)
+{
+	return available_modes_hook(self, cmd, base_modes_original);
+}
+static id inline_modes_hook(id self, SEL cmd)
+{
+	return available_modes_hook(self, cmd, inline_modes_original);
+}
+static id hud_modes_hook(id self, SEL cmd)
+{
+	return available_modes_hook(self, cmd, hud_modes_original);
+}
+static id indicator_modes_hook(id self, SEL cmd)
+{
+	return available_modes_hook(self, cmd, indicator_modes_original);
+}
+
 static void
 available_modes_install(void)
 {
-	static bool base, inline_, hud, indicator;
-	const struct { const char *name; bool *done; } classes[] = {
-		{ "UIInputSwitcher", &base }, { "UIInlineInputSwitcher", &inline_ },
-		{ "UIHUDInputSwitcher", &hud }, { "UIIndicatorInputSwitcher", &indicator },
+	static const struct switcher_method methods[] = {
+		{"UIInputSwitcher", (IMP)base_modes_hook, &base_modes_original},
+		{"UIInlineInputSwitcher", (IMP)inline_modes_hook, &inline_modes_original},
+		{"UIHUDInputSwitcher", (IMP)hud_modes_hook, &hud_modes_original},
+		{"UIIndicatorInputSwitcher", (IMP)indicator_modes_hook, &indicator_modes_original},
 	};
-	for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i) {
-		Class cls = objc_getClass(classes[i].name);
-		if (*classes[i].done || !cls || !class_defines(cls, "availableInputModes")) {
-			continue;                       /* the base class's own implementation is an assertion: it is left alone */
-		}
-		IMP previous = NULL;
-		if (trace_method(classes[i].name, "availableInputModes", false, (IMP)available_modes_hook, (IMP *)&previous) &&
-		    available_origins_count < sizeof available_origins / sizeof available_origins[0]) {
-			*classes[i].done = true;
-			available_origins[available_origins_count].name = classes[i].name;
-			available_origins[available_origins_count].original = (id (*)(id, SEL))previous;
-			available_origins_count++;
-		}
-	}
+	install_switcher_methods(methods, sizeof methods / sizeof methods[0], "availableInputModes");
 }
 
 static unsigned
@@ -3059,7 +3088,7 @@ static SEL sel_view;
 static void switcher_list_made_whole(id self);      /* v276: declared here, defined after the making whole it wraps */
 
 static void
-switching_key_hook(id self, SEL command, id event)
+switching_key_hook(id self, SEL command, id event, IMP original)
 {
 	const unsigned before = switcher_list_count(self);
 	/* a switcher of the HUD keeps no list of its own: its view does (v275's report: 0 of its own, 0 after the write) */
@@ -3074,9 +3103,7 @@ switching_key_hook(id self, SEL command, id event)
 		(void)!emit_line(SAMPLE_PREFIX "switcher: the globe's switch (the %u of this process): a switcher of class %s held %u keyboards; "
 		    "when the list was made whole it held %u", switching_key_reports, class_getName(object_getClass(self)), before, after);
 	}
-	if (switching_key_original) {
-		switching_key_original(self, command, event);
-	}
+	((SwitchKeyIMP)original)(self, command, event);
 }
 
 /* The making whole, with the getter's own answer kept out of it (it reads the list as it is). */
@@ -3104,25 +3131,33 @@ view_reload_hook(id self, SEL command)
 
 /* v275: the switch itself, in every class of the switcher that has the method (a subclass may override it: then its own
  * implementation is wrapped, and the base one when the subclass calls through).  Wrapped once per class. */
-static unsigned
+static void base_key_hook(id self, SEL cmd, id event)
+{
+	switching_key_hook(self, cmd, event, base_key_original);
+}
+static void inline_key_hook(id self, SEL cmd, id event)
+{
+	switching_key_hook(self, cmd, event, inline_key_original);
+}
+static void hud_key_hook(id self, SEL cmd, id event)
+{
+	switching_key_hook(self, cmd, event, hud_key_original);
+}
+static void indicator_key_hook(id self, SEL cmd, id event)
+{
+	switching_key_hook(self, cmd, event, indicator_key_original);
+}
+
+static void
 switching_key_install(void)
 {
-	static bool base, inline_, hud;
-	unsigned hooked = 0;
-	if (!base && objc_getClass("UIInputSwitcher")) {
-		base = trace_method("UIInputSwitcher", "handleSwitchingKeyEvent:", false, (IMP)switching_key_hook,
-		    (IMP *)&switching_key_original);
-		hooked += base;
-	}
-	if (!inline_ && objc_getClass("UIInlineInputSwitcher")) {
-		inline_ = trace_method("UIInlineInputSwitcher", "handleSwitchingKeyEvent:", false, (IMP)switching_key_hook,
-		    (IMP *)&switching_key_original);
-	}
-	if (!hud && objc_getClass("UIHUDInputSwitcher")) {
-		hud = trace_method("UIHUDInputSwitcher", "handleSwitchingKeyEvent:", false, (IMP)switching_key_hook,
-		    (IMP *)&switching_key_original);
-	}
-	return hooked;
+	static const struct switcher_method methods[] = {
+		{"UIInputSwitcher", (IMP)base_key_hook, &base_key_original},
+		{"UIInlineInputSwitcher", (IMP)inline_key_hook, &inline_key_original},
+		{"UIHUDInputSwitcher", (IMP)hud_key_hook, &hud_key_original},
+		{"UIIndicatorInputSwitcher", (IMP)indicator_key_hook, &indicator_key_original},
+	};
+	install_switcher_methods(methods, sizeof methods / sizeof methods[0], "handleSwitchingKeyEvent:");
 }
 
 /* In the keyboard's own process (which decides) and in the applications whose keyboard is traced. */

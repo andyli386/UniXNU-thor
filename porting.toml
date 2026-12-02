@@ -1282,3 +1282,17 @@ completion = ["The kernel builds; the strings: 144 carried, 0 new, none wrong. T
 limits = ["Nothing of v280 has run on the phone: whether the ruleset write lets the modem go on to its mcfg is the point. Not touched: UIM, satellite, the iOS side of cellular, the heat, the frames, the globe key, audio."]
 next_action = ["Flash v280 (v279 is the image to go back to) and read the tftp request lines: once the ruleset is taken at about 65 s, whether image/modem_pr/mcfg/... is asked and whether DMS leaves error 52."]
 evidence = [{kind = "source", reported_kind = "host-build", reference = "thor/versions/v280.json", result = "The expected digests and what v280 changes are recorded."}, {kind = "source", reported_kind = "host-build", reference = "patches/xnu-ipados18/checkpoints/thor-v280/manifest.json", result = "No kernel file changed since thor-v279."}, {kind = "source", reported_kind = "host-build", reference = "checkpoints/thor-v280/drivers/manifest.json", result = "PongPower at bb655e0d."}]
+
+[[area]]
+id = "thor-v281"
+status = "implemented"
+components = ["PongPlatform24"]
+paths = ["thor/versions/v281.json", "checkpoints/thor-v281/records/README.md", "patches/xnu-ipados18/checkpoints/thor-v281/manifest.json", "checkpoints/thor-v281/drivers/manifest.json"]
+inputs = ["v280 unified image", "v279 handset console and watchdog samples", "Thor recovery device tree and vendor mixer overlay", "device-tested diting sensor and voice records"]
+configuration = ["v280 modem file-service paths", "v281-numbered v280 OS patch with the same 147 records"]
+procedure = ["Build and package the candidate, run keyboard and poster regressions and modem file-service checks, exercise the OS-patch loader against a clone, then compare on the handset."]
+findings = ["The v279 Mercury transition requested 80–120 Hz and received 10 Hz. Both UIM slots were in fault and DMS refused online with error 52. The modem advertised VOICE and the ADSP opened adsp_apps."]
+completion = ["Host build and five packaged library test suites passed. Modem file service passed 234 checks. The v281 loader found all 147 records already present using v281 and v279 boot images against the cloned test window."]
+limits = ["v281 hardware test pending. No validated sensor events, cellular registration, call audio or microphone PCM on this build."]
+next_action = ["Temporarily boot thor and record keyboard, poster transitions, wake brightness, SLPI SMEM, modem transfers and AudioReach readiness."]
+evidence = [{kind = "source", reported_kind = "host-build", reference = "thor/versions/v281.json", result = "Boot image and kernel records."}, {kind = "source", reported_kind = "host-build", reference = "checkpoints/thor-v281/records/README.md", result = "v279 handset baseline and v281 hardware acceptance steps."}]
