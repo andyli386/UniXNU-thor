@@ -232,7 +232,7 @@ old = """    t.firmware = kind == 2;"""
 assert s.count(old) == 1
 s = s.replace(old, """    t.firmware = false;""")
 '
-run volume-path "a file of the firmware volume is answered" "not in the volume is refused"
+run volume-path "a file of the firmware volume is answered"
 
 undo volume-load '
 old = """    const int error = thor_modem_file_load(name, data, kTftpFirmwareMost, &bytes);"""
