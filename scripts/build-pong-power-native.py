@@ -45,7 +45,7 @@ def main():
   print(f'Audio firmware not found at {audio_container}; writing empty profile header')
   (out/'PongAmpProfiles.h').write_text('#pragma once\n#define PONG_AMP_PROFILE_COUNT 0\n')
  objects=[]
- for name in ('QcomSmem.c','QcomGlink.c','QcomSmp2p.c','ThorBatterySource.cpp','PongPlatformResources.cpp'):
+ for name in ('QcomSmem.c','QcomGlink.c','QcomSmp2p.c','ShengGpr.c','ThorBatterySource.cpp','PongPlatformResources.cpp'):
   source=ROOT/'drivers/PongPower'/name;obj=out/(source.stem+'.o');cpp=source.suffix=='.cpp'
   cmd=['xcrun','clang++' if cpp else 'clang',*flags,*(['-std=gnu++17','-fno-exceptions','-fno-rtti'] if cpp else []),'-c',str(source),'-o',str(obj)]
   r=subprocess.run(cmd,env=env,capture_output=True,text=True);(out/(source.stem+'.log')).write_text(r.stdout+r.stderr)
@@ -57,6 +57,6 @@ def main():
   objects.append(obj)
  archive=out/'libPongPower.a';archive.unlink(missing_ok=True)
  subprocess.run(['xcrun','libtool','-static','-o',str(archive),*map(str,objects)],env=env,check=True)
- (out/'build-report.json').write_text(json.dumps(dict(board='SM8475 Pong',guest='22H374',adsp_pas=1,adsp_carveout=[0x85700000,0x2800000],ipcc=0xed18000,smem=0x80900000,battery='Thor PMIC GLINK, read-only on a ready APSS/ADSP edge',audio='adsp_apps APM graphs, SID1801, TFA9873 stereo PCM ring; no microphone endpoint',firmware='Local REC image staged to /pong/firmware/adsp.mbn',runtime_observed=False),indent=2)+'\n')
+ (out/'build-report.json').write_text(json.dumps(dict(board='SM8475 Pong',guest='22H374',adsp_pas=1,adsp_carveout=[0x85700000,0x2800000],ipcc=0xed18000,smem=0x80900000,battery='Thor PMIC GLINK, read-only on a ready APSS/ADSP edge',audio='Thor adsp_apps APM GET_SPF_STATE; PCM endpoints pending',firmware='Local REC image staged to /pong/firmware/adsp.mbn',runtime_observed=False),indent=2)+'\n')
  print(archive)
 if __name__=='__main__':main()
