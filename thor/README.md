@@ -962,19 +962,6 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   serve host test (231 checks), the other host tests unchanged, the loader test, the flash script in its 16 stand-in situations.
   Nothing of v279 has run on the phone.
 
-- v279 (`images/v279-unified/`, sha256 `e01f25e0…`, kernel UUID `C80FFA9D…`, checkpoint `thor-v279`, tree `48691ab7`): **the modem's file service
-  serves its configuration files.** The modem asks /readwrite/server_check.txt and then /readonly/firmware/image/modem_pr/mcfg/...;
-  until they are served its radio software does not start and DMS stays OFFLINE (the K90 port, on another SM8750 phone, serves the
-  firmware volume the same way and its DMS goes ONLINE). From v279 the storage driver loads a whole file of the modem firmware
-  volume by path at run time (drivers/NativeUfs ThorModemFiles: one admission and one FAT walk per file, long names, subdirectories,
-  a ten-second bound, nothing written), and the service keeps four files of it whole (4 MiB each) and answers /readonly/firmware/...
-  from them with seek and rsize; a slot a transfer reads is never evicted (an independent review found the first draft could free
-  a file under a reader). The host test stands in the reader with one 1536-byte file (231 checks). The globe's classes are still
-  said as in v278. Not in v279: whether the modem's radio software starts is only known from the next session; the heat, the
-  frames, the globe key's position, the 50 ms tap delay. Verified on the Mac: the kernel strings (140 carried, 4 new, 1 gone), the
-  serve host test (231 checks), the other host tests unchanged, the loader test, the flash script in its 16 stand-in situations.
-  Nothing of v279 has run on the phone.
-
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
