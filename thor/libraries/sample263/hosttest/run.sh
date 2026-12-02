@@ -262,8 +262,8 @@ has5 '7 the switcher'"'"'s list is loaded again with one keyboard: it holds zh_H
 has5 '8 the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US from it; the switcher'"'"'s list holds zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic'
 has5 '9 with one keyboard selectable the list holds en_US@sw=QWERTY;hw=Automatic'
 # the HUD'"'"'s switcher keeps no list of its own: its view does, in a mutable array; the library adds what the view lacks
-has5 '10 the switcher of the HUD is loaded with one keyboard: it holds zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic'
-has5 '11 the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US from the switcher of the HUD; its list holds zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic'
+has5 '10 the switcher of the HUD is loaded with one keyboard: it holds en_US@sw=QWERTY;hw=Automatic, zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+has5 '11 the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US from the switcher of the HUD; its list holds en_US@sw=QWERTY;hw=Automatic, zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 # the lines have a budget (24); the making whole has none
 has5 '12 thirty more loads, each begun with one keyboard: 30 of 30 ended with two'
 has_fixed5 'Pong Sample: v263: switcher: the globe asks for the next keyboard (1; the switcher is of class UIInputSwitcher): its list holds en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; selectable: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; the controller holds en_US@sw=QWERTY;hw=Automatic; next to use zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; missing and added: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US (PongTestMode; a hardware layout: __NSCFConstantString); UIKit'"'"'s first answer was emoji@sw=Emoji; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'

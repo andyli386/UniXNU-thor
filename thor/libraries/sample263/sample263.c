@@ -2917,17 +2917,58 @@ switcher_list_answer(void)
 	return switcher_whole_list;
 }
 
-static id (*available_modes_original)(id, SEL);
+/* v277: one wrapped class and the implementation it had (called back for its own instances).  A class that does not
+ * implement the getter itself is not wrapped: UIInputSwitcher's own implementation is an assertion, 'Subclass must
+ * implement' (UIInputSwitcher.m:588), and v276's single original called it for every subclass's instances. */
+struct available_origin { const char *name; id (*original)(id, SEL); };
+static struct available_origin available_origins[4];
+static unsigned available_origins_count;
+
+/* True when the class itself (not a superclass) has an instance method of this name. */
+static bool
+class_defines(Class cls, const char *selector)
+{
+	unsigned count = 0;
+	Method *methods = class_copyMethodList(cls, &count);
+	bool found = false;
+	for (unsigned i = 0; i < count && !found; ++i) {
+		const char *name = sel_getName(method_getName(methods[i]));
+		found = name && !strcmp(name, selector);
+	}
+	if (methods) {
+		free(methods);
+	}
+	return found;
+}
+
+static id (*
+original_of(id self))(id, SEL)
+{
+	for (Class cls = object_getClass(self); cls; cls = class_getSuperclass(cls)) {
+		for (unsigned i = 0; i < available_origins_count; ++i) {
+			if (!strcmp(available_origins[i].name, class_getName(cls))) {
+				return available_origins[i].original;
+			}
+		}
+	}
+	return NULL;
+}
 
 static id
 available_modes_hook(id self, SEL command)
 {
-	const id list = available_modes_original ? available_modes_original(self, command) : NULL;
+	id (*original)(id, SEL) = original_of(self);
+	const id list = original ? original(self, command) : NULL;
 	if (__atomic_load_n(&switcher_making, __ATOMIC_RELAXED)) {
 		return list;                        /* the library's own making whole reads the list as it is */
 	}
 	const unsigned count = list && key_answers(list, sel_count) ? count_of(list) : 0;
-	const id whole = count >= 2 ? NULL : switcher_list_answer();
+	id whole = NULL;
+	if (count < 2) {
+		__atomic_fetch_add(&switcher_making, 1U, __ATOMIC_RELAXED);   /* the building asks the controller, which may ask a list */
+		whole = switcher_list_answer();
+		__atomic_fetch_sub(&switcher_making, 1U, __ATOMIC_RELAXED);
+	}
 	if (whole && switcher_answer_reports < 8) {
 		switcher_answer_reports++;
 		(void)!emit_line(SAMPLE_PREFIX "switcher: the list of a switcher of class %s held %u keyboards: it is answered with %u",
@@ -2945,15 +2986,17 @@ available_modes_install(void)
 		{ "UIHUDInputSwitcher", &hud }, { "UIIndicatorInputSwitcher", &indicator },
 	};
 	for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i) {
-		if (*classes[i].done || !objc_getClass(classes[i].name)) {
-			continue;
+		Class cls = objc_getClass(classes[i].name);
+		if (*classes[i].done || !cls || !class_defines(cls, "availableInputModes")) {
+			continue;                       /* the base class's own implementation is an assertion: it is left alone */
 		}
 		IMP previous = NULL;
-		if (trace_method(classes[i].name, "availableInputModes", false, (IMP)available_modes_hook, (IMP *)&previous)) {
+		if (trace_method(classes[i].name, "availableInputModes", false, (IMP)available_modes_hook, (IMP *)&previous) &&
+		    available_origins_count < sizeof available_origins / sizeof available_origins[0]) {
 			*classes[i].done = true;
-			if (!available_modes_original) {
-				available_modes_original = (id (*)(id, SEL))previous;
-			}
+			available_origins[available_origins_count].name = classes[i].name;
+			available_origins[available_origins_count].original = (id (*)(id, SEL))previous;
+			available_origins_count++;
 		}
 	}
 }
