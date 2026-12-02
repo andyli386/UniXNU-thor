@@ -2977,6 +2977,52 @@ available_modes_hook(id self, SEL command)
 	return whole ? whole : list;
 }
 
+/* v278: the classes of UIKit that carry "InputSwitcher", with their methods whose names hold Globe, Switch, Emoji or Internat
+ * (at most four lines a process): the switch of the keyboard in Settings is one of them, and a tap there called no method the
+ * library had wrapped. */
+static void
+globe_classes(const char *process)
+{
+	int total = objc_getClassList(NULL, 0);
+	if (total <= 0 || total > 20000) {
+		return;
+	}
+	Class *all = (Class *)malloc(sizeof(Class) * (size_t)total);
+	if (!all) {
+		return;
+	}
+	total = objc_getClassList(all, total);
+	unsigned lines = 0;
+	for (int i = 0; i < total && lines < 4; ++i) {
+		const char *name = class_getName(all[i]);
+		if (!name || !strstr(name, "InputSwitcher")) {
+			continue;
+		}
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(all[i], &count);
+		char text[520];
+		size_t used = 0;
+		used += (size_t)snprintf(text + used, sizeof text - used, "switcher: in %s: class %s has", process, name);
+		unsigned listed = 0;
+		for (unsigned k = 0; k < count && used < sizeof text - 48; ++k) {
+			const char *sel = sel_getName(method_getName(methods[k]));
+			if (!sel || !(strstr(sel, "Globe") || strstr(sel, "Globe") || strstr(sel, "Switch") || strstr(sel, "Emoji") || strstr(sel, "Internat"))) {
+				continue;
+			}
+			used += (size_t)snprintf(text + used, sizeof text - used, " %s", sel);
+			listed++;
+		}
+		if (methods) {
+			free(methods);
+		}
+		if (listed) {
+			lines++;
+			(void)!emit_line(SAMPLE_PREFIX "%s", text);
+		}
+	}
+	free(all);
+}
+
 static void
 available_modes_install(void)
 {
@@ -3107,6 +3153,7 @@ switcher_install(const char *name)
 	available_modes_install(); /* v276 */
 	if (again == 0) {
 		(void)snprintf(process_name, sizeof process_name, "%s", name ? name : "?");
+		globe_classes(name ? name : "?");   /* v278 */
 	}
 	/* a method is wrapped once: on a later look the pointer of the original says whether it was (a second wrap would
 	 * make the hook call itself) */
