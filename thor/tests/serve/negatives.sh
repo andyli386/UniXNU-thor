@@ -136,7 +136,7 @@ run c3-read-first "the first block with the acknowledgement of block 0"
 
 # rev4  a last acknowledgement that comes again is answered at the timeout only
 undo c3-read-again '
-old = """        if (block + 1 == t.sequence) { t.pending = true; tftpFlush(t, index); return; }
+old = """        if (block + 1 == t.sequence) { const uint64_t held = t.life; t.pending = true; tftpFlush(t, index); t.life = held; return; }
 """
 assert s.count(old) == 1
 s = s.replace(old, "")
@@ -145,9 +145,9 @@ run c3-read-again "brings the last block again, at once, and nothing is counted 
 
 # the repeated acknowledgement of a read counts the block's bytes again
 undo read-twice '
-old = """        if (block + 1 == t.sequence) { t.pending = true; tftpFlush(t, index); return; }"""
+old = """        if (block + 1 == t.sequence) { const uint64_t held = t.life; t.pending = true; tftpFlush(t, index); t.life = held; return; }"""
 assert s.count(old) == 1
-s = s.replace(old, """        if (block + 1 == t.sequence) { gTftpReadBytes += t.dataBytes; t.pending = true; tftpFlush(t, index); return; }""")
+s = s.replace(old, """        if (block + 1 == t.sequence) { gTftpReadBytes += t.dataBytes; const uint64_t held = t.life; t.pending = true; tftpFlush(t, index); t.life = held; return; }""")
 '
 run read-twice "nothing is counted twice"
 

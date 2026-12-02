@@ -858,12 +858,47 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   patch applied to a clone of the phone's window with the loader's own code, the loader test, the flash script in its
   stand-in situations. Nothing of v270 to v273 has run on the phone.
 
+- v274 (`images/v274-unified/`, sha256 `d48a2b2b…`, kernel UUID `8A84D016…`, checkpoint `thor-v274`, tree `7539bdda`): **what the first session of v273
+  on the phone showed, mended.** v273 was flashed on 2026-12-02 at 09:08 and held: the OS patch was applied (147 records at
+  15.6 s), the panel was lit with its first frame after each of four screen-offs, none of 181 GPU mounts failed, and the modem
+  asked for its file service seven times. (1) **A crash loop every ten seconds:** MessagesBlastDoorService was started every ten
+  seconds and ended within 65 ms (“BlastDoor cannot run unsandboxed.”), 191 times in 37 minutes. (With the panel off the system
+  used 1.2 to 1.5 s of processor time every ten seconds; the loop is a small part of that, and the heat with the panel on is
+  elsewhere: the GPU at a fixed 900 MHz, the governor, the cost of a frame.) The rule of v251 never saw it (no core-generating
+  signal reaches the kernel's record). A process that ends within its first second without success (a signal, or an exit
+  of 128 or more) eight times, each within a minute of the one before, is not started for ten minutes (`THOR STORM V274: ...`);
+  kbd and the six of v251 are never paused, a record gives way by the instant either rule last named it, and a pause that
+  runs is never made shorter (after an independent reading; the rules' host test, `thor/tests/storm`, has 70 checks). After
+  a second reading: the ten quiet minutes of the rule of v251 are counted from the last death, not from the slow loop's
+  naming; SIGKILL and SIGTERM are no ends at once; a pause whose time is over ends when either rule takes the lock; the
+  sentinel of the sandbox is another word at every boot. AegirPoster in the wallpaper picker is paused by the same
+  rule after its eighth start. The stand-in sandbox publishes the sysctl
+  `security.mac.sandbox.sentinel` (a UUID, another at every boot), which that helper reads before it asks the Sandbox for
+  its state; what it asks of sysctl and of
+  the Sandbox is said, so that the next log tells whether it runs (`PONG SYSCTL V274: ...`, `minisandbox:
+  MessagesBlastDoorService asks request ...`). (2) **The globe's key:** on v269 and v273 a tap on it brought the emoji keyboard:
+  `-[UIInputSwitcher handleSwitchingKeyEvent:]` takes the globe's path only when the switcher's list holds two keyboards or
+  more, and fewer came of `reloadInputModes` on the phone. The sampler, rebuilt under its name (`drivers`' library, 146304 B),
+  makes the list whole after the reload of `UIInlineInputSwitcher` and of `UIInputSwitcherView` (the HUD's switcher), from the
+  selectable keyboards (its host test: 4076 bytes).
+  (3) **The modem's file service** is served (`drivers/PongPower`, commit bd6914f0): TFTP over QRTR as tqftpserv serves it on a
+  Linux phone; the files of /readwrite are kept in memory; /readonly is answered not found until the modem partition is read
+  for it; blocks of 512 bytes; its harness has 219 checks. (4) The page cache of the GPU (`drivers/PongAdreno`, commit 00283baa) goes on reporting
+  after its 24th line and counts its sizes. Not in v274: AegirPoster's abort in the wallpaper picker
+  (CAMetalLayerInvalid: unsupported extended range format, 50 times in the session: the process is paused after eight starts,
+  the abort remains), fairplayd.A2's exit every ten seconds, Notes' exception of AppIntents, dropped
+  frames (compute-bound during a touch). Verified on the Mac: the kernel strings against the built kernel and the parent's (125
+  carried, 10 new), every check of `package.py` (the host tests of five libraries; the sampler's 4076 bytes),
+  `thor/tests/storm` (70 checks), `thor/tests/serve` (219 checks), `thor/tests/pagecache` (three builds, 41 checks), `thor/tests/clientwindows`,
+  `thor/tests/cachelanes`, the OS patch seen as already new on a clone of the window as v273 left it, the loader test, the
+  flash script in its stand-in situations. Nothing of v274 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v273: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v274: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
