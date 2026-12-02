@@ -61,6 +61,24 @@ static vector<uint8_t> u32(uint32_t v) { vector<uint8_t> b(4); memcpy(b.data(), 
 // rmtfs iovec {sector, absolute buffer address, sectors}
 static vector<uint8_t> entry(uint32_t sector, uint32_t phys, uint32_t sectors) { return u32(sector) + u32(phys) + u32(sectors); }
 
+/* v279: the storage driver's two functions, stood in here: one file of the firmware volume, 1536 bytes, and a count of
+ * the reads.  A path other than the one below is "not there"; the big file exists and is 5 MiB (larger than the cache). */
+static unsigned gVolumeReads;
+static uint8_t gVolumeFile[1536];
+extern "C" int thor_modem_file_load(const char *path, void *dst, uint32_t cap, uint32_t *bytes)
+{
+    if (!path || !dst || !bytes || !cap) return EINVAL;
+    if (!strcmp(path, "image/modem_pr/mcfg/test.mcfg")) {
+        ++gVolumeReads;
+        if (sizeof gVolumeFile > cap) return E2BIG;
+        memcpy(dst, gVolumeFile, sizeof gVolumeFile);
+        *bytes = sizeof gVolumeFile;
+        return 0;
+    }
+    if (!strcmp(path, "image/modem_pr/mcfg/big.mcfg")) { *bytes = 0; return E2BIG; }
+    return ENOENT;
+}
+
 static int failures = 0;
 static void expect(bool ok, const char *what) { if (!ok) { ++failures; printf("  FAIL %s\n", what); } else printf("  ok   %s\n", what); }
 static void deliver(const vector<uint8_t> &p) { receive(nullptr, &chan, p.data(), uint32_t(p.size())); pump(); }
@@ -927,6 +945,56 @@ int main()
         gSent.clear();
         deliver(packet(1, 0, 0x62, 1, port62, data(1, vector<uint8_t>(big.begin(), big.begin() + 512))));
         expect(gSent.empty(), "a repeat after that answers nothing");
+        // v279: /readonly/firmware/ is the modem's firmware volume, served whole from its storage (one file 1536 bytes of a
+        // pattern, read through thor_modem_file_read; a seek, an rsize, a file that is not there and one too big for the cache)
+        for (unsigned i = 0; i < sizeof gVolumeFile; ++i) gVolumeFile[i] = uint8_t(i * 3 + 7);
+        settle();
+        const unsigned readDoneV = gTftpReadDone;
+        gSent.clear();
+        deliver(packet(1, 0, 0x70, 1, kTftpPort, words({0, 1}, {"/readonly/firmware/image/modem_pr/mcfg/test.mcfg", "octet", "blksize", "512"})));
+        expect(to(0x70) && bodyIs(only(), words({0, 6}, {"blksize", "512"})), "a file of the firmware volume is answered with the options");
+        const uint32_t port70 = gSent.size() == 1 ? only().srcPort : 0;
+        gSent.clear();
+        deliver(packet(1, 0, 0x70, 1, port70, ack(0)));
+        expect(to(0x70) && bodyIs(only(), data(1, vector<uint8_t>(gVolumeFile, gVolumeFile + 512))) && gVolumeReads >= 1,
+               "and its first block comes from the storage driver");
+        gSent.clear();
+        deliver(packet(1, 0, 0x70, 1, port70, ack(1)));
+        expect(to(0x70) && bodyIs(only(), data(2, vector<uint8_t>(gVolumeFile + 512, gVolumeFile + 1024))), "then the second block");
+        gSent.clear();
+        deliver(packet(1, 0, 0x70, 1, port70, ack(2)));
+        expect(to(0x70) && bodyIs(only(), data(3, vector<uint8_t>(gVolumeFile + 1024, gVolumeFile + 1536))) && gTftpReadDone == readDoneV,
+               "then the third block (the file is three blocks of 512 exactly)");
+        gSent.clear();
+        deliver(packet(1, 0, 0x70, 1, port70, ack(3)));
+        expect(to(0x70) && only().body[1] == 3 && only().body[3] == 4 && only().body.size() == 4 && gTftpReadDone == readDoneV,
+               "and a block of no bytes tells the reader the file has ended");
+        gSent.clear();
+        deliver(packet(1, 0, 0x70, 1, port70, ack(4)));
+        expect(gSent.size() == 1 && only().type == 6 && gTftpReadDone == readDoneV + 1, "its acknowledgement completes the read, and its port is let go");
+        // the same file from another port and with a seek: the cache serves it again without the storage
+        const unsigned reads0 = gVolumeReads;
+        gSent.clear();
+        deliver(packet(1, 0, 0x71, 1, kTftpPort, words({0, 1}, {"/readonly/firmware/image/modem_pr/mcfg/test.mcfg", "octet", "seek", "1000"})));
+        expect(to(0x71) && bodyIs(only(), words({0, 6}, {"seek", "1000"})), "a read of it again with a seek of a thousand is answered with the place");
+        const uint32_t port71 = gSent.size() == 1 ? only().srcPort : 0;
+        gSent.clear();
+        deliver(packet(1, 0, 0x71, 1, port71, ack(0)));
+        expect(to(0x71) && bodyIs(only(), data(1, vector<uint8_t>(gVolumeFile + 1000, gVolumeFile + 1512))) && gVolumeReads == reads0,
+               "and its first block comes from the cache, and begins at the thousandth byte");
+        // a file that is not there, and one larger than the cache takes
+        const unsigned errors0 = gTftpErrors;
+        gSent.clear();
+        deliver(packet(1, 0, 0x72, 1, kTftpPort, words({0, 1}, {"/readonly/firmware/image/modem_pr/mcfg/none.mcfg", "octet"})));
+        expect(refusedWith(0x72, 1), "a file that is not in the volume is refused (not found)");
+        gSent.clear();
+        deliver(packet(1, 0, 0x73, 1, kTftpPort, words({0, 1}, {"/readonly/firmware/image/modem_pr/mcfg/big.mcfg", "octet"})));
+        expect(refusedWith(0x73, 1), "a file larger than the cache takes is refused");
+        gSent.clear();
+        deliver(packet(1, 0, 0x74, 1, kTftpPort, words({0, 2}, {"/readonly/firmware/image/modem_pr/mcfg/test.mcfg", "octet"})));
+        expect(refusedWith(0x74, 2), "a write under the firmware's directories is refused");
+        expect(gTftpErrors >= errors0 + 3 && gTftpFirmware >= 3, "and the three are counted, the firmware's apart");
+        settle();
         // a line when anything changed, none when nothing did
         gSent.clear();
         const size_t lines = gLogs.size();

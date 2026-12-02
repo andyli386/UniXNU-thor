@@ -6,7 +6,7 @@
 # usage: negatives.sh [<device repository>] [<ok lines of a passing run>]
 set -uo pipefail
 repo=${1:-$(cd "$(dirname "$0")/../../.." && pwd)}
-all=${2:-219}
+all=${2:-231}
 root=$(mktemp -d) || exit 2
 export NEG_ROOT=$root
 wrong=0
