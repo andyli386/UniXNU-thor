@@ -248,18 +248,37 @@ has5 '2 the list is whole now (UIKit'"'"'s first answer stands): the globe takes
 has5 '3 the other direction (the list is not touched): the globe takes (nothing); the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 has5 '4 a selectable keyboard the controller has no mode for (not added): the globe takes emoji@sw=Emoji; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | emoji@sw=Emoji'
 has5 '5 only the emoji keyboard is missing (not added): the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the switcher'"'"'s list holds en_US@sw=QWERTY;hw=Automatic | zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
-test "$(wc -l < "$work/out5" | tr -d ' ')" = 6
+test "$(wc -l < "$work/out5" | tr -d ' ')" = 12
 sed -E 's/ at t=[0-9]+ms//' "$work/err5" >"$work/fixed5"
 has_fixed5() { grep -F -- "$1" "$work/fixed5" >/dev/null || missing "fixed5" "$1"; }
-test "$(grep -c 'Pong Sample: v263: switcher: the globe asks for the next keyboard' "$work/fixed5")" = 4
+test "$(grep -c 'Pong Sample: v263: switcher: the globe asks for the next keyboard' "$work/fixed5")" = 6
 has_fixed5 'Pong Sample: v263: switcher: in switcher: 1 of 1 methods of the globe'"'"'s switcher are wrapped (the next keyboard is asked of UIKit first; a keyboard that is enabled and selectable and missing from the switcher'"'"'s list is added to it; look 1)'
-has_fixed5 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed on by the star (1; a long press 0)'
+has_fixed5 'Pong Sample: v263: switcher: a special key'"'"'s touch-up is handed on by the star (1; a long press 0)'
 has5 '6 the globe key'"'"'s touch-up is handed on by the star: 101 (a tap and a long press)'
+# v274: the switcher'"'"'s list is loaded again with one keyboard (as on the phone of v269 and v273): the library makes it whole from the
+# selectable keyboards, so that the globe takes the next keyboard and not the emoji path (-[UIInputSwitcher
+# handleSwitchingKeyEvent:] takes that path unless the list holds two or more)
+has5 '7 the switcher'"'"'s list is loaded again with one keyboard: it holds zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic'
+has5 '8 the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US from it; the switcher'"'"'s list holds zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic'
+has5 '9 with one keyboard selectable the list holds en_US@sw=QWERTY;hw=Automatic'
+# the HUD'"'"'s switcher keeps no list of its own: its view does, in a mutable array; the library adds what the view lacks
+has5 '10 the switcher of the HUD is loaded with one keyboard: it holds en_US@sw=QWERTY;hw=Automatic, zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+has5 '11 the globe takes zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US from the switcher of the HUD; its list holds en_US@sw=QWERTY;hw=Automatic, zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+# the lines have a budget (24); the making whole has none
+has5 '12 thirty more loads, each begun with one keyboard: 30 of 30 ended with two'
 has_fixed5 'Pong Sample: v263: switcher: the globe asks for the next keyboard (1; the switcher is of class UIInputSwitcher): its list holds en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; selectable: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic, emoji@sw=Emoji; the controller holds en_US@sw=QWERTY;hw=Automatic; next to use zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; missing and added: zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US (PongTestMode; a hardware layout: __NSCFConstantString); UIKit'"'"'s first answer was emoji@sw=Emoji; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
 has_fixed5 'missing and not added: (none); UIKit'"'"'s first answer was zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+# v274: what the library says of the lists it makes whole (the first line once, then at most 24 of them: the budget is for the
+# lines, not for the making whole, which the thirty loads of line 12 show)
+has_fixed5 'Pong Sample: v263: switcher: the list of the switcher'"'"'s keyboards is made whole after it is loaded again (reloadInputModes of UIInlineInputSwitcher: 1; of UIInputSwitcherView, the list of the HUD'"'"'s switcher: 1)'
+has_fixed5 'Pong Sample: v263: switcher: the switcher'"'"'s list of keyboards held en_US@sw=QWERTY;hw=Automatic (1): it is made from the selectable keyboards (2 in it now, in a switcher of class UIInlineInputSwitcher): zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US, en_US@sw=QWERTY;hw=Automatic'
+has_fixed5 'Pong Sample: v263: switcher: the switcher'"'"'s list of keyboards holds en_US@sw=QWERTY;hw=Automatic (1, in a switcher of class UIInlineInputSwitcher): and the controller offers fewer than two keyboards that are not the emoji keyboard'
+has_fixed5 'Pong Sample: v263: switcher: the switcher'"'"'s list of keyboards held en_US@sw=QWERTY;hw=Automatic (1): it is made from the selectable keyboards (2 in it now, in a switcher of class UIInputSwitcherView): en_US@sw=QWERTY;hw=Automatic, zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
+test "$(grep -c 'switcher: the switcher'"'"'s list of keyboards' "$work/fixed5")" = 24
+test "$(grep -c 'in a switcher of class UIInputSwitcherView' "$work/fixed5")" = 1
 has_fixed5 'missing and not added: zz_ZZ-Ghost@sw=Ghost (the controller has no mode for it; a hardware layout: none); UIKit'"'"'s first answer was emoji@sw=Emoji; the answer that stands is emoji@sw=Emoji'
 has_fixed5 'missing and not added: emoji@sw=Emoji (PongTestMode; a hardware layout: none); UIKit'"'"'s first answer was zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US; the answer that stands is zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=US'
-echo "== switcher: exit status 0; the globe takes the Chinese keyboard when the switcher's list lacks it (added, asked again), UIKit's first answer stands when the list is whole, the other direction is not touched, a keyboard without a mode and the emoji keyboard are not added; the globe key's touch-up is handed on by the star"
+echo "== switcher: exit status 0; the globe takes the Chinese keyboard when the switcher's list lacks it (added, asked again), UIKit's first answer stands when the list is whole, the other direction is not touched, a keyboard without a mode and the emoji keyboard are not added; the star hands on the touch-up of every special key (v274: the line said it was the globe key's); (v274) a list loaded again with one keyboard is made whole from the selectable keyboards, for the inline switcher and for the view of the HUD's switcher, the globe takes the next keyboard from both, and the lines have a budget while the making whole has none; with one keyboard selectable the list is left as UIKit made it"
 # v270: the live wallpaper's display link: the library holds its frame rate range at 10 a second (the program is
 # called as the extension of the phone; the stand-in of the display link has another name on this Mac)
 status=0
@@ -289,8 +308,8 @@ test "$(wc -l < "$work/out7" | tr -d ' ')" = 2
 sed -E 's/ at t=[0-9]+ms//' "$work/err7" >"$work/fixed7"
 has_fixed7() { grep -F -- "$1" "$work/fixed7" >/dev/null || missing "fixed7" "$1"; }
 has_fixed7 'Pong Sample: v263: switcher: in late: 0 of 1 methods of the globe'"'"'s switcher are wrapped (the next keyboard is asked of UIKit first; a keyboard that is enabled and selectable and missing from the switcher'"'"'s list is added to it; look 1)'
-has_fixed7 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed on by the star (1; a long press 0)'
-has_fixed7 'Pong Sample: v263: switcher: the globe key'"'"'s touch-up is handed on by the star (2; a long press 0)'
+has_fixed7 'Pong Sample: v263: switcher: a special key'"'"'s touch-up is handed on by the star (1; a long press 0)'
+has_fixed7 'Pong Sample: v263: switcher: a special key'"'"'s touch-up is handed on by the star (2; a long press 0)'
 grep -q -F 'Pong Sample: v263: switcher: in again: 1 of 1 methods of the globe'"'"'s switcher are wrapped (' "$work/fixed7" || { echo "host test of the library of v263: the check that failed: the look again did not wrap the switcher made at run time" >&2; exit 1; }
 test "$(grep -c "touch-up is handed on by the star" "$work/fixed7")" = 2
 # v273: the cost of a call into the kernel, measured once in this process at the twelfth tick, names the process: the

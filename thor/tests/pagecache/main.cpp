@@ -256,6 +256,62 @@ main()
 	check(kept > 5000 && taken > 500 && letGo > 3000, "and the operations did something");
 	printf("   %u blocks kept, %u taken, %u let go of\n", kept, taken, letGo);
 
+	/* v274: the account of sizes (the eight sizes of the latest asks): what each size is asked for, served and offered.  A
+	 * size not in the table takes the place of the one asked for least. */
+	restart(256 * MiB);
+	{
+		bool empty = true;
+		for (const auto &size : NativeAdrenoPageCache::sizes) empty &= size.bytes == 0 && size.takes == 0 && size.hits == 0 && size.offers == 0;
+		check(empty, "the table of sizes begins empty when the table is started");
+		const auto inTable = [&](size_t bytes) {
+			for (const auto &size : NativeAdrenoPageCache::sizes) if (size.bytes == bytes) return true;
+			return false;
+		};
+		const auto sized = [&](size_t bytes, unsigned takes, unsigned hits, unsigned offers) {
+			const NativeAdrenoPageCache::Size *found = nullptr;
+			for (const auto &size : NativeAdrenoPageCache::sizes) if (size.bytes == bytes) found = &size;
+			if (!found || found->takes != takes || found->hits != hits || found->offers != offers) {
+				printf("  size %zu MiB: %s\n", bytes >> 20, found ? "is not counted as expected" : "is not in the table of sizes");
+				return false;
+			}
+			return true;
+		};
+		(void)lockedTake(64 * MiB, out);
+		check(sized(64 * MiB, 1, 0, 0), "a take of a size is counted for it, served or not");
+		(void)lockedKeep(64 * MiB, true, aged);
+		check(sized(64 * MiB, 1, 0, 1), "a block offered is counted for its size");
+		(void)lockedTake(64 * MiB, out);
+		check(sized(64 * MiB, 2, 1, 1), "a block served is counted for its size");
+		const unsigned refusedBefore = NativeAdrenoPageCache::counts.no_room;
+		(void)lockedKeep(300 * MiB, true, aged);
+		check(sized(300 * MiB, 0, 0, 1) && NativeAdrenoPageCache::counts.no_room == refusedBefore + 1,
+		    "a block refused by the limit is counted as offered, not as taken");
+		(void)lockedTake(32 * MiB, out);
+		check(sized(32 * MiB, 1, 0, 0) && NativeAdrenoPageCache::sizes[0].bytes == 64 * MiB && NativeAdrenoPageCache::sizes[1].bytes == 300 * MiB &&
+		    NativeAdrenoPageCache::sizes[2].bytes == 32 * MiB, "each new size takes the next empty place");
+		/* five more sizes fill the table; the ninth takes the place of the one asked for least: 300 MiB, never taken */
+		for (unsigned mib : {1u, 2u, 3u, 4u, 5u}) (void)lockedTake(size_t(mib) * MiB, out);
+		check(inTable(5 * MiB) && !inTable(6 * MiB), "eight sizes are in the table");
+		(void)lockedTake(7 * MiB, out);
+		check(!inTable(300 * MiB) && sized(7 * MiB, 1, 0, 0) && sized(32 * MiB, 1, 0, 0) && sized(1 * MiB, 1, 0, 0) && sized(64 * MiB, 2, 1, 1),
+		    "a ninth size takes the place of the size never taken (300 MiB): the others stay");
+		/* among sizes taken once the first in the table goes (32 MiB); a size served most is never the least */
+		(void)lockedKeep(7 * MiB, true, aged);
+		(void)lockedTake(7 * MiB, out);
+		(void)lockedTake(6 * MiB, out);
+		check(!inTable(32 * MiB) && sized(6 * MiB, 1, 0, 0) && sized(7 * MiB, 2, 1, 1) && sized(1 * MiB, 1, 0, 0),
+		    "the next new size takes the place of the first of those taken once (32 MiB)");
+		unsigned used = 0;
+		for (const auto &size : NativeAdrenoPageCache::sizes) used += size.bytes != 0;
+		check(used == NativeAdrenoCacheSizes && accountsAgree(), "the table of sizes holds eight, and the table of blocks is sound");
+	}
+	restart(256 * MiB);
+	{
+		bool empty = true;
+		for (const auto &size : NativeAdrenoPageCache::sizes) empty &= size.bytes == 0;
+		check(empty && accountsAgree(), "and it begins empty again when the table is started again");
+	}
+
 	printf("%s: page cache of the GPU driver%s\n", failed ? "FAIL" : "passed", failed ? "" : " (the checks above)");
 	return failed ? 1 : 0;
 }

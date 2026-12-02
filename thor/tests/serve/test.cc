@@ -1,5 +1,6 @@
 // Host harness of ThorMssServe.inc's QRTR/QMI layer (the v237 intake's; the eighth group is v264's and v267's: the kept modem;
-// the ninth (v273) the file service of the modem, a probe).
+// the ninth (v274) the file service of the modem: TFTP over QRTR, the files of /readwrite kept in memory and served, the
+// firmware's answered not found; v273 had it as a probe).
 #define THOR_SERVE_HOST_TEST 1
 #include "mock.h"
 #include "QcomScm.h"
@@ -342,35 +343,601 @@ int main()
         gSent.clear();
     }
 
-    printf("[9] v273: the file service of the modem (a probe: a request is said and refused)\n");
+    printf("[9] v274: the file service of the modem (TFTP over QRTR): the files of /readwrite are kept in memory and served\n");
     {
-        gSent.clear();
-        vector<uint8_t> rrq = {0, 1};                       // a read request in TFTP's big-endian numbers
-        const char *name = "mcfg_sw/oem_sw/Thor/test.mbn", *options = "octet";
-        rrq.insert(rrq.end(), name, name + strlen(name) + 1);
-        rrq.insert(rrq.end(), options, options + strlen(options) + 1);
-        deliver(packet(1, 0, 0x77, 1, kTftpPort, rrq));
-        const vector<uint8_t> want = {0, 5, 0, 1, 'n', 'o', 't', ' ', 's', 'e', 'r', 'v', 'e', 'd', 0};
-        // the body is padded to four bytes on the wire: the packet ends with one zero more
-        const auto same = [&](const Sent &s) {
-            return s.body.size() == want.size() + 1 && equal(want.begin(), want.end(), s.body.begin()) && s.body.back() == 0;
+        const auto words = [&](vector<uint8_t> p, const std::initializer_list<const char *> list) {   // a request: its words, each closed
+            for (const char *w : list) p.insert(p.end(), w, w + strlen(w) + 1);
+            return p;
         };
-        expect(gSent.size() == 1 && only().type == 1 && only().srcNode == 1 && only().srcPort == kTftpPort && only().dstNode == 0 &&
-               only().dstPort == 0x77 && same(only()),
-               "a read request is refused from the file service's port with an error packet (file not found)");
-        expect(gTftpRequests == 1 && gTftpLogged == 1, "the request is counted and said once");
-        if (gLogs.empty() || gLogs.back() != "THOR SERVE V273: tftp request 1 opcode=1 from 0:0x77 bytes=37: mcfg_sw/oem_sw/Thor/test.mbn|octet|\n")
-            printf("  said: %s\n", gLogs.empty() ? "(nothing)" : gLogs.back().c_str());
-        expect(!gLogs.empty() && gLogs.back() == "THOR SERVE V273: tftp request 1 opcode=1 from 0:0x77 bytes=37: mcfg_sw/oem_sw/Thor/test.mbn|octet|\n",
-               "the request is said with the file's name and its options (a closing zero as a bar)");
+        const auto ack = [&](unsigned block) { return vector<uint8_t>{0, 4, uint8_t(block >> 8), uint8_t(block)}; };
+        const auto data = [&](unsigned block, const vector<uint8_t> &payload) {
+            vector<uint8_t> d = {0, 3, uint8_t(block >> 8), uint8_t(block)};
+            d.insert(d.end(), payload.begin(), payload.end());
+            return d;
+        };
+        const auto text = [&](const char *s) { return vector<uint8_t>(s, s + strlen(s)); };
+        const vector<uint8_t> refused = words({0, 5, 0, 1}, {"File unavailable"});
+        // the body on the wire is the packet's, padded to four bytes
+        const auto bodyIs = [&](const Sent &s, const vector<uint8_t> &want) {
+            return s.body.size() >= want.size() && s.body.size() <= want.size() + 3 && equal(want.begin(), want.end(), s.body.begin());
+        };
+        const auto transferPort = [&](const Sent &s) { return s.srcPort >= kTftpTransfer && s.srcPort < kTftpTransfer + kTftpSessions; };
+        const auto to = [&](uint32_t port) {          // the only packet sent: data of a transfer from one of their ports to the client's
+            return gSent.size() == 1 && only().type == 1 && only().srcNode == 1 && transferPort(only()) && only().dstNode == 0 && only().dstPort == port;
+        };
+        const auto refusedWith = [&](uint32_t port, unsigned error) {   // a refusal: the error from a transfer's port, then the letting go of that port
+            return gSent.size() == 2 && gSent[0].type == 1 && gSent[0].srcNode == 1 && transferPort(gSent[0]) && gSent[0].dstNode == 0 && gSent[0].dstPort == port &&
+                   bodyIs(gSent[0], words({0, 5, 0, error}, {"File unavailable"})) && gSent[1].type == 6 && gSent[1].srcPort == kControl &&
+                   gSent[1].dstNode == 0 && gSent[1].dstPort == kControl && rd32(&gSent[1].body[0]) == 6 && rd32(&gSent[1].body[8]) == gSent[0].srcPort;
+        };
+        const auto said = [&](const char *want) {     // the last line logged is this one
+            const bool same = !gLogs.empty() && gLogs.back() == want;
+            if (!same) printf("  said: %s", gLogs.empty() ? "(nothing)\n" : gLogs.back().c_str());
+            return same;
+        };
+        // a packet that arrives without the pump that follows it in the harness's deliver() (in the driver the arrival is
+        // the link's callback and the poll is the serve thread's): what is said at once is said here
+        const auto arrive = [&](const vector<uint8_t> &q) { receive(nullptr, &chan, q.data(), uint32_t(q.size())); };
+        // time passes until no transfer lives: everything said before is let go of
+        const auto settle = [&]() {
+            gSent.clear();
+            for (unsigned i = 0; i < 200; ++i) {
+                bool live = false;
+                for (const auto &t : gTftp) live |= t.used;
+                if (!live) return;
+                gNow += 1000ull * 1000000ull;
+                tftpPoll();
+            }
+            gSent.clear();
+        };
+        bool announced = false;
+        for (const auto &l : gLogs) announced |= l == "THOR SERVE V274: tftp announced=1 service=4096 instance=1 port=0x4006 (served: files of /readwrite are kept in memory; /readonly is answered not found)\n";
+        expect(announced, "the service is announced as served (the line of its announcement)");
+
+        // the request of the modem on the first session of v273, 73 bytes: a write of the server-check file
+        const vector<uint8_t> wrq = words({0, 2}, {"/readwrite/server_check.txt", "octet", "blksize", "7680", "timeoutms", "5000", "wsize", "10"});
+        expect(wrq.size() == 73, "the request of the modem is rebuilt with its 73 bytes");
         gSent.clear();
-        deliver(packet(1, 0, 0x77, 1, kTftpPort, vector<uint8_t>{0, 2, 'x', 0}));
-        expect(gSent.size() == 1 && same(only()) && gTftpRequests == 2, "a write request is refused the same way");
+        deliver(packet(1, 0, 0x20, 1, kTftpPort, wrq));
+        expect(to(0x20) && only().srcPort == kTftpTransfer && bodyIs(only(), words({0, 6}, {"blksize", "512", "timeoutms", "5000", "wsize", "1"})),
+               "a write request is answered from a port of the transfer with the options as they are taken (block 512: the block is not above 512; timeout 5000 ms; window 1)");
+        expect(gTftpRequests == 1 && gTftpWrites == 1 && tftpFilesHeld() == 1 && gTftpHeld == 65536, "a file of the store is made for it (64 KiB)");
+        expect(said("THOR SERVE V274: tftp request 1: a write of /readwrite/server_check.txt from 0:0x20 (73 bytes of request; options 0xb; block 512)\n"),
+               "the request is said with its name, its port, its bytes and its options");
         gSent.clear();
-        deliver(packet(1, 0, 0x77, 1, kTftpPort, vector<uint8_t>{0, 4, 0, 1}));
-        expect(gSent.empty() && gTftpRequests == 3, "an acknowledgement is counted and not answered");
-        deliver(packet(1, 0, 0x77, 1, kTftpPort, vector<uint8_t>{0}));
-        expect(gSent.empty() && gTftpRequests == 4, "a packet of one byte is counted and not answered");
+        deliver(packet(1, 0, 0x20, 1, kTftpTransfer, data(1, text("test"))));
+        expect(to(0x20) && bodyIs(only(), ack(1)), "its first block of four bytes is kept and acknowledged from the transfer's port");
+        gSent.clear();
+        deliver(packet(1, 0, 0x20, 1, kTftpTransfer, data(1, text("test"))));
+        expect(to(0x20) && bodyIs(only(), ack(1)), "the same block again gets the same acknowledgement");
+        expect(gTftpWriteDone == 1 && gTftpWriteBytes == 4, "one write of four bytes is complete");
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.empty(), "the finished write keeps its port a moment, for a repeat of its last block");
+        gNow += 9900ull * 1000000ull;
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.empty(), "the moment is two timeouts of the transfer (ten seconds here)");
+        gNow += 300ull * 1000000ull;
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && only().srcPort == kControl && only().dstNode == 0 && only().dstPort == kControl &&
+               rd32(&only().body[0]) == 6 && rd32(&only().body[4]) == 1 && rd32(&only().body[8]) == kTftpTransfer && gTftpRetired == 1,
+               "then DEL_CLIENT tells the modem the transfer's port is let go");
+        expect(tftpFilesHeld() == 1 && gTftpHeld == 65536, "the file stays in the store");
+        // the modem reads the file back from another port: the options, block 0 acknowledged, then the data
+        gSent.clear();
+        deliver(packet(1, 0, 0x21, 1, kTftpPort, words({0, 1}, {"/readwrite/server_check.txt", "octet", "blksize", "7680", "timeoutms", "5000"})));
+        expect(to(0x21) && bodyIs(only(), words({0, 6}, {"blksize", "512", "timeoutms", "5000"})),
+               "a read request is answered with the options; the data waits for the acknowledgement of block 0");
+        gSent.clear();
+        deliver(packet(1, 0, 0x21, 1, kTftpTransfer, ack(3)));
+        expect(gSent.empty(), "an acknowledgement of a block that is not 0 brings nothing");
+        deliver(packet(1, 0, 0x21, 1, kTftpTransfer, ack(0)));
+        expect(to(0x21) && bodyIs(only(), data(1, text("test"))), "the acknowledgement of block 0 brings the first block: the four bytes");
+        expect(gTftpReadDone == 0, "the read is not complete until the block is acknowledged");
+        gSent.clear();
+        deliver(packet(1, 0, 0x21, 1, kTftpTransfer, ack(1)));
+        expect(gTftpReadDone == 1 && gTftpReadBytes == 4 && gSent.size() == 1 && only().type == 6,
+               "a block shorter than the block size was the last one: the read is complete and the transfer let go at once");
+        // a second file, 2500 bytes in five blocks (the last short), written with its size declared and read without options:
+        // neither asks for a block size, so blocks are TFTP's 512 bytes
+        vector<uint8_t> big(2500);
+        for (unsigned i = 0; i < big.size(); ++i) big[i] = uint8_t(i * 7 + 3);
+        gSent.clear();
+        deliver(packet(1, 0, 0x22, 1, kTftpPort, words({0, 2}, {"/readwrite/nv_log.txt", "octet", "tsize", "2500"})));
+        expect(to(0x22) && bodyIs(only(), words({0, 6}, {"tsize", "2500"})), "a write that declares its size is answered with it");
+        bool blocks = true;
+        for (unsigned block = 1; block <= 5; ++block) {
+            const unsigned at = (block - 1) * 512, count = block < 5 ? 512 : 452;
+            gSent.clear();
+            deliver(packet(1, 0, 0x22, 1, kTftpTransfer, data(block, vector<uint8_t>(big.begin() + at, big.begin() + at + count))));
+            if (!(to(0x22) && bodyIs(only(), ack(block)))) printf("  write, block %u: %zu packets\n", block, gSent.size());
+            blocks &= to(0x22) && bodyIs(only(), ack(block));
+        }
+        expect(blocks, "the five blocks of the write (512 bytes four times, then 452) are acknowledged");
+        expect(gTftpWriteDone == 2 && gTftpWriteBytes == 2504 && tftpFilesHeld() == 2 && gTftpHeld == 131072, "two files in the store, 2504 bytes written");
+        // the write keeps its place four seconds (two timeouts of two seconds): the read takes the next port
+        gSent.clear();
+        deliver(packet(1, 0, 0x23, 1, kTftpPort, words({0, 1}, {"/readwrite/nv_log.txt", "octet"})));
+        expect(to(0x23) && only().srcPort == kTftpTransfer + 1 && bodyIs(only(), data(1, vector<uint8_t>(big.begin(), big.begin() + 512))),
+               "a read without options takes the next free port and begins with block 1 of 512 bytes at once");
+        bool same = true;
+        for (unsigned block = 1; block <= 4; ++block) {
+            const unsigned at = block * 512, count = block < 4 ? 512 : 452;
+            gSent.clear();
+            deliver(packet(1, 0, 0x23, 1, kTftpTransfer + 1, ack(block)));
+            same &= to(0x23) && bodyIs(only(), data(block + 1, vector<uint8_t>(big.begin() + at, big.begin() + at + count)));
+        }
+        expect(same, "each acknowledgement brings the next block, as it was written");
+        gSent.clear();
+        deliver(packet(1, 0, 0x23, 1, kTftpTransfer + 1, ack(5)));
+        expect(gTftpReadDone == 2 && gTftpReadBytes == 2504 && gSent.size() == 1 && only().type == 6, "the last block acknowledged: 2504 bytes read in two files");
+        // a read may be given a seek and a size to read: blocks from the fifth byte on, two of them
+        gSent.clear();
+        deliver(packet(1, 0, 0x24, 1, kTftpPort, words({0, 1}, {"/readwrite/nv_log.txt", "octet", "blksize", "600", "seek", "5", "rsize", "1000"})));
+        expect(to(0x24) && bodyIs(only(), words({0, 6}, {"blksize", "512", "rsize", "1000", "seek", "5"})),
+               "a read with a block size above 512, a place and a size to read is answered with them as taken (the block 512)");
+        const uint32_t port24 = only().srcPort;
+        gSent.clear();
+        deliver(packet(1, 0, 0x24, 1, port24, ack(0)));
+        const bool firstSought = to(0x24) && only().body[1] == 3 && only().body[3] == 1 && bodyIs(only(), data(1, vector<uint8_t>(big.begin() + 5, big.begin() + 517)));
+        if (!firstSought) printf("  the sought read, first block: %zu packets\n", gSent.size());
+        expect(firstSought, "the acknowledgement of block 0 brings the first block at once: the data begins at the fifth byte (512 of the thousand asked for)");
+        const unsigned readDone24 = gTftpReadDone, retired24 = gTftpRetired;
+        gSent.clear();
+        deliver(packet(1, 0, 0x24, 1, port24, ack(1)));
+        const bool lastSought = to(0x24) && only().body[1] == 3 && only().body[3] == 2 && bodyIs(only(), data(2, vector<uint8_t>(big.begin() + 517, big.begin() + 1005))) &&
+                                gTftpReadDone == readDone24 && gTftpRetired == retired24;
+        if (!lastSought) printf("  the sought read, last block: %zu packets\n", gSent.size());
+        expect(lastSought, "and the acknowledgement of block 1 brings the last block at once (488 bytes); the read is not complete until it is acknowledged");
+        gSent.clear();
+        deliver(packet(1, 0, 0x24, 1, port24, ack(2)));
+        const bool readEnded = gSent.size() == 1 && only().type == 6 && only().srcPort == kControl && rd32(&only().body[0]) == 6 && rd32(&only().body[4]) == 1 &&
+                               rd32(&only().body[8]) == port24 && gTftpReadDone == readDone24 + 1 && gTftpRetired == retired24 + 1;
+        expect(readEnded && gTftpReadBytes == 3504, "1000 bytes read: 3504 in three files' reads; the read is complete and its port let go in the same pump");
+        gSent.clear();
+        deliver(packet(1, 0, 0x24, 1, port24, ack(2)));
+        expect(gSent.empty(), "and the last block's acknowledgement again answers nothing: the transfer is gone");
+        // what is refused, and with which error: 1 not found, 2 outside the store, 4 not a request this service takes, 8 an option
+        struct Refusal { const char *what; unsigned error; vector<uint8_t> request; };
+        const vector<Refusal> refusals = {
+            {"a file the store has not got", 1, words({0, 1}, {"/readwrite/nothing.txt", "octet"})},
+            {"a file of the firmware: none is served yet", 1, words({0, 1}, {"/readonly/firmware/image/modem_pr/mcfg/configs/mcfg_sw/generic/ROW/Generic/ROW_generic.mcfg", "octet"})},
+            {"the vendor's firmware directory", 1, words({0, 1}, {"/readonly/vendor/firmware_mnt/image/oem_sw/ROW/oem_sw.txt", "octet"})},
+            {"a write under the firmware's directories", 2, words({0, 2}, {"/readonly/firmware/image/x", "octet"})},
+            {"a name outside the store", 2, words({0, 1}, {"/etc/passwd", "octet"})},
+            {"a name that climbs out of the store", 2, words({0, 2}, {"/readwrite/../x", "octet"})},
+            {"a directory of the store", 2, words({0, 2}, {"/readwrite/a/b", "octet"})},
+            {"the directory itself", 2, words({0, 2}, {"/readwrite/", "octet"})},
+            {"the store's parent", 2, words({0, 2}, {"/readwrite/.", "octet"})},
+            {"a mode that is not octet", 4, words({0, 1}, {"/readwrite/server_check.txt", "netascii"})},
+            {"a request without its mode", 4, vector<uint8_t>{0, 1, 'x', 0}},
+            {"a block size under eight", 8, words({0, 1}, {"/readwrite/server_check.txt", "octet", "blksize", "7"})},
+            {"a block size that is not a number", 8, words({0, 1}, {"/readwrite/server_check.txt", "octet", "blksize", "big"})},
+            {"a window of none", 8, words({0, 2}, {"/readwrite/x.txt", "octet", "wsize", "0"})},
+            {"an option given twice", 8, words({0, 1}, {"/readwrite/server_check.txt", "octet", "blksize", "512", "blksize", "1024"})},
+            {"a size declared beyond a file of the store", 3, words({0, 2}, {"/readwrite/huge.txt", "octet", "tsize", "1000000"})},
+            {"a place beyond the file", 2, words({0, 1}, {"/readwrite/server_check.txt", "octet", "seek", "1000"})},
+        };
+        unsigned errorsBefore = gTftpErrors;
+        for (const auto &r : refusals) {
+            gSent.clear();
+            deliver(packet(1, 0, 0x30, 1, kTftpPort, r.request));
+            if (!refusedWith(0x30, r.error)) {
+                printf("  %s: %zu packets", r.what, gSent.size());
+                for (const auto &q : gSent) {
+                    printf(" [a %s of type %u from %u:%#x to %u:%#x, %zu bytes: %u %u %u %u]", q.type == 1 ? "packet" : "command", q.type, q.srcNode, q.srcPort,
+                           q.dstNode, q.dstPort, q.body.size(), q.body.size() > 0 ? q.body[0] : 0, q.body.size() > 1 ? q.body[1] : 0,
+                           q.body.size() > 2 ? q.body[2] : 0, q.body.size() > 3 ? q.body[3] : 0);
+                }
+                printf("\n");
+            }
+            expect(refusedWith(0x30, r.error), r.what);
+            expect(gTftpErrors == errorsBefore + 1 && tftpFilesHeld() == 2 && gTftpHeld == 131072, "  counted, and nothing made for it");
+            errorsBefore = gTftpErrors;
+        }
+        expect(true, "  and each refused transfer's port was let go by the poll of its own delivery");
+        expect(gTftpFirmware == 3, "the three requests for files of the firmware are counted apart");
+        expect(refusals.size() == 17 && gTftpHeld == 131072, "(seventeen kinds of refusal, and the store is as it was)");
+        gSent.clear();
+        deliver(packet(1, 0, 0x30, 1, kTftpPort, vector<uint8_t>{0}));
+        deliver(packet(1, 0, 0x30, 1, kTftpPort, ack(1)));
+        deliver(packet(1, 0, 0x30, 1, kTftpPort, data(1, text("x"))));
+        expect(gSent.empty() && gTftpDropped == 3, "a byte, an acknowledgement and data on the service's port are dropped without an answer");
+        // unknown options are ignored, and a request that ends with zero-filled bytes is whole
+        gSent.clear();
+        vector<uint8_t> padded = words({0, 1}, {"/readwrite/server_check.txt", "octet", "com.android.foo", "1", "blksize", "512"});
+        padded.insert(padded.end(), 5, 0);
+        deliver(packet(1, 0, 0x31, 1, kTftpPort, padded));
+        expect(to(0x31) && bodyIs(only(), words({0, 6}, {"blksize", "512"})), "an option that is not known is left out of the answer, and zeros at the end are no option");
+        gSent.clear();
+        deliver(packet(1, 0, 0x31, 1, kTftpTransfer, ack(0)));
+        deliver(packet(1, 0, 0x31, 1, kTftpTransfer, ack(1)));
+        expect(gTftpReadDone == 3, "and the read goes through with a block of 512");
+        // a packet of one client to the port of another transfer's client is not its transfer's
+        gSent.clear();
+        deliver(packet(1, 0, 0x9, 1, kTftpTransfer, words({0, 1}, {"/readwrite/server_check.txt", "octet"})));
+        expect(gSent.empty(), "a request on a transfer's port is not a request");
+        settle();
+        const unsigned retiredQuiet = gTftpRetired, errorsQuiet = gTftpErrors;
+        expect(true, "no transfer lives before what follows");
+        // what is not answered goes again: four times after its timeout, then the transfer is let go
+        gSent.clear();
+        deliver(packet(1, 0, 0x32, 1, kTftpPort, words({0, 1}, {"/readwrite/nv_log.txt", "octet"})));
+        expect(to(0x32), "a read begins");
+        unsigned again = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            gSent.clear();
+            gNow += 2100ull * 1000000ull;
+            tftpPoll();
+            again += gSent.size() == 1 && to(0x32) && only().body[1] == 3 && only().body[3] == 1;
+            if (gSent.size() != 1) printf("  retransmission %u: %zu packets\n", i + 1, gSent.size());
+        }
+        expect(again == 4 && gTftpRetired == retiredQuiet + 1 && gTftpLastError == 10 && gTftpErrors == errorsQuiet + 1,
+               "unacknowledged, the same block goes again after each timeout, four times; then the transfer is let go (error 10)");
+        // a transfer that hears nothing for thirty seconds is let go (error 9), its timeout being the shorter
+        gSent.clear();
+        deliver(packet(1, 0, 0x33, 1, kTftpPort, words({0, 2}, {"/readwrite/nv_log.txt", "octet", "timeoutms", "20000"})));
+        expect(to(0x33) && bodyIs(only(), words({0, 6}, {"timeoutms", "20000"})), "a write with a timeout of twenty seconds begins");
+        gSent.clear();
+        gNow += 31000ull * 1000000ull;
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && gTftpLastError == 9, "nothing for thirty seconds: it is let go (error 9)");
+        // a timeout longer than that gives the transfer its life: it is asked again at its timeout, not let go before
+        gSent.clear();
+        deliver(packet(1, 0, 0x3a, 1, kTftpPort, words({0, 2}, {"/readwrite/nv_log.txt", "octet", "timeoutms", "60000"})));
+        expect(to(0x3a) && bodyIs(only(), words({0, 6}, {"timeoutms", "60000"})), "a write with a timeout of sixty seconds begins");
+        const unsigned retiredLong = gTftpRetired, errorsLong = gTftpErrors;
+        bool patient = true;
+        for (unsigned i = 0; i < 4; ++i) {
+            gSent.clear();
+            gNow += 61000ull * 1000000ull;
+            tftpPoll();
+            patient &= gSent.size() == 1 && to(0x3a) && bodyIs(only(), words({0, 6}, {"timeoutms", "60000"})) && gTftpRetired == retiredLong;
+            if (gSent.size() != 1) printf("  the long timeout, ask %u: %zu packets\n", i + 2, gSent.size());
+        }
+        expect(patient, "at each of its four timeouts the options go again, and it is not let go before they are answered");
+        gSent.clear();
+        gNow += 61000ull * 1000000ull;
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && gTftpLastError == 10 && gTftpRetired == retiredLong + 1,
+               "unanswered through its retries, it is let go in the end (error 10)");
+        // the link cannot take a packet: it goes when it can, and each failure is counted
+        const unsigned requestsAgain = gTftpRequests, readsAgain = gTftpReads, againBefore = gTftpAgain;
+        gSent.clear();
+        gAccept = false;
+        deliver(packet(1, 0, 0x34, 1, kTftpPort, words({0, 1}, {"/readwrite/server_check.txt", "octet"})));
+        tftpPoll(); tftpPoll(); tftpPoll();
+        expect(gSent.empty() && gTftpAgain == againBefore + 5, "five attempts while the link cannot take a packet are counted (the first at the request itself)");
+        gAccept = true;
+        gSent.clear();
+        tftpPoll();
+        expect(to(0x34) && bodyIs(only(), data(1, text("test"))), "and it goes at once when the link can");
+        // the same request again while the first answer is in flight: that answer goes again, and no second transfer begins
+        gSent.clear();
+        deliver(packet(1, 0, 0x34, 1, kTftpPort, words({0, 1}, {"/readwrite/server_check.txt", "octet"})));
+        expect(to(0x34) && bodyIs(only(), data(1, text("test"))), "a request repeated gets the same answer again");
+        expect(gTftpRequests == requestsAgain + 2 && gTftpReads == readsAgain + 1, "counted as a request, not as a read");
+        // four transfers at once; the fifth has no place and is dropped
+        gSent.clear();
+        deliver(packet(1, 0, 0x35, 1, kTftpPort, words({0, 1}, {"/readwrite/nv_log.txt", "octet"})));
+        deliver(packet(1, 0, 0x36, 1, kTftpPort, words({0, 1}, {"/readwrite/nv_log.txt", "octet"})));
+        deliver(packet(1, 0, 0x37, 1, kTftpPort, words({0, 1}, {"/readwrite/nv_log.txt", "octet"})));
+        expect(gSent.size() == 3, "three more transfers begin: four are in flight");
+        const unsigned droppedBefore = gTftpDropped;
+        gSent.clear();
+        deliver(packet(1, 0, 0x38, 1, kTftpPort, words({0, 1}, {"/readwrite/nv_log.txt", "octet"})));
+        expect(gSent.empty() && gTftpDropped == droppedBefore + 1, "the fifth finds no place: dropped, nothing answered");
+        // a client may give up with an error of its own: the transfer of 0x35 is the second, on the second port
+        gSent.clear();
+        deliver(packet(1, 0, 0x35, 1, kTftpTransfer + 1, words({0, 5, 0, 0}, {"stopped"})));
+        expect(gSent.size() == 1 && only().type == 6 && rd32(&only().body[8]) == kTftpTransfer + 1 && gTftpLastError == 5,
+               "the client's error ends its transfer: no answer to it, and its port is let go");
+        // the modem's node says good-bye (while the modem is kept): no transfer lives; the files stay
+        gKeep = true;
+        deliver(packet(3, 0, kControl, 1, kControl, bytes((const uint32_t[]){3, 0, 0, 0, 0}, 5)));
+        gKeep = false;
+        bool live = false;
+        for (const auto &t : gTftp) live |= t.used;
+        expect(!live && tftpFilesHeld() == 2 && gTftpHeld == 131072, "BYE: the transfers end and the files stay");
+        gSent.clear();
+        deliver(packet(1, 0, 0x34, 1, kTftpTransfer, ack(1)));
+        expect(gSent.empty(), "and a packet to a transfer that was answers nothing");
+        // the store holds eight files: six more go in, the seventh is refused (no room)
+        unsigned made = 0;
+        for (unsigned i = 1; i <= 7; ++i) {
+            char name[48];
+            snprintf(name, sizeof name, "/readwrite/f%u.txt", i);
+            gSent.clear();
+            deliver(packet(1, 0, 0x40 + i, 1, kTftpPort, words({0, 2}, {name, "octet"})));
+            if (i < 7) {
+                const bool began = to(0x40 + i) && bodyIs(only(), ack(0));
+                if (!began) printf("  the write of file %u: %zu packets\n", i, gSent.size());
+                const uint32_t port = began ? only().srcPort : 0;
+                gSent.clear();
+                deliver(packet(1, 0, 0x40 + i, 1, port, data(1, text("f"))));
+                if (began && to(0x40 + i) && bodyIs(only(), ack(1))) ++made;
+                settle();   // the finished write leaves after two timeouts (four seconds)
+            } else {
+                if (!refusedWith(0x40 + i, 2)) printf("  the ninth: %zu packets\n", gSent.size());
+                expect(refusedWith(0x40 + i, 2), "the ninth file is refused: the store is full (error 2), and its port let go");
+            }
+        }
+        expect(made == 6 && tftpFilesHeld() == 8 && gTftpHeld == 524288, "six more files made: eight, 512 KiB");
+        settle();
+        // a write past the end of its file is refused with error 3: sixty-five blocks of 1024 bytes into 64 KiB
+        gSent.clear();
+        deliver(packet(1, 0, 0x50, 1, kTftpPort, words({0, 2}, {"/readwrite/f1.txt", "octet", "blksize", "1024"})));
+        expect(to(0x50) && bodyIs(only(), words({0, 6}, {"blksize", "512"})), "an existing file is written again, with a block size asked above 512 and taken as 512");
+        const uint32_t port50 = only().srcPort;
+        bool overflow = true;
+        for (unsigned block = 1; block <= 129 && overflow; ++block) {
+            gSent.clear();
+            deliver(packet(1, 0, 0x50, 1, port50, data(block, vector<uint8_t>(512, uint8_t(block)))));
+            if (block < 129) {
+                if (!(to(0x50) && bodyIs(only(), ack(block)))) { printf("  block %u was not acknowledged\n", block); overflow = false; }
+            } else {
+                overflow = refusedWith(0x50, 3);
+            }
+        }
+        expect(overflow, "the hundred and twenty-ninth block of 512 bytes is past the file: refused (error 3)");
+        settle();
+        // a write said its last word and keeps its place (two timeouts): its client asks for another file from the same
+        // port; the answer goes first, from another port, and the finished transfer's port is let go after it (a repeat of
+        // the old last block cannot then be taken for the new file's first)
+        const unsigned retiredEnd = gTftpRetired, errorsEnd = gTftpErrors, writeDoneEnd = gTftpWriteDone;
+        gSent.clear();
+        deliver(packet(1, 0, 0x22, 1, kTftpPort, words({0, 2}, {"/readwrite/f2.txt", "octet"})));
+        const uint32_t portFirst = to(0x22) && bodyIs(only(), ack(0)) ? only().srcPort : 0;
+        expect(portFirst != 0, "a write begins from the first transfer's port");
+        gSent.clear();
+        deliver(packet(1, 0, 0x22, 1, portFirst, data(1, text("one"))));
+        expect(to(0x22) && bodyIs(only(), ack(1)) && gTftpWriteDone == writeDoneEnd + 1 && gTftpRetired == retiredEnd,
+               "and is complete with one block: its acknowledgement goes at once, and the finished transfer keeps its place");
+        gSent.clear();
+        deliver(packet(1, 0, 0x22, 1, kTftpPort, words({0, 2}, {"/readwrite/f4.txt", "octet"})));
+        const bool nextPort = gSent.size() == 2 && gSent[0].type == 1 && gSent[0].srcNode == 1 && gSent[0].srcPort != portFirst &&
+                              transferPort(gSent[0]) && gSent[0].dstNode == 0 && gSent[0].dstPort == 0x22 && bodyIs(gSent[0], ack(0)) &&
+                              gSent[1].type == 6 && gSent[1].srcPort == kControl && gSent[1].dstNode == 0 && gSent[1].dstPort == kControl &&
+                              rd32(&gSent[1].body[0]) == 6 && rd32(&gSent[1].body[4]) == 1 && rd32(&gSent[1].body[8]) == portFirst &&
+                              gTftpRetired == retiredEnd + 1;
+        if (!nextPort) printf("  the same client's next file: %zu packets\n", gSent.size());
+        expect(nextPort, "the same client asks for another file from the same port: its answer goes first, from another port, and the finished transfer's port is let go after it");
+        const uint32_t portNext = gSent.size() > 0 ? gSent[0].srcPort : 0;
+        gSent.clear();
+        deliver(packet(1, 0, 0x22, 1, portFirst, data(1, text("one"))));
+        expect(gSent.empty(), "a repeat of the old last block on the old port answers nothing");
+        gSent.clear();
+        deliver(packet(1, 0, 0x22, 1, portNext, data(1, text("three"))));
+        expect(to(0x22) && bodyIs(only(), ack(1)) && gTftpWriteDone == writeDoneEnd + 2, "the new file takes its own first block, not the old one's last");
+        // two clients may write one file at once, as tqftpserv lets them: the second is answered, not refused
+        settle();
+        expect(gTftpErrors == errorsEnd, "the finished transfers came to the end of their time without an error");
+        gSent.clear();
+        deliver(packet(1, 0, 0x2b, 1, kTftpPort, words({0, 2}, {"/readwrite/f3.txt", "octet"})));
+        const uint32_t port2b = to(0x2b) && bodyIs(only(), ack(0)) ? only().srcPort : 0;
+        expect(port2b != 0, "a write begins");
+        gSent.clear();
+        deliver(packet(1, 0, 0x2c, 1, kTftpPort, words({0, 2}, {"/readwrite/f3.txt", "octet"})));
+        expect(to(0x2c) && only().srcPort != port2b && bodyIs(only(), ack(0)) && gTftpErrors == errorsEnd,
+               "a second client asks to write the same file while the first has not begun: it is answered from another port, not refused");
+        settle();
+        expect(gTftpErrors == errorsEnd + 2 && tftpFilesHeld() == 8 && gTftpHeld == 524288, "and the two unfinished writes are let go at the end of their time (two errors, no more); the store is as it were");
+        // a write begins its file again, as tqftpserv's O_TRUNC does: f3.txt held a byte; the two writes that began and sent
+        // nothing leave it empty, and a read of it is one empty block
+        const unsigned readDoneEmpty = gTftpReadDone;
+        gSent.clear();
+        deliver(packet(1, 0, 0x2a, 1, kTftpPort, words({0, 1}, {"/readwrite/f3.txt", "octet"})));
+        expect(to(0x2a) && bodyIs(only(), data(1, text(""))), "read back, the file that two begun writes left is empty: a write begins its file again, as tqftpserv's O_TRUNC does");
+        expect(gSent.size() == 1 && gTftpReadDone == readDoneEmpty, "and the empty block is the read's first and last: it is not complete until it is acknowledged");
+        gSent.clear();
+        deliver(packet(1, 0, 0x2a, 1, kTftpTransfer, ack(1)));
+        expect(gSent.size() == 1 && only().type == 6 && rd32(&only().body[8]) == kTftpTransfer && gTftpReadDone == readDoneEmpty + 1, "its acknowledgement completes the read and lets its port go");
+        // what is said at once is said by the arrival itself, not by the poll after it; the letting go of a finished
+        // transfer is the poll's.  (f2.txt holds three bytes here, f1.txt 64 KiB: its block k is 512 bytes of k)
+        settle();
+        const unsigned readDone25 = gTftpReadDone, retired25 = gTftpRetired;
+        gSent.clear();
+        arrive(packet(1, 0, 0x25, 1, kTftpPort, words({0, 1}, {"/readwrite/f2.txt", "octet"})));
+        expect(to(0x25) && bodyIs(only(), data(1, text("one"))), "a read without options: its only block goes with the request's arrival, before any poll");
+        const uint32_t port25 = gSent.size() == 1 ? only().srcPort : 0;
+        gSent.clear();
+        arrive(packet(1, 0, 0x25, 1, port25, ack(1)));
+        expect(gSent.empty() && gTftpReadDone == readDone25 + 1 && gTftpRetired == retired25, "its acknowledgement completes the read at its arrival; the port waits for the poll");
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && only().srcPort == kControl && rd32(&only().body[8]) == port25 && gTftpRetired == retired25 + 1,
+               "and the poll lets the port go");
+        gSent.clear();
+        arrive(packet(1, 0, 0x28, 1, kTftpPort, words({0, 1}, {"/readwrite/f1.txt", "octet", "blksize", "512"})));
+        expect(to(0x28) && bodyIs(only(), words({0, 6}, {"blksize", "512"})), "a read with options: they go with the request's arrival");
+        const uint32_t port28 = gSent.size() == 1 ? only().srcPort : 0;
+        gSent.clear();
+        arrive(packet(1, 0, 0x28, 1, port28, ack(0)));
+        expect(to(0x28) && bodyIs(only(), data(1, vector<uint8_t>(512, 1))), "and the first block with the acknowledgement of block 0");
+        bool nextAtOnce = true;
+        for (unsigned block = 1; block <= 3; ++block) {
+            gSent.clear();
+            arrive(packet(1, 0, 0x28, 1, port28, ack(block)));
+            nextAtOnce &= to(0x28) && bodyIs(only(), data(block + 1, vector<uint8_t>(512, uint8_t(block + 1))));
+        }
+        expect(nextAtOnce && gTftpReadDone == readDone25 + 1, "and each next block with its acknowledgement's arrival (blocks 2 to 4 of a file of 128)");
+        gSent.clear();
+        arrive(packet(1, 0, 0x28, 1, port28, ack(4)));
+        expect(to(0x28) && bodyIs(only(), data(5, vector<uint8_t>(512, 5))), "the acknowledgement of block 4 brings block 5, at its arrival");
+        const unsigned bytesDup = gTftpReadBytes;
+        gSent.clear();
+        arrive(packet(1, 0, 0x28, 1, port28, ack(4)));
+        expect(to(0x28) && bodyIs(only(), data(5, vector<uint8_t>(512, 5))) && gTftpReadBytes == bytesDup, "an acknowledgement that comes again brings the last block again, at once, and nothing is counted twice");
+        const unsigned retired28 = gTftpRetired, errors28 = gTftpErrors;
+        gSent.clear();
+        arrive(packet(1, 0, 0x28, 1, port28, words({0, 5, 0, 0}, {"stopped"})));
+        expect(gSent.empty() && gTftpRetired == retired28, "the client's error packet ends the read without an answer at its arrival; the port waits for the poll");
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && rd32(&only().body[8]) == port28 && gTftpRetired == retired28 + 1 && gTftpErrors == errors28 + 1,
+               "and the poll lets the port go (the client's error is counted)");
+        const unsigned writeDone26 = gTftpWriteDone, retired26 = gTftpRetired, bytes26 = gTftpWriteBytes;
+        gSent.clear();
+        arrive(packet(1, 0, 0x26, 1, kTftpPort, words({0, 2}, {"/readwrite/f5.txt", "octet"})));
+        expect(to(0x26) && bodyIs(only(), ack(0)), "a write without options: its first acknowledgement goes with the request's arrival");
+        const uint32_t port26 = gSent.size() == 1 ? only().srcPort : 0;
+        bool ackAtOnce = true;
+        for (unsigned block = 1; block <= 2; ++block) {
+            gSent.clear();
+            arrive(packet(1, 0, 0x26, 1, port26, data(block, vector<uint8_t>(big.begin() + (block - 1) * 512, big.begin() + block * 512))));
+            ackAtOnce &= to(0x26) && bodyIs(only(), ack(block));
+        }
+        expect(ackAtOnce && gTftpWriteDone == writeDone26 && gTftpWriteBytes == bytes26 + 1024, "and each of its blocks is acknowledged at its arrival");
+        gSent.clear();
+        arrive(packet(1, 0, 0x26, 1, port26, data(2, vector<uint8_t>(big.begin() + 512, big.begin() + 1024))));
+        expect(to(0x26) && bodyIs(only(), ack(2)) && gTftpWriteBytes == bytes26 + 1024, "a block that comes again is acknowledged again, at its arrival, and counted once");
+        gSent.clear();
+        arrive(packet(1, 0, 0x26, 1, port26, data(3, text("end"))));
+        expect(to(0x26) && bodyIs(only(), ack(3)) && gTftpWriteDone == writeDone26 + 1 && gTftpRetired == retired26,
+               "a short block ends the write: acknowledged at its arrival, and its port waits for its time");
+        gSent.clear();
+        arrive(packet(1, 0, 0x26, 1, port26, data(3, text("end"))));
+        expect(to(0x26) && bodyIs(only(), ack(3)) && gTftpWriteBytes == bytes26 + 1027, "its last block coming again is answered again at its arrival, and counted once");
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.empty() && gTftpRetired == retired26, "a poll does not let a finished write go before its time");
+        // a file written again holds the new write only: f1.txt held 64 KiB; after three bytes it holds three
+        gSent.clear();
+        arrive(packet(1, 0, 0x2e, 1, kTftpPort, words({0, 2}, {"/readwrite/f1.txt", "octet"})));
+        const uint32_t port2e = to(0x2e) && bodyIs(only(), ack(0)) ? only().srcPort : 0;
+        expect(port2e != 0, "a write of the file that held 64 KiB begins");
+        gSent.clear();
+        arrive(packet(1, 0, 0x2e, 1, port2e, data(1, text("end"))));
+        expect(to(0x2e) && bodyIs(only(), ack(1)), "and ends with three bytes");
+        gSent.clear();
+        arrive(packet(1, 0, 0x2f, 1, kTftpPort, words({0, 1}, {"/readwrite/f1.txt", "octet"})));
+        expect(to(0x2f) && bodyIs(only(), data(1, text("end"))), "read back, the file holds the new write's three bytes, and nothing of the 64 KiB it held before");
+        // the same request again while its transfer lives: the answer goes again at its arrival, and no second read begins
+        const unsigned requestsAgain0 = gTftpRequests, readsAgain0 = gTftpReads;
+        gSent.clear();
+        arrive(packet(1, 0, 0x29, 1, kTftpPort, words({0, 1}, {"/readwrite/f2.txt", "octet", "blksize", "512"})));
+        expect(to(0x29) && bodyIs(only(), words({0, 6}, {"blksize", "512"})), "a read with options begins");
+        const uint32_t port29 = gSent.size() == 1 ? only().srcPort : 0;
+        gSent.clear();
+        arrive(packet(1, 0, 0x29, 1, kTftpPort, words({0, 1}, {"/readwrite/f2.txt", "octet", "blksize", "512"})));
+        expect(to(0x29) && only().srcPort == port29 && bodyIs(only(), words({0, 6}, {"blksize", "512"})) && gTftpRequests == requestsAgain0 + 2 && gTftpReads == readsAgain0 + 1,
+               "the same request again while its first answer is unacknowledged: that answer goes again at its arrival, from the same port, and no second read is begun");
+        const unsigned readDone29 = gTftpReadDone, retired29 = gTftpRetired;
+        gSent.clear();
+        arrive(packet(1, 0, 0x29, 1, port29, ack(0)));
+        arrive(packet(1, 0, 0x29, 1, port29, ack(1)));
+        expect(gSent.size() == 1 && to(0x29) && bodyIs(only(), data(1, text("one"))) && gTftpReadDone == readDone29 + 1 && gTftpRetired == retired29,
+               "the acknowledgement of block 0 brings the block and that of the last block completes the read: one packet in all, and the port waits for the poll");
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && gTftpRetired == retired29 + 1, "and the poll lets the port go");
+        // a refusal goes with its request's arrival, and its port is let go by the poll after it
+        const unsigned errorsRefused = gTftpErrors;
+        gSent.clear();
+        arrive(packet(1, 0, 0x27, 1, kTftpPort, words({0, 1}, {"/readwrite/nothing.txt", "octet"})));
+        expect(to(0x27) && bodyIs(only(), words({0, 5, 0, 1}, {"File unavailable"})) && gTftpRetired == retired29 + 1 && gTftpErrors == errorsRefused + 1,
+               "a request that is refused: its error goes with its arrival (counted), and its port waits for the poll");
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && gTftpRetired == retired29 + 2, "and the poll after it lets that port go");
+        gSent.clear();
+        arrive(packet(1, 0, 0x2d, 1, kTftpPort, vector<uint8_t>{0, 1, 'x', 0}));
+        expect(to(0x2d) && bodyIs(only(), words({0, 5, 0, 4}, {"File unavailable"})) && gTftpErrors == errorsRefused + 2, "a request without its mode: refused with error 4 at its arrival");
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && gTftpRetired == retired29 + 3, "and its port is let go by the poll");
+        settle();
+        // a finished write is not kept by its last block coming again: it is answered while its time runs (two timeouts
+        // here: four seconds), and let go at the end of it all the same (a reading found that any packet gave a transfer
+        // thirty seconds more, so a client could hold a place all day)
+        settle();
+        const unsigned retiredT1 = gTftpRetired;
+        gSent.clear();
+        deliver(packet(1, 0, 0x60, 1, kTftpPort, words({0, 2}, {"/readwrite/f6.txt", "octet"})));
+        const uint32_t port60 = to(0x60) && bodyIs(only(), ack(0)) ? only().srcPort : 0;
+        expect(port60 != 0, "a write begins");
+        gSent.clear();
+        deliver(packet(1, 0, 0x60, 1, port60, data(1, text("end"))));
+        expect(to(0x60) && bodyIs(only(), ack(1)) && gTftpRetired == retiredT1, "and ends with one short block");
+        bool kept = true;
+        for (unsigned i = 0; i < 3; ++i) {
+            gNow += 1000ull * 1000000ull;
+            gSent.clear();
+            deliver(packet(1, 0, 0x60, 1, port60, data(1, text("end"))));
+            kept &= to(0x60) && bodyIs(only(), ack(1)) && gTftpRetired == retiredT1;
+        }
+        expect(kept, "its last block coming again in the three seconds after is answered again, and the write keeps its place");
+        gNow += 1500ull * 1000000ull;
+        gSent.clear();
+        tftpPoll();
+        expect(gSent.size() == 1 && only().type == 6 && gTftpRetired == retiredT1 + 1, "and at the end of its four seconds its port is let go, the repeats notwithstanding");
+        gSent.clear();
+        deliver(packet(1, 0, 0x60, 1, port60, data(1, text("end"))));
+        expect(gSent.empty(), "a repeat after that answers nothing");
+        // a reader that acknowledges the block before the last again every five seconds gets that block again each time, and
+        // the read is let go thirty seconds after the block that moved it
+        gSent.clear();
+        deliver(packet(1, 0, 0x61, 1, kTftpPort, words({0, 1}, {"/readwrite/f5.txt", "octet"})));
+        const uint32_t port61 = to(0x61) && bodyIs(only(), data(1, vector<uint8_t>(big.begin(), big.begin() + 512))) ? only().srcPort : 0;
+        expect(port61 != 0, "a read of a file of three blocks begins");
+        gSent.clear();
+        deliver(packet(1, 0, 0x61, 1, port61, ack(1)));
+        expect(to(0x61) && bodyIs(only(), data(2, vector<uint8_t>(big.begin() + 512, big.begin() + 1024))), "its second block goes with the acknowledgement of the first");
+        const unsigned errorsT2 = gTftpErrors, retiredT2 = gTftpRetired;
+        bool again61 = true;
+        for (unsigned i = 0; i < 5; ++i) {
+            gNow += 5000ull * 1000000ull;
+            gSent.clear();
+            deliver(packet(1, 0, 0x61, 1, port61, ack(1)));
+            again61 &= gSent.size() == 1 && to(0x61) && bodyIs(only(), data(2, vector<uint8_t>(big.begin() + 512, big.begin() + 1024)));
+        }
+        expect(again61 && gTftpErrors == errorsT2 && gTftpRetired == retiredT2, "an acknowledgement of the block before the last coming again every five seconds brings that block again each time, and moves nothing");
+        gNow += 5500ull * 1000000ull;
+        gSent.clear();
+        deliver(packet(1, 0, 0x61, 1, port61, ack(1)));
+        expect(gSent.size() == 2 && gSent[0].body[1] == 3 && gSent[1].type == 6 && gTftpErrors == errorsT2 + 1 && gTftpLastError == 9 && gTftpRetired == retiredT2 + 1,
+               "and thirty seconds after the block that moved it the read is let go (error 9) though its client kept acknowledging");
+        gSent.clear();
+        deliver(packet(1, 0, 0x61, 1, port61, ack(1)));
+        expect(gSent.empty(), "a packet to its port after that answers nothing");
+        // a live write whose block comes again: our acknowledgement was not heard, and at most four repeats keep it
+        const unsigned errorsT4 = gTftpErrors, retiredT4 = gTftpRetired;
+        gSent.clear();
+        deliver(packet(1, 0, 0x62, 1, kTftpPort, words({0, 2}, {"/readwrite/f6.txt", "octet"})));
+        const uint32_t port62 = to(0x62) && bodyIs(only(), ack(0)) ? only().srcPort : 0;
+        expect(port62 != 0, "another write begins");
+        gSent.clear();
+        deliver(packet(1, 0, 0x62, 1, port62, data(1, vector<uint8_t>(big.begin(), big.begin() + 512))));
+        expect(to(0x62) && bodyIs(only(), ack(1)), "its first block is acknowledged");
+        bool held = true;
+        for (unsigned i = 1; i <= 9; ++i) {                 // the same block again at 5, 10, ... 45 s: answered, still there
+            gNow += 5000ull * 1000000ull;
+            gSent.clear();
+            deliver(packet(1, 0, 0x62, 1, port62, data(1, vector<uint8_t>(big.begin(), big.begin() + 512))));
+            held &= to(0x62) && bodyIs(only(), ack(1)) && gTftpRetired == retiredT4;
+        }
+        expect(held, "a live write whose one block comes again every five seconds is answered each time and keeps its place to the forty-fifth second");
+        gNow += 5000ull * 1000000ull;
+        gSent.clear();
+        deliver(packet(1, 0, 0x62, 1, port62, data(1, vector<uint8_t>(big.begin(), big.begin() + 512))));
+        expect(gSent.size() == 2 && bodyIs(gSent[0], ack(1)) && gSent[1].type == 6 && gTftpErrors == errorsT4 + 1 && gTftpLastError == 9 && gTftpRetired == retiredT4 + 1,
+               "and at the fiftieth second (thirty after the fourth repeat, the last that kept it) it is let go (error 9)");
+        gSent.clear();
+        deliver(packet(1, 0, 0x62, 1, port62, data(1, vector<uint8_t>(big.begin(), big.begin() + 512))));
+        expect(gSent.empty(), "a repeat after that answers nothing");
+        // a line when anything changed, none when nothing did
+        gSent.clear();
+        const size_t lines = gLogs.size();
+        tftpReport(555000);
+        const bool once = gLogs.size() == lines + 1 && gLogs.back().size() > 60 && gLogs.back().compare(0, 42, "THOR SERVE V274: t=555000ms tftp requests=") == 0;
+        if (!once && !gLogs.empty()) printf("  %s", gLogs.back().c_str());
+        expect(once, "a line of the file service comes when anything changed");
+        tftpReport(556000);
+        expect(gLogs.size() == lines + 1, "and none when nothing did");
+        tftpTeardown();
+        expect(tftpFilesHeld() == 0 && gTftpHeld == 0, "the store is let go");
         gSent.clear();
     }
 

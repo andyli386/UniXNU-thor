@@ -3,7 +3,9 @@
    the emoji keyboard selectable, English current, the Chinese one the next to use), the switcher with its own list as
    UIKit made it there (English and the emoji keyboard: the Chinese one missing), and the input modes.  The switcher's
    method is asked as the globe asks it; the library lets UIKit's answer stand when the list is whole, and adds a
-   selectable keyboard that the list lacks and asks again.  The program prints what the globe takes. */
+      (a stand-in of UIInlineInputSwitcher, as on the phone) and the library makes it whole; v274: the same for the switcher of the
+   HUD, whose view keeps its list in a mutable array, and thirty more loads show that only the lines have a budget.  The
+   program prints what the globe takes. */
 #import <Foundation/Foundation.h>
 
 @interface PongTestMode : NSObject
@@ -61,6 +63,35 @@
 	NSUInteger at = [self.availableInputModes indexOfObject:self.selectedIdentifier];
 	return self.availableInputModes[(at + 1) % self.availableInputModes.count];
 }
+@end
+
+/* v274: the inline switcher as UIKit makes it on the phone: when its list is loaded again it holds one keyboard (on
+   v269 and v273 the globe took the emoji path there at every tap, for -[UIInputSwitcher handleSwitchingKeyEvent:] takes
+   that path unless the list holds two or more).  The library makes the list whole after the load. */
+@interface UIInlineInputSwitcher : UIInputSwitcher
+@end
+
+@implementation UIInlineInputSwitcher
+- (void)reloadInputModes { self.availableInputModes = @[ @"en_US@sw=QWERTY;hw=Automatic" ]; }
+@end
+
+/* v274: the switcher of the HUD keeps no list of its own: it answers its view's list and forwards the reload to the view,
+   whose list is a mutable array that UIKit begins again at each reload (here with one keyboard, as on the phone). */
+@interface UIInputSwitcherView : NSObject
+@property (nonatomic, strong) NSMutableArray<NSString *> *inputModes;
+@end
+
+@implementation UIInputSwitcherView
+- (void)reloadInputModes { self.inputModes = [NSMutableArray arrayWithObject:@"en_US@sw=QWERTY;hw=Automatic"]; }
+@end
+
+@interface UIHUDInputSwitcher : UIInputSwitcher
+@property (nonatomic, strong) UIInputSwitcherView *view;
+@end
+
+@implementation UIHUDInputSwitcher
+- (void)reloadInputModes { [self.view reloadInputModes]; }
+- (NSArray<NSString *> *)availableInputModes { return self.view.inputModes; }
 @end
 
 /* v270: the star of the application, which hands the globe key's touch-up on; it counts the calls. */
@@ -124,6 +155,38 @@ main(void)
 		controller.selectable = @[ zh, en, emoji ];
 		switcher.availableInputModes = @[ en, zh ];
 		take("5 only the emoji keyboard is missing (not added)", YES);
+
+		/* v274: the list is loaded again and holds one keyboard, as on the phone: made whole from the selectable keyboards */
+		UIInlineInputSwitcher *locker = [[UIInlineInputSwitcher alloc] init];
+		locker.selectedIdentifier = en;
+		[locker reloadInputModes];
+		printf("7 the switcher's list is loaded again with one keyboard: it holds %s\n", [locker.availableInputModes componentsJoinedByString:@", "].UTF8String);
+		NSString *next = [locker inputModeIdentifierWithNextFlag:YES];
+		printf("8 the globe takes %s from it; the switcher's list holds %s\n", next.UTF8String ?: "(nothing)",
+		    [locker.availableInputModes componentsJoinedByString:@", "].UTF8String);
+		/* with one keyboard selectable besides the emoji one, the list is left as UIKit made it */
+		controller.selectable = @[ en, emoji ];
+		[locker reloadInputModes];
+		printf("9 with one keyboard selectable the list holds %s\n", [locker.availableInputModes componentsJoinedByString:@", "].UTF8String);
+		controller.selectable = @[ zh, en, emoji ];
+
+		/* v274: the switcher of the HUD */
+		UIHUDInputSwitcher *hud = [[UIHUDInputSwitcher alloc] init];
+		hud.view = [[UIInputSwitcherView alloc] init];
+		hud.selectedIdentifier = en;
+		[hud reloadInputModes];
+		printf("10 the switcher of the HUD is loaded with one keyboard: it holds %s\n", [hud.availableInputModes componentsJoinedByString:@", "].UTF8String);
+		NSString *fromHud = [hud inputModeIdentifierWithNextFlag:YES];
+		printf("11 the globe takes %s from the switcher of the HUD; its list holds %s\n", fromHud.UTF8String ?: "(nothing)",
+		    [hud.availableInputModes componentsJoinedByString:@", "].UTF8String);
+
+		/* the lines of the library have a budget (24); the making whole has none: thirty more loads, each begun with one keyboard */
+		unsigned whole = 0;
+		for (unsigned i = 0; i < 30; ++i) {
+			[locker reloadInputModes];
+			whole += locker.availableInputModes.count == 2;
+		}
+		printf("12 thirty more loads, each begun with one keyboard: %u of 30 ended with two\n", whole);
 	}
 	return 0;
 }
