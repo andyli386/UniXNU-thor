@@ -526,7 +526,7 @@ int main()
             {"a write under the firmware's directories", 2, words({0, 2}, {"/readonly/firmware/image/x", "octet"})},
             {"a name outside the store", 2, words({0, 1}, {"/etc/passwd", "octet"})},
             {"a name that climbs out of the store", 2, words({0, 2}, {"/readwrite/../x", "octet"})},
-            {"a directory of the store", 2, words({0, 2}, {"/readwrite/a/b", "octet"})},
+            {"a file under a directory the store has not got", 1, words({0, 1}, {"/readwrite/a/b", "octet"})},
             {"the directory itself", 2, words({0, 2}, {"/readwrite/", "octet"})},
             {"the store's parent", 2, words({0, 2}, {"/readwrite/.", "octet"})},
             {"a mode that is not octet", 4, words({0, 1}, {"/readwrite/server_check.txt", "netascii"})},
@@ -945,6 +945,15 @@ int main()
         gSent.clear();
         deliver(packet(1, 0, 0x62, 1, port62, data(1, vector<uint8_t>(big.begin(), big.begin() + 512))));
         expect(gSent.empty(), "a repeat after that answers nothing");
+        // v280: the store's names may carry the directories the modem writes (on v277 it wrote /readwrite/ota_firewall/ruleset
+        // and was refused); the path function takes the directory and refuses one that climbs out
+        {
+            char path[kTftpPath];
+            expect(tftpPath("/readwrite/ota_firewall/ruleset", path, sizeof path) == 1 && !strcmp(path, "ota_firewall/ruleset"),
+                   "a store name may have the directories the modem writes");
+            expect(tftpPath("/readwrite/../x", path, sizeof path) == -1, "and one that climbs out is refused");
+            expect(tftpPath("/readwrite/a//b", path, sizeof path) == -1, "and one with an empty segment");
+        }
         // v279: /readonly/firmware/ is the modem's firmware volume, served whole from its storage (one file 1536 bytes of a
         // pattern, read through thor_modem_file_read; a seek, an rsize, a file that is not there and one too big for the cache)
         for (unsigned i = 0; i < sizeof gVolumeFile; ++i) gVolumeFile[i] = uint8_t(i * 3 + 7);
