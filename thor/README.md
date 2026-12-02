@@ -910,6 +910,21 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   the checks of `package.py` (five libraries; the sampler's 4191 bytes), the sampler's host test, the loader test, the flash
   script in its stand-in situations. Nothing of v275 has run on the phone.
 
+- v276 (`images/v276-unified/`, sha256 `48a719f5…`, kernel UUID `F9ECE683…`, checkpoint `thor-v276`, tree `da673092`): **what v275's first session
+  on the phone showed.** v275 held its two changes: the live wallpaper rested at 2 frames a second after 15 s without a touch
+  ('wallpaper: nobody has touched the phone (91122 ms ...) ... made (2, 2, 2)') and the brightness after the panel's light was
+  sent (751). (1) **The switcher's list is answered whole:** a tap on the globe in Settings took the emoji keyplane 0.8 s later
+  and no wrapped method was called; in Notes the switch WAS called, twelve times at one tap, on a UIHUDInputSwitcher whose list
+  was empty. The getter availableInputModes is wrapped now on UIInputSwitcher and the subclasses that override it: fewer than two
+  keyboards are answered with the selectable ones (the emoji keyboard left out), built once per selectable list. (2) **The
+  brightness service says the first sixteen dictionaries iOS writes** (the unlock's ask was never printed). (3) The log capture
+  resolves its endpoint once (its emit was the largest single place of the render server's busiest threads), and the page cache's
+  sizes line prints KiB. Not in v276: the heat with the panel on (a touch: 1.9 s of processor time a second, backboardd 443 ms and
+  the kernel 376 ms of it), dropped frames, the globe key's lower-left key drawn half under the display's corner, the 50 ms tap
+  delay, AegirPoster's abort, Notes' exception, audio. Verified on the Mac: the kernel strings against the built kernel and the
+  parent's (138 carried, 1 new), the host tests of the sampler (4191 bytes), the log capture (7504), the page cache (three builds),
+  the loader test, the flash script in its 16 stand-in situations. Nothing of v276 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
