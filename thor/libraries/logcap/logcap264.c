@@ -279,7 +279,17 @@ emit(const char *prefix, size_t prefix_bytes, const char *line, size_t bytes, bo
 			close(fd);
 		}
 	} else {
-		(void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, text, used + 1);
+		/* v276: the name is turned into a MIB once; sysctlbyname looks the name up at every call */
+		static int diag_mib[CTL_MAXNAME];
+		static size_t diag_mib_len;
+		if (!diag_mib_len) {
+			size_t length = CTL_MAXNAME;
+			if (sysctlnametomib("kern.pong_diagnostic", diag_mib, &length)) {
+				return;
+			}
+			diag_mib_len = length;
+		}
+		(void)sysctl(diag_mib, (unsigned)diag_mib_len, NULL, NULL, text, used + 1);
 	}
 	__atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
 }

@@ -210,7 +210,17 @@ emit(const char *text)
 	if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= SAMPLE_LINES) {
 		return false;
 	}
-	(void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, (void *)text, length + 1);
+	/* v276: the name is turned into a MIB once; sysctlbyname looks the name up at every call */
+	static int sample_diag_mib[CTL_MAXNAME];
+	static size_t sample_diag_mib_len;
+	if (!sample_diag_mib_len) {
+		size_t size = CTL_MAXNAME;
+		if (sysctlnametomib("kern.pong_diagnostic", sample_diag_mib, &size)) {
+			return false;
+		}
+		sample_diag_mib_len = size;
+	}
+	(void)sysctl(sample_diag_mib, (unsigned)sample_diag_mib_len, NULL, NULL, (void *)text, length + 1);
 	return true;
 #endif
 }
@@ -2778,7 +2788,7 @@ static void (*view_reload_original)(id, SEL);
 static unsigned switcher_list_reports, switcher_reload_said;
 
 static void
-switcher_list_made_whole(id self)
+switcher_list_whole_body(id self)
 {
 	const bool on_switcher = key_answers(self, sel_availableInputModes);
 	if (!on_switcher && !key_answers(self, sel_inputModes)) {
@@ -2861,6 +2871,93 @@ switcher_list_made_whole(id self)
 static void (*switching_key_original)(id, SEL, id);
 static unsigned switching_key_reports;
 
+/* v276: the whole list, built from the selectable keyboards (the emoji one left out), kept while the selectable list is the
+ * same; the getter of the switcher answers with it when its own list holds fewer than two. */
+static id switcher_whole_list, switcher_whole_source;
+static unsigned switcher_answer_reports, switcher_making;
+
+static id
+switcher_list_answer(void)
+{
+	Class controllers = objc_getClass("UIKeyboardInputModeController");
+	Class arrays = objc_getClass("NSArray");
+	if (!controllers || !arrays || !class_respondsToSelector(object_getClass((id)controllers), sel_sharedInputModeController) ||
+	    !class_respondsToSelector(object_getClass((id)arrays), sel_arrayWithObjects_count)) {
+		return NULL;
+	}
+	const id controller = ((id (*)(id, SEL))objc_msgSend)((id)controllers, sel_sharedInputModeController);
+	const id selectable = key_give(controller, sel_activeUserSelectableInputModeIdentifiers);
+	if (!selectable || !key_answers(selectable, sel_count) || !key_answers(selectable, sel_objectAtIndex)) {
+		return NULL;
+	}
+	if (switcher_whole_list && selectable == switcher_whole_source) {
+		return switcher_whole_list;         /* the same selectable keyboards as when it was made */
+	}
+	id all[8];
+	unsigned count = 0;
+	for (unsigned i = 0; i < count_of(selectable) && count < 8; ++i) {
+		const id one = object_at(selectable, i);
+		const id mode = key_answers(controller, sel_inputModeWithIdentifier) ? key_give2(controller, sel_inputModeWithIdentifier, one) : NULL;
+		if (!mode || (key_answers(mode, sel_isEmojiInputMode) && key_flag_with(mode, sel_isEmojiInputMode, NULL))) {
+			continue;                       /* the controller has no mode for it, or it is the emoji keyboard */
+		}
+		all[count++] = one;
+	}
+	if (count < 2) {
+		return NULL;
+	}
+	const id list = ((id (*)(id, SEL, id *, unsigned))objc_msgSend)((id)arrays, sel_arrayWithObjects_count, all, count);
+	if (list) {
+		if (switcher_whole_list) {
+			((void (*)(id, SEL))objc_msgSend)(switcher_whole_list, sel_registerName("release"));
+		}
+		switcher_whole_list = ((id (*)(id, SEL))objc_msgSend)(list, sel_retain);
+		switcher_whole_source = ((id (*)(id, SEL))objc_msgSend)(selectable, sel_retain);
+	}
+	return switcher_whole_list;
+}
+
+static id (*available_modes_original)(id, SEL);
+
+static id
+available_modes_hook(id self, SEL command)
+{
+	const id list = available_modes_original ? available_modes_original(self, command) : NULL;
+	if (__atomic_load_n(&switcher_making, __ATOMIC_RELAXED)) {
+		return list;                        /* the library's own making whole reads the list as it is */
+	}
+	const unsigned count = list && key_answers(list, sel_count) ? count_of(list) : 0;
+	const id whole = count >= 2 ? NULL : switcher_list_answer();
+	if (whole && switcher_answer_reports < 8) {
+		switcher_answer_reports++;
+		(void)!emit_line(SAMPLE_PREFIX "switcher: the list of a switcher of class %s held %u keyboards: it is answered with %u",
+		    class_getName(object_getClass(self)), count, count_of(whole));
+	}
+	return whole ? whole : list;
+}
+
+static void
+available_modes_install(void)
+{
+	static bool base, inline_, hud, indicator;
+	const struct { const char *name; bool *done; } classes[] = {
+		{ "UIInputSwitcher", &base }, { "UIInlineInputSwitcher", &inline_ },
+		{ "UIHUDInputSwitcher", &hud }, { "UIIndicatorInputSwitcher", &indicator },
+	};
+	for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i) {
+		if (*classes[i].done || !objc_getClass(classes[i].name)) {
+			continue;
+		}
+		IMP previous = NULL;
+		if (trace_method(classes[i].name, "availableInputModes", false, (IMP)available_modes_hook, (IMP *)&previous)) {
+			*classes[i].done = true;
+			if (!available_modes_original) {
+				available_modes_original = (id (*)(id, SEL))previous;
+			}
+		}
+	}
+}
+
 static unsigned
 switcher_list_count(id self)
 {
@@ -2868,10 +2965,19 @@ switcher_list_count(id self)
 	return key_answers(list, sel_count) ? count_of(list) : 0;
 }
 
+static SEL sel_view;
+
+static void switcher_list_made_whole(id self);      /* v276: declared here, defined after the making whole it wraps */
+
 static void
 switching_key_hook(id self, SEL command, id event)
 {
 	const unsigned before = switcher_list_count(self);
+	/* a switcher of the HUD keeps no list of its own: its view does (v275's report: 0 of its own, 0 after the write) */
+	const id view = key_answers(self, sel_view) ? key_give(self, sel_view) : NULL;
+	if (view) {
+		switcher_list_made_whole(view);
+	}
 	switcher_list_made_whole(self);
 	const unsigned after = switcher_list_count(self);
 	if (switching_key_reports < 12) {
@@ -2882,6 +2988,15 @@ switching_key_hook(id self, SEL command, id event)
 	if (switching_key_original) {
 		switching_key_original(self, command, event);
 	}
+}
+
+/* The making whole, with the getter's own answer kept out of it (it reads the list as it is). */
+static void
+switcher_list_made_whole(id self)
+{
+	__atomic_fetch_add(&switcher_making, 1U, __ATOMIC_RELAXED);
+	switcher_list_whole_body(self);
+	__atomic_fetch_sub(&switcher_making, 1U, __ATOMIC_RELAXED);
 }
 
 static void
@@ -2944,7 +3059,9 @@ switcher_install(const char *name)
 	sel_arrayByAddingObjectsFromArray = sel_registerName("arrayByAddingObjectsFromArray:");
 	sel_arrayWithObjects_count = sel_registerName("arrayWithObjects:count:");
 	const unsigned again = switcher_tries++;
+	sel_view = sel_registerName("view");
 	switching_key_install();   /* v275 */
+	available_modes_install(); /* v276 */
 	if (again == 0) {
 		(void)snprintf(process_name, sizeof process_name, "%s", name ? name : "?");
 	}
