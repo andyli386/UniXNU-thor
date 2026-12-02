@@ -245,6 +245,34 @@ int main()
     for (const auto &l : gLogs) if (l.rfind("THOR SERVE V228: uim", 0) == 0 || l.rfind("THOR SERVE V228: dms", 0) == 0) printf("  %s", l.c_str());
     expect(gLogs.size() > 0 && gLogs[gLogs.size() - 1].find("present=1 absent=0") != string::npos, "card states parsed: present=1 absent=0");
 
+    {
+        vector<uint8_t> two(9 + 12, 0);
+        two[8] = 2;
+        two[9] = two[15] = 2;
+        two[13] = 3;  // card 1: no ATR
+        two[19] = 1;  // card 2: power down
+        auto readSlots = [&](uint32_t peer, const vector<uint8_t> &body) {
+            deliver(packet(1, 0, peer, 1, kUimPort, qmi(2, 17, 0x2f, body)));
+        };
+        const auto slotLines = [&] {
+            unsigned n = 0;
+            for (const auto &line : gLogs) if (line.rfind("THOR UIM V282:", 0) == 0) ++n;
+            return n;
+        };
+        const unsigned before = slotLines();
+        readSlots(0x40, tlv(2, u32(0)) + tlv(0x10, two));
+        expect(slotLines() == before + 2, "report both slots on a valid reply");
+        expect(gLogs[gLogs.size()-3].find("slot=1 state=2 card_error=3") != string::npos &&
+               gLogs[gLogs.size()-2].find("slot=2 state=2 card_error=1") != string::npos,
+               "preserve the independent card errors");
+        readSlots(0x39, tlv(2, u32(0)) + tlv(0x10, two));
+        readSlots(0x40, tlv(2, u32(0x340001)) + tlv(0x10, two));
+        readSlots(0x40, tlv(2, u32(0)) + tlv(0x10, two) + vector<uint8_t>{1});
+        two.pop_back();
+        readSlots(0x40, tlv(2, u32(0)) + tlv(0x10, two));
+        expect(slotLines() == before + 2, "ignore stale peers, errors and malformed slot replies");
+    }
+
     printf("[7] malformed input\n");
     const unsigned long requests = gReqs, locators = gPdmRequests;
     receive(nullptr, &chan, nullptr, 0);
