@@ -220,11 +220,26 @@ run c1 "block 512: the block is not above 512" "hundred and twenty-ninth block o
 
 # a write under the firmware's directories is "not found" again (error 1)
 undo fw '
-old = """        tftpRefuse(t, t.write ? 2 : 1, t.write ?"""
+old = """        tftpRefuse(t, 2, "a write under the directories of the firmware, which are not written");"""
 assert s.count(old) == 1
-s = s.replace(old, """        tftpRefuse(t, 1, t.write ?""")
+s = s.replace(old, """        tftpRefuse(t, 1, "a write under the directories of the firmware, which are not written");""")
 '
 run fw "a write under the firmware"
+
+# v279  the firmware volume: its path mapping, and the load of the file
+undo volume-path '
+old = """    t.firmware = kind == 2;"""
+assert s.count(old) == 1
+s = s.replace(old, """    t.firmware = false;""")
+'
+run volume-path "a file of the firmware volume is answered" "not in the volume is refused"
+
+undo volume-load '
+old = """    const int error = thor_modem_file_load(name, data, kTftpFirmwareMost, &bytes);"""
+assert s.count(old) == 1, s.count(old)
+s = s.replace(old, """    const int error = -1; (void)thor_modem_file_load;""")
+'
+run volume-load "a file of the firmware volume is answered" "its first block comes from the storage driver"
 
 # the data of a read is taken from the first byte, not from the fifth (the seek is not kept)
 undo seek '
