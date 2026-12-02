@@ -962,6 +962,16 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   serve host test (231 checks), the other host tests unchanged, the loader test, the flash script in its 16 stand-in situations.
   Nothing of v279 has run on the phone.
 
+- v280 (`images/v280-unified/`, sha256 `76e3c8e1…`, kernel UUID `40A5576C…`, checkpoint `thor-v280`, tree `48691ab7`): **the store's directory
+  names.** On v277 and v279 the modem wrote /readwrite/ota_firewall/ruleset right after its check file and the store (flat names)
+  refused it (error 2); after that it read the so file, wrote mcfg.tmp and asked no more, and DMS stayed at error 52. From v280 the
+  store keeps the directories the modem writes as one key (empty segments and '.'/'..' still refused), as tqftpserv's files under
+  the modem's /readwrite follow the paths it gives. No kernel edit. The host test checks the path function (234 checks). Carried
+  from v279: the firmware volume served whole. Not in v280: whether the modem goes on to image/modem_pr/mcfg/... once its ruleset
+  is taken and whether DMS leaves 52; the heat, the frames, the globe key, the 50 ms delay. Verified on the Mac: the strings (144
+  carried, 0 new), the serve host test (234 checks), the other host tests, the loader test, the flash script in its 16 stand-in
+  situations. Nothing of v280 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
