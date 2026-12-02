@@ -893,12 +893,29 @@ stay in bundles under `archive/git-history-20261128/` of the project directory; 
   `thor/tests/cachelanes`, the OS patch seen as already new on a clone of the window as v273 left it, the loader test, the
   flash script in its stand-in situations. Nothing of v274 has run on the phone.
 
+- v275 (`images/v275-unified/`, sha256 `1ed8272b…`, kernel UUID `AA01D779…`, checkpoint `thor-v275`, tree `94c78b3f`): **what v274's first
+  session on the phone showed.** v274 was flashed on 2026-12-02 at 14:30 and held: the slow loop paused MessagesBlastDoorService
+  after eight ends at once (four pauses of ten minutes), no GPU mount failed, the page cache went on reporting. (1) **The live
+  wallpaper rests:** on the lock screen it ran at ten frames a second for 27 untouched minutes (v273's second session; the
+  system used a third of a second of processor time a second for it). The kernel says how long nobody has touched the panel
+  (`kern.thor_touch_idle_ms`), and a thread of the poster extension holds the display link at 2 frames a second after 15 s, at
+  10 again at the first touch. (2) **The globe's switch itself is wrapped:** on v274 a tap on the globe in Settings reached the
+  star and 0.8 s later the keyboard took the emoji keyplane; the list is made whole at the moment UIKit counts it, in the
+  keyboard's process and in the applications, and the class and counts are said. (3) **The brightness after the panel's
+  light is said:** on the wake at 1612.8 s the level was sent 16 ms before the panel was lit and the screen came up dark until
+  the slider was moved; the service now says its first sixteen sends and the resend the light asks for, so the next log tells
+  whether those sends fail. Not in v275: the heat with the panel on (the GPU at 900 MHz, the governor, the cost of a frame: 2.0
+  to 3.6 s of processor time a second during a touch), dropped frames, the 50 ms tap delay, AegirPoster's abort itself, Notes'
+  exception, audio. Verified on the Mac: the kernel strings against the built kernel and the parent's (135 carried, 3 new),
+  the checks of `package.py` (five libraries; the sampler's 4191 bytes), the sampler's host test, the loader test, the flash
+  script in its stand-in situations. Nothing of v275 has run on the phone.
+
 **Reading a sampled frame:** `Image+0x<place>` of a PONG SAMPLE line is the place in the cached image; with the method
 index of the cache on this Mac it becomes `-[Class selector] (+0xoff)`, or a function without a method, found by the
 terminators before it. A thread seen for the first time has used nothing since the last look (v256), so the first
 sample of a process says less than the later ones: read those for a rate. The places of a thread are those of the
 second before the line that heads them; the places are tallied over sixteen looks at chance instants. The frames of an abort (`Pong Sample:
-v274: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
+v275: abort: …`) are places in images too, without symbols: name them with the same method index, and the place of
 a symbol of a library outside the shared cache with its binary on this Mac.
 
 ## Not here yet
