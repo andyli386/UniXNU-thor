@@ -89,9 +89,27 @@ test "$(grep '^Pong Sample: v263:   thread 1: id [0-9]* ' "$fixed" | awk '{ spli
 test "$(grep '^Pong Sample: v263:   thread 1: id .*; ' "$fixed" | awk '$0 !~ /: ([1-9]|1[0-6])x hostsample\+0x[0-9a-f]*!pong_burn_leaf\+0x[0-9a-f]* <- hostsample\+0x[0-9a-f]*!burner\+0x[0-9a-f]* <- libsystem_pthread\.dylib\+0x[0-9a-f]*!_pthread_start\+0x[0-9a-f]* <- libsystem_pthread\.dylib\+0x[0-9a-f]*!thread_start\+0x[0-9a-f]*; ([1-9]|1[0-6])x / { bad++ } END { print bad + 0 }')" = 0
 stack='^Pong Sample: v263:   thread 1: stack of the first place: hostsample\+0x[0-9a-f]*!pong_burn_leaf\+0x[0-9a-f]* hostsample\+0x[0-9a-f]*!burner\+0x[0-9a-f]* libsystem_pthread\.dylib\+0x[0-9a-f]*!_pthread_start\+0x[0-9a-f]* libsystem_pthread\.dylib\+0x[0-9a-f]*!thread_start\+0x[0-9a-f]*$'
 test "$(grep -Ec "$stack" "$fixed")" = "$threads"
-# one line a thread with looks, one for its stack: nothing else of a thread; a sample for each second with threads
-# (the first busy second of a process has no watch: nothing is looked at before it)
-test "$(grep -c '^Pong Sample: v263:   thread ' "$fixed")" = $((threads * 2))
+# A sampling window may also include a helper such as pong.poster. Each reported
+# slot must have exactly one summary and its matching stack in the same window.
+awk '
+  /^Pong Sample: v263: t=[0-9]+ms:/ {
+    if (pending) exit 1
+    window++; lastSlot = 0
+  }
+  /^Pong Sample: v263:   thread / {
+    if (!window || $5 !~ /^[1-4]:$/) exit 1
+    slot = $5 + 0
+    if ($6 == "id" && $7 ~ /^[0-9]+$/ && !pending && slot > lastSlot) {
+      pending = slot
+    } else if ($6 == "stack" && $7 == "of" && $8 == "the" && $9 == "first" &&
+               $10 == "place:" && NF > 10 && pending == slot) {
+      lastSlot = slot; pending = 0; pairs++
+    } else {
+      exit 1
+    }
+  }
+  END { if (pending || !pairs) exit 1 }
+' "$fixed"
 test "$(grep -c '^Pong Sample: v263: t=[0-9]*ms: ' "$fixed")" = "$threads"
 # the library's own thread is never one of the threads looked at: a thread that suspends itself stays suspended
 test "$(grep '^Pong Sample: v263:   thread ' "$fixed" | awk '/!(sampler|look|watch|tick|emit|emit_line|report_thread)\+0x/ { bad++ } END { print bad + 0 }')" = 0
