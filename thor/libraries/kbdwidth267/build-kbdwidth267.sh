@@ -12,7 +12,7 @@ tmp="$(mktemp -d .link.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -Os -dynamiclib -Wall -Wextra -Werror \
   -Wl,-no_fixup_chains -install_name /pong/$name \
-  kbdwidth267.c -lobjc -framework CoreFoundation -o "$tmp/$name"
+  -fno-autolink kbdwidth267.c dock.m -lobjc -framework CoreFoundation -o "$tmp/$name"
 codesign --force --sign - --pagesize 4096 "$tmp/$name"
 codesign --verify --strict "$tmp/$name"
 test "$(xcrun lipo -archs "$tmp/$name")" = arm64

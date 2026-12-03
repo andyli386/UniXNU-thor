@@ -3,6 +3,11 @@
 #include <cstdio>
 
 int main() {
+    assert(thorFadeLevel(4, 856, 0, 185000000) == 4);
+    assert(thorFadeLevel(4, 856, 92500000, 185000000) == 430);
+    assert(thorFadeLevel(4, 856, 185000000, 185000000) == 856);
+    assert(thorFadeLevel(856, 4, 92500000, 185000000) == 430);
+    assert(thorFadeLevel(4, 856, 0, 0) == 856);
     ThorWakeDimming dim;
     assert(dim.awake && !dim.awaitingLevel && !dim.due(1000));
     dim.power(false);

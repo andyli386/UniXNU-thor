@@ -87,6 +87,15 @@ emit_line(const char *format, ...)
 #endif
 }
 
+extern void thor_install_keyboard_dock(void);
+void thor_dock_report(const char *name, const char *image, CGRect from, CGRect to, BOOL placed)
+{
+	const char *kind = placed ? "dock v283: placed" : "dock v283: observed";
+	(void)!emit_line(KEYBOARD_PREFIX "%s id=%.72s image=%.72s frame=%.1f,%.1f %.1fx%.1f %s=%.1f,%.1f %.1fx%.1f",
+	    kind, name, image, from.origin.x, from.origin.y, from.size.width, from.size.height,
+	    placed ? "new" : "visible", to.origin.x, to.origin.y, to.size.width, to.size.height);
+}
+
 /* Whether the object says it answers a getter: nothing is sent to an object that does not. */
 static bool
 answers(id object, SEL getter)
@@ -478,6 +487,7 @@ keyboard_width_load(void)
 	sel_isSplit = sel_registerName("isSplit");
 	sel_identifier = sel_registerName("identifier");
 	sel_UTF8String = sel_registerName("UTF8String");
+	thor_install_keyboard_dock();
 	const Class cls = objc_getClass("UIKeyboardLayoutStar");
 	Method method = cls ? class_getClassMethod(cls, sel_registerName("keyboardSizeForInputMode:screenTraits:keyboardType:")) : NULL;
 	if (!method) {

@@ -1310,3 +1310,17 @@ completion = ["Host build passed. Five packaged library test suites passed, 237 
 limits = ["The handset still flickers at wake and unlock, misses frame deadlines, feels warm and has an unusable globe key. Both SIM slots remain in fault. No synchronized temperature trace, sensor delivery, microphone PCM or call result."]
 next_action = ["Preserve the current wake brightness fade in a static-wallpaper comparison. Trace Mercury backlog, desktop frame submissions and IOSurface writer waits. Identify the clipped keyboard button and its effective hit region in window coordinates."]
 evidence = [{kind = "source", reported_kind = "host-build", reference = "thor/versions/v282.json", result = "Kernel and unified image digests."}, {kind = "source", reported_kind = "host-build", reference = "checkpoints/thor-v282/records/README.md", result = "Changes, host results and the handset observations still needed."}, {kind = "source", reported_kind = "device", reference = "checkpoints/thor-v282/records/handset-20261203.md", result = "Two successful dimming sequences, 28 interactive timing windows, 17 paired zero-sized dock button samples and the user observations."}]
+
+[[area]]
+id = "thor-v283"
+status = "implemented"
+components = ["PongPlatform24"]
+paths = ["thor/versions/v283.json", "checkpoints/thor-v283/records/README.md", "patches/xnu-ipados18/checkpoints/thor-v283/manifest.json", "thor/libraries/kbdwidth267/dock.m", "thor/libraries/sample263/sample263.c"]
+inputs = ["v282 handset log", "v282 unified image", "22H374 native dock controls"]
+configuration = ["120 Hz panel", "600 ms Mercury unlock window", "250 ms desktop writer pressure lookback"]
+procedure = ["Replay the recorded kernel sources, rebuild and sign the runtime libraries, run the host tests, verify the loader on a cloned OS volume, and boot the checked image into RAM."]
+findings = ["Two v282 wake fades were discarded. Desktop writer waits exceeded budget on 469 of 937 interactive frames. The two dock buttons were collapsed in 17 paired observations."]
+completion = ["Five packaged library suites and 237 modem regression checks passed. The bootloader acknowledged a temporary boot."]
+limits = ["Optical brightness, measured phone temperature, visible presentation cadence, actual keyboard switching and SIM registration require handset confirmation."]
+next_action = ["Align the current wake brightness, writer pressure and dock geometry with a handset trial."]
+evidence = [{kind = "source", reported_kind = "host-build", reference = "checkpoints/thor-v283/records/README.md", result = "Kernel and image checksums, test coverage and temporary boot receipt."}]

@@ -10,10 +10,14 @@ trap 'echo "host test of the keyboard'"'"'s width: the check that failed (line $
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-xcrun clang -dynamiclib -Os -Wall -Wextra -Werror -DPONG_KBDWIDTH_HOSTTEST "$here/../kbdwidth267.c" -lobjc -framework CoreFoundation -o "$work/libpong-keyboard.dylib"
+xcrun clang -dynamiclib -Os -Wall -Wextra -Werror -DPONG_KBDWIDTH_HOSTTEST -fno-autolink "$here/../kbdwidth267.c" "$here/../dock.m" -lobjc -framework CoreFoundation -o "$work/libpong-keyboard.dylib"
 xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/main.m" -o "$work/hostkeyboard"
 xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/noprobe.m" -o "$work/noprobe"
 xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/lists.m" -o "$work/lists"
+xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/dock.m" -o "$work/dock"
+DYLD_INSERT_LIBRARIES="$work/libpong-keyboard.dylib" "$work/dock" >"$work/dock.out" 2>"$work/dock.err"
+grep -F 'PASS: both edges' "$work/dock.out"
+test "$(grep -c 'dock v283: placed' "$work/dock.err")" = 2
 status=0
 DYLD_INSERT_LIBRARIES="$work/libpong-keyboard.dylib" "$work/hostkeyboard" >"$work/out" 2>"$work/err" || status=$?
 test "$status" = 0

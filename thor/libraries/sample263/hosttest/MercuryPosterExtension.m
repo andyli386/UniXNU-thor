@@ -71,7 +71,12 @@ main(void)
 		sleep(3);
 		print_range("6 three seconds after a touch");
 		set_range(80, 120, 120, "7 unlock animation");
-		sleep(3);
+		void (*pressure)(uint32_t) = dlsym(RTLD_DEFAULT, "pong_sample_host_writer_pressure");
+		if (!pressure) return 3;
+		pressure(1);
+		for (unsigned i = 0; i < 40 && poster_link.preferredFrameRateRange.maximum == 30; ++i) usleep(10000);
+		print_range("7b writer over budget");
+		usleep(650000);
 		print_range("8 after the unlock animation");
 	}
 	return 0;

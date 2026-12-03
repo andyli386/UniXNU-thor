@@ -2559,6 +2559,9 @@ static unsigned wallpaper_tries;
 static id wallpaper_link;                  /* the link the hook saw last, retained: the thread speaks to it */
 static SEL wallpaper_rate_command, wallpaper_sel_retain, wallpaper_sel_release;
 static pthread_mutex_t wallpaper_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wallpaper_changed = PTHREAD_COND_INITIALIZER;
+static float wallpaper_burst_hz;
+static unsigned wallpaper_burst_reports;
 static bool wallpaper_resting;
 static uint64_t wallpaper_transition_until; /* monotonic ms, zero outside a burst */
 static uint64_t wallpaper_last_transition;
@@ -2569,6 +2572,25 @@ static uint32_t host_no_touch_answer(void) { return 0; }   /* until the test's p
 /* The test's program gives its answer (on the phone the kernel's number) through this, which the phone's library has not. */
 void pong_sample_host_touch_idle_answer(uint32_t (*answer)(void)) { wallpaper_touch_idle_ms = answer; }
 #endif
+
+#ifdef PONG_SAMPLE_HOSTTEST
+static uint32_t wallpaper_test_pressure;
+void pong_sample_host_writer_pressure(uint32_t value) {
+	__atomic_store_n(&wallpaper_test_pressure, value, __ATOMIC_RELAXED);
+}
+#endif
+static bool
+wallpaper_writer_pressure(void)
+{
+#ifdef PONG_SAMPLE_HOSTTEST
+	return __atomic_load_n(&wallpaper_test_pressure, __ATOMIC_RELAXED) != 0;
+#else
+	uint32_t value = 0;
+	size_t size = sizeof value;
+	return sysctlbyname("kern.thor_writer_pressure", &value, &size, NULL, 0) == 0 &&
+	    size == sizeof value && value != 0;
+#endif
+}
 
 /* The kernel's number; UINT32_MAX when it does not answer. */
 #ifndef PONG_SAMPLE_HOSTTEST
@@ -2602,7 +2624,18 @@ wallpaper_rest(void *argument)
 {
 	(void)argument;
 	for (;;) {
-		sleep(1);
+		pthread_mutex_lock(&wallpaper_lock);
+		const uint64_t start = now_ms();
+		uint64_t wait_ms = 1000;
+		if (wallpaper_transition_until) {
+			wait_ms = wallpaper_transition_until > start ? wallpaper_transition_until - start : 0;
+			if (wallpaper_burst_hz > 15 && wait_ms > 120) wait_ms = 120;
+		}
+		if (wait_ms) {
+			struct timespec delay = {(time_t)(wait_ms / 1000), (long)(wait_ms % 1000) * 1000000L};
+			pthread_cond_timedwait_relative_np(&wallpaper_changed, &wallpaper_lock, &delay);
+		}
+		pthread_mutex_unlock(&wallpaper_lock);
 		if (!wallpaper_touch_idle_ms) {
 			return NULL;
 		}
@@ -2615,17 +2648,20 @@ wallpaper_rest(void *argument)
 		pthread_mutex_lock(&wallpaper_lock);
 		const bool rest = idle >= SAMPLE_WALLPAPER_REST_AFTER_S * 1000u;
 		const bool expired = wallpaper_transition_until && now_ms() >= wallpaper_transition_until;
-		if (!wallpaper_link || (rest == wallpaper_resting && !expired)) {
+		const bool congested = !rest && !expired && wallpaper_transition_until &&
+		    wallpaper_burst_hz > 15 && wallpaper_writer_pressure();
+		if (!wallpaper_link || (rest == wallpaper_resting && !expired && !congested)) {
 			pthread_mutex_unlock(&wallpaper_lock);
 			continue;
 		}
 		wallpaper_resting = rest;
-		wallpaper_transition_until = 0;
+		if (congested) wallpaper_burst_hz = 15;
+		else wallpaper_transition_until = 0;
 		id link = ((id (*)(id, SEL))objc_msgSend)(wallpaper_link, wallpaper_sel_retain);
 		SEL command = wallpaper_rate_command;
 		pthread_mutex_unlock(&wallpaper_lock);
-		wallpaper_hold(link, command, rest ? SAMPLE_WALLPAPER_REST_HZ : SAMPLE_WALLPAPER_HZ,
-		    rest ? "nobody has touched the phone" : expired ? "the transition ended" : "a touch came", idle);
+		wallpaper_hold(link, command, rest ? SAMPLE_WALLPAPER_REST_HZ : congested ? 15.0f : SAMPLE_WALLPAPER_HZ,
+		    congested ? "the display writer missed its budget" : rest ? "nobody has touched the phone" : expired ? "the transition ended" : "a touch came", idle);
 		((void (*)(id, SEL))objc_msgSend)(link, wallpaper_sel_release);
 	}
 }
@@ -2670,9 +2706,14 @@ wallpaper_rate_hook(id self, SEL command, float minimum, float maximum, float pr
 		wallpaper_resting = false;
 		wallpaper_last_transition = now;
 		wallpaper_transition_until = now + 600;
+		wallpaper_burst_hz = wallpaper_writer_pressure() ? 15 : 30;
+		pthread_cond_signal(&wallpaper_changed);
+		if (wallpaper_burst_reports++ < 8)
+			(void)!emit_line(SAMPLE_PREFIX "wallpaper v283: unlock ceiling=%.0f Hz for up to 600 ms; writer feedback active",
+			    (double)wallpaper_burst_hz);
 	}
 	const float ceiling = wallpaper_resting ? SAMPLE_WALLPAPER_REST_HZ :
-	    now < wallpaper_transition_until ? 30.0f : SAMPLE_WALLPAPER_HZ;
+	    now < wallpaper_transition_until ? wallpaper_burst_hz : SAMPLE_WALLPAPER_HZ;
 	id old = NULL;
 	if (self != wallpaper_link) {
 		SEL retain = sel_registerName("retain");
