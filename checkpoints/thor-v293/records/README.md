@@ -16,3 +16,9 @@ Mac mini 的 work/v292-bringup/capture-20261203-205802 收到了与 v292 内核�
 变更文件位于 thor/libraries/settings/base 下的 locked_plan_queries.h 和 sim_status.m。hosttest/locked_plan.m 用模拟缓存验证一个主线程和四个工作线程的锁卡请求、PUK、第二张卡可用、解锁、无效状态及继承方法的作用范围。22H374 方法签名是无参数、返回 void，安装时再次检查运行时类型。未操作 SIM PIN 或 PUK。
 
 350 项蜂窝回归及 9 项启动列表回归通过。新设置组件为 128544 字节。此版本内核源码与 v292 的检查点相同，构建中嵌入新组件。合成回归无法证明真机页面可操作或已经入网。
+
+## 构建结果
+
+2026-12-03T21:18:17+08:00 完成发布检查。5 组发布回归通过，加载器在候选镜像和已安装 v287 的系统卷副本上均核对了 147 个块，待写数量均为 0。
+
+Mac mini 镜像 images/v293-unified/boot-thor-unixnu-v293-unified.img，大小 96591872 字节，SHA-256 为 7862a073dec09763e71dbcbe93f1c127a1a4cd807bbdf119e1ce2b463b9a0537。内核 UUID 为 03C737D9-D3EC-331A-A53B-7EDAF4882711。Mac mini 的 fastboot 和 ADB 均未枚举到手机，未启动 v293，蜂窝页面待真机复测。
