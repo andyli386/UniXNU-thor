@@ -1,0 +1,34 @@
+--- a/build-settings-trace.sh
++++ b/build-settings-trace.sh
+@@ -7,7 +7,7 @@
+ trap 'rm -rf "$tmp"' EXIT
+ xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -Os -dynamiclib -Wall -Wextra -Werror \
+   -Wl,-no_fixup_chains -install_name /pong/libpong-settings-v185.dylib \
+-  -lobjc -framework UIKit -framework Foundation -fblocks settings_trace18.c navigation_completion185.m general_prefetch223.m window_cpu223.m tap_pc225.c return225.c about237.c -o "$tmp/libpong-settings-v185.dylib"
++  -Wl,-x -Oz -lobjc -framework UIKit -framework Foundation -fblocks settings_trace18.c navigation_completion185.m general_prefetch223.m window_cpu223.m tap_pc225.c return225.c about237.c sim_status.m -o "$tmp/libpong-settings-v185.dylib"
+ codesign --force --sign - --pagesize 4096 "$tmp/libpong-settings-v185.dylib"
+ codesign --verify --strict "$tmp/libpong-settings-v185.dylib"
+ xcrun dyld_info -validate_only "$tmp/libpong-settings-v185.dylib"
+--- a/settings_trace18.c
++++ b/settings_trace18.c
+@@ -379,8 +379,12 @@
+     ((void (*)(id, SEL, BOOL))original)(self, selector, animated); end_span(span); \
+ }
+ 
++extern void thorInstallSIMStatus(void);
++extern void thorSIMDidNavigate(void);
++
+ static void observe_push(id self, SEL selector, id controller, BOOL animated)
+ {
++    thorSIMDidNavigate();
+     if(pthread_main_np()){return225_invalidate_edge();return225_enable();}
+     struct trace_span *span = begin_span(self, NAV_PUSH, controller);
+     IMP original = atomic_load_explicit(&originals[NAV_PUSH], memory_order_acquire);
+@@ -571,6 +575,7 @@
+     settings_pc225_init(main_thread,trace_queue,report);
+     return225_init(main_thread);
+     about237_start(main_thread, trace_queue, report);
++    thorInstallSIMStatus();
+     dispatch_async_f(trace_queue, NULL, started_report);
+     _dyld_register_func_for_add_image(image_added);
+ }

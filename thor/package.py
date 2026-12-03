@@ -128,6 +128,10 @@ def inputs(version, work, place=0):
     tree = image.parse_adt(old[ADT_MEMBER])
     assert bytes(image.emit(tree, '/')) == old[ADT_MEMBER]
     assert ('/wlan' in tree) == version['wlan'], 'the wlan node decides whether wifid is started'
+    # Both CommCenter jobs have the same label and executable. On this restore
+    # launchd selects the cellular job by the presence of the baseband DT node.
+    if version.get('publish_baseband_node') and '/baseband' not in tree:
+        tree['/baseband'] = {'name': b'baseband\0'}
     for name, value in version['chosen'].items():
         assert name not in tree['/chosen'] or tree['/chosen'][name] != value.to_bytes(4, 'little'), name
         tree['/chosen'][name] = value.to_bytes(4, 'little')
@@ -303,6 +307,11 @@ def verify(version, work, path, expected):
     assert payload.count(console) == 1 and current['diagnostic_stage_path'].encode() + b'\0' in payload
     tree = image.parse_adt(data[ADT_MEMBER])
     assert ('/wlan' in tree) == version['wlan']
+    if version.get('publish_baseband_node'):
+        assert tree['/baseband']['name'] == b'baseband\0'
+        parent_tree = image.parse_adt(old[ADT_MEMBER])
+        assert tree['/']['compatible'] == parent_tree['/']['compatible']
+        assert tree['/']['model'] == parent_tree['/']['model']
     for name, value in version['chosen'].items():
         assert tree['/chosen'][name] == value.to_bytes(4, 'little')
     for name in version.get('chosen_removed', []):

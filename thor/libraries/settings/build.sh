@@ -8,7 +8,7 @@ name=libpong-settings-v185.dylib
 tmp="$(mktemp -d .settings.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 cp -R base "$tmp/source"
-for patch in settings.patch about237.patch about238.patch; do
+for patch in settings.patch about237.patch about238.patch sim288.patch; do
   patch --batch --fuzz=0 -s -p1 -d "$tmp/source" -i "$here/$patch"
 done
 /bin/bash "$tmp/source/build-settings-trace.sh" >/dev/null

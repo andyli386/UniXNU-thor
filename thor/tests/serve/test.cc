@@ -273,6 +273,32 @@ int main()
         expect(slotLines() == before + 2, "ignore stale peers, errors and malformed slot replies");
     }
 
+    {
+        // An ISIM preceding the provisioned USIM has an unrelated PIN2.
+        vector<uint8_t> payload{1,0,255,255,255,255,255,255,1, 1,4,0,6,0,2};
+        const vector<uint8_t> isim{5,7,0,0,0,0,0, 0,3,3,10,4,0,4};
+        const vector<uint8_t> usim{2,2,0,0,0,0,2,0xab,0xcd, 0,1,3,10,4,0,4};
+        payload = payload + isim + usim;
+        ThorUimStatus::Query result{};
+        const auto parse = [&]() { return ThorUimStatus::cards(payload.data(), unsigned(payload.size()), result); };
+        expect(parse() && result.slot[0].appIndex == 1 && result.slot[0].session == 0 &&
+               string(ThorUimStatus::lockName(result.slot[0])) == "pin-required" &&
+               result.slot[0].pinRetries == 3 && result.slot[0].pukRetries == 10,
+               "PIN1 uses the selected USIM, skipping a variable AID and PIN2");
+        payload[15 + isim.size() + 9] = 1;
+        expect(parse() && result.slot[0].universal == 1 && result.slot[0].pinRetries == 0 &&
+               result.slot[0].pukRetries == 6 && string(ThorUimStatus::lockName(result.slot[0])) == "puk-required",
+               "UPIN replacement takes its state and retry counts from the card");
+        payload[0] = payload[1] = 255;
+        payload[15] = 1;
+        expect(parse() && result.slot[0].appIndex == 255, "two unprovisioned candidates are ambiguous");
+        payload[4] = 1; payload[5] = 0;
+        expect(parse() && result.slot[0].session == 2, "secondary GW provisioning");
+        for (unsigned cut = 0; cut < payload.size(); ++cut)
+            expect(!ThorUimStatus::cards(payload.data(), cut, result) && result.slot[0].session == 2,
+                   "truncation cannot publish partial state");
+    }
+
     printf("[7] malformed input\n");
     const unsigned long requests = gReqs, locators = gPdmRequests;
     receive(nullptr, &chan, nullptr, 0);
@@ -1091,6 +1117,24 @@ int main()
         gSent.clear();
     }
 
+    {
+        uimPeer(0x40);
+        vector<uint8_t> card{0,0,255,255,255,255,255,255,1, 1,0,0,0,0,1,
+                             2,2,0,0,0,0,0, 0,1,3,10,0,0,0};
+        const auto body = tlv(2,u32(0)) + tlv(0x10,card);
+        auto count = [] {
+            unsigned lines = 0;
+            for (const auto &l : gLogs) if (l.find("THOR UIM V288: slot=1 lock=pin-required") == 0) ++lines;
+            return lines;
+        };
+        gUimCardPending = true; gUimCardTxn = 91;
+        const auto before = count();
+        qmiAnswer(kUimService, kModem, 0x40, qmi(2,90,0x2f,body).data(), unsigned(body.size()+7));
+        expect(count() == before && gUimCardPending, "a delayed poll cannot restore an old SIM lock state");
+        for (unsigned i = 0; i < 2; ++i)
+            qmiAnswer(kUimService, kModem, 0x40, qmi(2,91,0x2f,body).data(), unsigned(body.size()+7));
+        expect(count() == before + 1 && !gUimCardPending, "publish a correlated PIN state exactly once");
+    }
     rfsTeardown();
     bool released = true; for (const auto &p : gParts) released &= !p.shadow && !p.open && !p.bytes;
     expect(released, "shadows released");
