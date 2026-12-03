@@ -108,7 +108,7 @@ static void placeItem(id dock, id item, BOOL right, CGRect visible, CGFloat stri
         frame.origin.y + frame.size.height <= bottom) return;
     CGFloat w = fmax(frame.size.width, 44), h = fmax(frame.size.height, 44);
     if (w > 88 || h > bottom - stripTop - 4) return;
-    CGRect target = CGRectMake(right ? rightEdge - 16 - w : left + 16, bottom - 4 - h, w, h);
+    CGRect target = CGRectMake(right ? rightEdge - 16 - w : left + 16, fmax(stripTop, bottom - 10 - h), w, h);
     [button setFrame:target];
     objc_setAssociatedObject(dock, &repairedKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // Some versions keep an independent button-local tap area after layout.

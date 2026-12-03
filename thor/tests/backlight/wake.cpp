@@ -1,8 +1,15 @@
 #include "ThorWakeDimming.h"
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 
 int main() {
+    static_assert(sizeof(kThorPanelDisplayOn) == 4 && sizeof(kThorPanelDisplayOff) == 4);
+    for (bool on : {false, true}) {
+        const uint8_t *packet = on ? kThorPanelDisplayOn : kThorPanelDisplayOff;
+        assert(packet[0] == (on ? 0x29 : 0x28));
+        assert(packet[1] == 0 && packet[2] == 0x05 && packet[3] == 0x80);
+    }
     assert(thorFadeLevel(4, 856, 0, 185000000) == 4);
     assert(thorFadeLevel(4, 856, 92500000, 185000000) == 430);
     assert(thorFadeLevel(4, 856, 185000000, 185000000) == 856);

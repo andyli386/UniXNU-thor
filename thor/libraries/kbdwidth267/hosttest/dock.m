@@ -56,11 +56,13 @@ int main(void) {
         dock.rightDockItem=right;
         [dock layoutSubviews];
         CGRect frame=left.button.frame;
-        assert(dock.layouts == 1 && frame.origin.x == 16 && frame.origin.y == 253 && frame.size.width == 44);
+        assert(dock.layouts == 1 && frame.origin.x == 16 && frame.origin.y == 247 && frame.size.width == 44);
         assert(right.button.frame.size.width == 0);
         CGPoint center=CGPointMake(38,275);
         assert([dock hitTest:center withEvent:nil] == left.button);
         assert(left.button.tapActionRegion.size.width==44);
+        assert([dock hitTest:CGPointMake(38,248) withEvent:nil] == left.button);
+        assert(![dock hitTest:CGPointMake(38,295) withEvent:nil]);
         assert(![dock hitTest:CGPointMake(38,220) withEvent:nil]);
         dock.originalHit=right.button;
         assert([dock hitTest:center withEvent:nil] == right.button);
@@ -94,7 +96,7 @@ int main(void) {
         assert(right.button.frame.size.width == 0);
         dock.visible=CGRectMake(0,0,480,294);
         [dock layoutSubviews];
-        assert(right.button.frame.origin.x == 420 && right.button.frame.origin.y == 246 && right.button.frame.size.width == 44);
+        assert(right.button.frame.origin.x == 420 && right.button.frame.origin.y == 243 && right.button.frame.size.width == 44);
         puts("PASS: both edges, native layout, healthy frame, clipped window, floating dock, hidden, disabled and non-globe controls");
     }
 }
