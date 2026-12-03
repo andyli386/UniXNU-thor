@@ -22,3 +22,9 @@ PongPower 订阅当前 DMS 服务的 Operating Mode Reporting（消息 0x0001、
 ## 回归
 
 蜂窝主机测试在 AddressSanitizer 和 UndefinedBehaviorSanitizer 下通过 350 项。新增覆盖订阅应答的事务号、错误端点、畸形字段、迟到的轮询、低功耗不强制上线、恢复在线时刷新 NAS、订阅重试上限及端点更换。设置导航标题另测空卡、第二槽锁卡、PIN 次数已知或未知、PUK、永久锁定、就绪和未选定应用；原设置看门狗主机测试也通过。
+
+## 镜像与临时启动
+
+最终镜像 images/v290-unified/boot-thor-unixnu-v290-unified.img，96,575,488 字节，SHA-256 为 a59ebf118bbc139b6bfde80f00afac63ea7c4af80bd53aa8cc43f7f13ac16153，内核 UUID 为 CB8BCB8B-9D38-374C-9264-FE4ED4F5812A。镜像校验包含 5 组发布测试和 FAT 检查。加载器对候选 v290 和已安装的 v287 各验证 147 个块已匹配，待写均为 0。
+
+12 月 3 日 19:44，产品 thor、槽位 a 通过 fastboot 校验，临时启动发送和 Booting 均返回 OKAY。19:44:15 确认设备离开 fastboot。此时尚无 v290 桌面或网络注册的真机结果。
