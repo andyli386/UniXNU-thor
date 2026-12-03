@@ -38,5 +38,20 @@ int main() {
     assert(!dim.due(3120));
     dim.power(true);
     assert(!dim.due(3120) && dim.awaitingLevel && dim.restoreAttempts == 0);
+    dim.wakeBatch(4120, true, 4285);
+    assert(!dim.due(4184));
+    dim.targetSent();
+    assert(dim.due(4185));
+    dim.wakeBatch(5120, true, 5285);
+    dim.targetSent();
+    assert(!dim.due(5119) && dim.due(5120));
+    dim.wakeBatch(6120, true, 6285);
+    assert(!dim.due(6284) && dim.due(6285));
+    dim.restored(false, 6335);
+    dim.targetSent();
+    assert(!dim.due(6334) && dim.due(6335));
+    dim.wakeBatch(7120, true, 7285);
+    dim.power(false);
+    assert(!dim.earliestRestore && !dim.due(9000));
     std::puts("PASS: initial state, wake deadline, retries, sleep cancellation and stale generations");
 }

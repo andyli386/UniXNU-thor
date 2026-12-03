@@ -9,7 +9,7 @@
 @property(nonatomic, getter=isHidden) BOOL hidden;
 @property(nonatomic, getter=isUserInteractionEnabled) BOOL userInteractionEnabled;
 @property CGFloat alpha;
-@property CGRect visible;
+@property CGRect visible, tapActionRegion;
 @end
 @implementation View
 - (instancetype)init { if ((self = [super init])) { _alpha=1; _enabled=YES; _userInteractionEnabled=YES; } return self; }
@@ -25,9 +25,12 @@
 
 @interface UIKeyboardDockView : View
 @property(nonatomic, strong) Item *leftDockItem, *rightDockItem;
-@property unsigned layouts;
+@property unsigned layouts, tapped;
+@property(nonatomic, strong) View *originalHit;
 @end
 @implementation UIKeyboardDockView
+- (id)hitTest:(CGPoint)p withEvent:(id)event { (void)p; (void)event; return self.originalHit; }
+- (void)_dockItemButtonWasTapped:(id)b withEvent:(id)e { (void)b; (void)e; ++_tapped; }
 - (void)layoutSubviews { ++_layouts; }
 @end
 
@@ -36,6 +39,7 @@ static Item *makeItem(View *parent, NSString *name, CGFloat anchor) {
     item.identifier=name;
     item.button=[View new];
     item.button.superview=parent;
+    item.button.bounds=CGRectMake(0,0,44,44);
     item.button.frame=CGRectMake(anchor,276,0,0);
     return item;
 }
@@ -54,6 +58,18 @@ int main(void) {
         CGRect frame=left.button.frame;
         assert(dock.layouts == 1 && frame.origin.x == 16 && frame.origin.y == 253 && frame.size.width == 44);
         assert(right.button.frame.size.width == 0);
+        CGPoint center=CGPointMake(38,275);
+        assert([dock hitTest:center withEvent:nil] == left.button);
+        assert(left.button.tapActionRegion.size.width==44);
+        assert(![dock hitTest:CGPointMake(38,220) withEvent:nil]);
+        dock.originalHit=right.button;
+        assert([dock hitTest:center withEvent:nil] == right.button);
+        dock.originalHit=nil;
+        left.button.enabled=NO;
+        assert(![dock hitTest:center withEvent:nil]);
+        left.button.enabled=YES;
+        [dock _dockItemButtonWasTapped:left.button withEvent:nil];
+        assert(dock.tapped==1);
         left.button.frame=CGRectMake(30,250,48,46);
         [dock layoutSubviews];
         assert(left.button.frame.origin.x == 30 && left.button.frame.size.width == 48);

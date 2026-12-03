@@ -18,6 +18,8 @@ xcrun clang -fobjc-arc -O1 -Wall -Wextra -Werror -framework Foundation "$here/do
 DYLD_INSERT_LIBRARIES="$work/libpong-keyboard.dylib" "$work/dock" >"$work/dock.out" 2>"$work/dock.err"
 grep -F 'PASS: both edges' "$work/dock.out"
 test "$(grep -c 'dock v283: placed' "$work/dock.err")" = 2
+grep -F 'dock v284: native-action' "$work/dock.err" >/dev/null
+grep -F 'dock v284: routed' "$work/dock.err" >/dev/null
 status=0
 DYLD_INSERT_LIBRARIES="$work/libpong-keyboard.dylib" "$work/hostkeyboard" >"$work/out" 2>"$work/err" || status=$?
 test "$status" = 0

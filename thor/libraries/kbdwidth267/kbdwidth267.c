@@ -88,6 +88,13 @@ emit_line(const char *format, ...)
 }
 
 extern void thor_install_keyboard_dock(void);
+void thor_globe_event(const char *phase, CGPoint point)
+{
+    static unsigned lines;
+    if (lines++ < 128)
+        (void)!emit_line(KEYBOARD_PREFIX "dock v284: %s point=%.1f,%.1f", phase, point.x, point.y);
+}
+
 void thor_dock_report(const char *name, const char *image, CGRect from, CGRect to, BOOL placed)
 {
 	const char *kind = placed ? "dock v283: placed" : "dock v283: observed";
