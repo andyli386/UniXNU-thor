@@ -82,9 +82,9 @@
       "note": "the dictation guard (v255, rebuilt for v256) in SpringBoard and in every application (the executable under /Applications or in an application's container; not after a process's twelfth start): six hooks in UIKit end the round between AssistantServices and UIKit about the dictation language that took the main thread of every application some time after the boot and of every application with the keyboard since v252 (no language code is saved in com.apple.assistant.support, so AssistantServices computed a fallback with ICU at every question and each update made it tell UIKit again that the availability had changed): the answers of UIKit to isDictationLanguageEnabled:, dictationIsAvailableForLanguage:, suggestedDictationLanguagesForDeviceLanguage (an instance method), updateEnabledDictationLanguages: (without the argument) and activeSLSDictationLanguages are given again for 30 s without asking, and tells of a changed availability follow one a second, each of them reported; the first answers are reported under PONG DICTATION lines (at most 80 a process)"
     },
     "libpong-sample-v263.dylib": {
-      "sha256": "03fd4cc917aba5a6f215ceaba5d6349c15935add16669bc7f1abf7452bf8550b",
-      "uuid": "4F381B61-187B-3C95-B18D-EEAE6594F860",
-      "bytes": 148656,
+      "sha256": "f49d8f7ebb9d4468c79ea243aa7ebda277b29ea7ee86a8b5844f640bab2ebc2d",
+      "uuid": "1F0ECBF8-C29B-3CFF-9982-35E7959C1CAF",
+      "bytes": 148624,
       "script": "prepare/sample263/build-sample263.sh",
       "variable": "THOR_SAMPLE_RUNTIME",
       "host_test": "prepare/sample263/hosttest/run.sh",

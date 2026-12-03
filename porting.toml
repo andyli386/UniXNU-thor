@@ -1366,3 +1366,17 @@ completion = ["Host regressions passed and a temporary fastboot boot was acknowl
 limits = ["On-device flicker and heat on v286 await observation; sensor events, cellular registration, two-way calls and recorded audio are unverified."]
 next_action = ["Observe power-button wake with the same wallpaper, verify globe height and language, and collect fresh v286 results."]
 evidence = [{kind = "source", reported_kind = "hardware-test", reference = "checkpoints/thor-v286/records/README.md", result = "Temporary boot receipt and host checks recorded; end-to-end UI observations pending."}]
+
+[[area]]
+id = "thor-v287"
+status = "implemented"
+components = ["PongPlatform24"]
+paths = ["thor/versions/v287.json", "checkpoints/thor-v287/records/v286-device.md", "drivers/PongPower/ThorMssServe.inc", "thor/tests/serve/test.cc", "thor/libraries/sample263/sample263.c", "thor/tests/backlight/wake.cpp"]
+inputs = ["v286 isolated kernel console and first-frame timestamps", "libqmi UIM message definitions", "thor board mixer and resource-manager settings"]
+configuration = ["Program the starting DBV before display-on", "Select the 600 ms wallpaper ceiling once per animation", "UIM card and slot events with a 30-second fallback", "Return QRTR receive credits on the original socket pair"]
+procedure = ["Check short/long DSI packets, poster transition ranges, QRTR/UIM endpoint and reply handling, then package a temporary boot image."]
+findings = ["Six v286 wakes reached first frame; two of five observed unlock bursts changed cadence halfway.", "The last available UIM sample reported both logical slots absent; the time of physical insertion was not logged."]
+completion = ["Host checks cover physical slot traversal, wrong-peer rejection, notification coalescing and subscription state."]
+limits = ["UI signal, network registration, voice and microphone PCM require separate device evidence.", "Recovery battery temperature is a post-exit measurement."]
+next_action = ["Collect a matched v287 boot for wake order, modem operating mode, physical card mapping and NAS registration."]
+evidence = [{kind = "source", reported_kind = "hardware-test", reference = "checkpoints/thor-v287/records/v286-device.md", result = "Original v286 observation and confined log window, separate from v287 changes."}]

@@ -355,6 +355,49 @@ int main()
         expect(dms() == 1, "a minute after that read it is read again");
         gSent.clear(); keep(86000);
         expect(dms() == 0, "and not before the next minute");
+        const vector<uint8_t> physical = {2, 2,0,0,0, 1,0,0,0, 1,2, 0x42,0x76, 1,0,0,0, 0,0,0,0, 0,0};
+        ThorUimStatus::PhysicalSlots parsed{};
+        expect(ThorUimStatus::physical(physical.data(), unsigned(physical.size()), parsed) && parsed.count == 2 &&
+               parsed.slot[0].logical == 1 && parsed.slot[1].card == 1, "physical slot stride skips the variable card identifier");
+        for (unsigned n = 0; n < physical.size(); ++n) {
+            parsed.count = 99;
+            expect(!ThorUimStatus::physical(physical.data(), n, parsed) && parsed.count == 99, "truncated slot list has no partial result");
+        }
+        auto credit = packet(1, kModem, 0x40, kApps, kUimPort, qmi(2, 19, 0x2f, tlv(2,u32(0))));
+        credit[16] = 1;
+        gSent.clear();
+        chan.up = 0;
+        receive(nullptr, &chan, credit.data(), uint32_t(credit.size()));
+        receive(nullptr, &chan, credit.data(), uint32_t(credit.size()));
+        flush();
+        expect(gSent.empty(), "confirmation survives a temporarily unavailable transport");
+        chan.up = 1;
+        flush(); flush();
+        const auto ack = only();
+        expect(gSent.size() == 1 && ack.type == 7 && ack.srcPort == kUimPort && ack.dstPort == 0x40 &&
+               ack.srcNode == kApps && ack.dstNode == kModem && ack.body.size() == 20 &&
+               rd32(ack.body.data()) == 7 && rd32(ack.body.data()+4) == kApps &&
+               rd32(ack.body.data()+8) == kUimPort, "confirmed data returns one QRTR RESUME_TX to the originating socket");
+        gSent.clear(); credit[16] = 0; deliver(credit); flush();
+        expect(gSent.empty(), "ordinary QMI data sends no transport confirmation");
+        credit[16] = 1; credit[20] = 128; deliver(credit); flush();
+        expect(gSent.empty(), "no confirmation for a truncated QRTR frame");
+        auto changed = qmi(4, 0, 0x48, tlv(0x10, physical));
+        deliver(packet(1, 0, 0x41, 1, kUimPort, changed));
+        expect(!gUimRefresh, "ignore another service's indication");
+        deliver(packet(1, 0, 0x40, 1, kUimPort, changed));
+        expect(gUimRefresh, "a validated slot indication schedules a fresh read");
+        gSent.clear(); keep(86500);
+        expect(!gUimRefresh && gUimSlotPending && gNextCard == 116500, "refresh now and poll in thirty seconds");
+        const auto before = gSent.size();
+        deliver(packet(1, 0, 0x40, 1, kUimPort, changed)); keep(86600);
+        expect(gSent.size() == before && gUimRefresh, "coalesce repeated notifications");
+        deliver(packet(1, 0, 0x40, 1, kUimPort, qmi(2, gUimSlotTxn, 0x47, tlv(2, u32(0)) + tlv(0x10, physical))));
+        expect(lines("THOR UIM V287: physical=") == 2 && !gUimSlotPending, "publish both physical mappings from the matching transaction");
+        deliver(packet(1, 0, 0x40, 1, kUimPort, qmi(2, gUimRegisterTxn, 0x2e, tlv(2, u32(0)) + tlv(0x10, u32(0x11)))));
+        expect(gUimEvents == 0x11 && !gUimRegisterPending, "registration records the modem's returned event mask");
+        deliver(packet(1, 0, 0x21, 1, kDmsPort, qmi(2, 2, 0x2d, tlv(2, u32(0)) + tlv(1, vector<uint8_t>{3}))));
+        expect(!gOnlineSeen, "a valid offline answer supersedes a previous online answer");
         deliver(packet(3, 0, kControl, 1, kControl, {}));
         expect(gByes == 1 && gOnlineAsks == 0 && !gOnlineSeen, "the modem's BYE is counted: the modem is to be asked again");
         deliver(packet(4, 0, kControl, 1, kControl, server(kDmsService, 1, 0, 0x21)));
@@ -365,8 +408,10 @@ int main()
         expect(gDelServers == 1 && gDmsPeer == 0, "DEL_SERVER of the DMS service drops the port learned from it");
         gSent.clear(); keep(300000); keep(400000);
         bool nowhere = true; for (const auto &p : gSent) nowhere &= p.dstPort != 0;
-        expect(gUimPeer == 0x40 && gNasPeer == 3 && gSent.size() == 4 && nowhere,
-               "the SIM and the network are still asked twice in the time; nothing goes to port 0");
+        expect(!gUimPeer && !gNasPeer && !gUimEvents && gSent.empty() && nowhere,
+               "BYE retired the old service endpoints and cleared the subscription");
+        deliver(packet(4, 0, kControl, 1, kControl, server(kUimService, 1, 0, 0x40)));
+        deliver(packet(4, 0, kControl, 1, kControl, server(kNasService, 1, 0, 3)));
         deliver(packet(4, 0, kControl, 1, kControl, server(kDmsService, 1, 0, 0x21)));
         gSent.clear();
         for (unsigned i = 0; i < 10; ++i) deliver(packet(2, 0, kControl, 0xffffffffu, kControl, hello));

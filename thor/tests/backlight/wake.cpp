@@ -15,6 +15,13 @@ int main() {
     assert(thorFadeLevel(4, 856, 185000000, 185000000) == 856);
     assert(thorFadeLevel(856, 4, 92500000, 185000000) == 430);
     assert(thorFadeLevel(4, 856, 0, 0) == 856);
+    for (uint32_t level : {4u, 314u, 2047u}) {
+        const ThorWakePacket wake(level);
+        assert(sizeof(wake.bytes) == 12 && wake.bytes[0] == 3 && wake.bytes[1] == 0);
+        assert(wake.bytes[2] == 0x39 && wake.bytes[3] == 0x40 && wake.bytes[4] == 0x51);
+        assert((unsigned(wake.bytes[5]) << 8 | wake.bytes[6]) == level && wake.bytes[7] == 0xff);
+        for (unsigned i = 0; i < 4; ++i) assert(wake.bytes[8+i] == kThorPanelDisplayOn[i]);
+    }
     ThorWakeDimming dim;
     assert(dim.awake && !dim.awaitingLevel && !dim.due(1000));
     dim.power(false);

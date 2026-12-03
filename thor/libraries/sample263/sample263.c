@@ -2629,7 +2629,6 @@ wallpaper_rest(void *argument)
 		uint64_t wait_ms = 1000;
 		if (wallpaper_transition_until) {
 			wait_ms = wallpaper_transition_until > start ? wallpaper_transition_until - start : 0;
-			if (wallpaper_burst_hz > 15 && wait_ms > 120) wait_ms = 120;
 		}
 		if (wait_ms) {
 			struct timespec delay = {(time_t)(wait_ms / 1000), (long)(wait_ms % 1000) * 1000000L};
@@ -2648,20 +2647,19 @@ wallpaper_rest(void *argument)
 		pthread_mutex_lock(&wallpaper_lock);
 		const bool rest = idle >= SAMPLE_WALLPAPER_REST_AFTER_S * 1000u;
 		const bool expired = wallpaper_transition_until && now_ms() >= wallpaper_transition_until;
-		const bool congested = !rest && !expired && wallpaper_transition_until &&
-		    wallpaper_burst_hz > 15 && wallpaper_writer_pressure();
-		if (!wallpaper_link || (rest == wallpaper_resting && !expired && !congested)) {
+		// Preserve the selected cadence throughout an explicit unlock transition.
+		if (!wallpaper_link || (wallpaper_transition_until && !expired) ||
+		    (rest == wallpaper_resting && !expired)) {
 			pthread_mutex_unlock(&wallpaper_lock);
 			continue;
 		}
 		wallpaper_resting = rest;
-		if (congested) wallpaper_burst_hz = 15;
-		else wallpaper_transition_until = 0;
+		wallpaper_transition_until = 0;
 		id link = ((id (*)(id, SEL))objc_msgSend)(wallpaper_link, wallpaper_sel_retain);
 		SEL command = wallpaper_rate_command;
 		pthread_mutex_unlock(&wallpaper_lock);
-		wallpaper_hold(link, command, rest ? SAMPLE_WALLPAPER_REST_HZ : congested ? 15.0f : SAMPLE_WALLPAPER_HZ,
-		    congested ? "the display writer missed its budget" : rest ? "nobody has touched the phone" : expired ? "the transition ended" : "a touch came", idle);
+		wallpaper_hold(link, command, rest ? SAMPLE_WALLPAPER_REST_HZ : SAMPLE_WALLPAPER_HZ,
+		    rest ? "nobody has touched the phone" : expired ? "the transition ended" : "a touch came", idle);
 		((void (*)(id, SEL))objc_msgSend)(link, wallpaper_sel_release);
 	}
 }
@@ -2709,7 +2707,7 @@ wallpaper_rate_hook(id self, SEL command, float minimum, float maximum, float pr
 		wallpaper_burst_hz = wallpaper_writer_pressure() ? 15 : 30;
 		pthread_cond_signal(&wallpaper_changed);
 		if (wallpaper_burst_reports++ < 8)
-			(void)!emit_line(SAMPLE_PREFIX "wallpaper v283: unlock ceiling=%.0f Hz for up to 600 ms; writer feedback active",
+			(void)!emit_line(SAMPLE_PREFIX "wallpaper v287: fixed unlock ceiling=%.0f Hz for up to 600 ms",
 			    (double)wallpaper_burst_hz);
 	}
 	const float ceiling = wallpaper_resting ? SAMPLE_WALLPAPER_REST_HZ :

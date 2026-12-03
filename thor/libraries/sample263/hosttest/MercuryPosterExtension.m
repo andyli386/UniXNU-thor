@@ -74,10 +74,12 @@ main(void)
 		void (*pressure)(uint32_t) = dlsym(RTLD_DEFAULT, "pong_sample_host_writer_pressure");
 		if (!pressure) return 3;
 		pressure(1);
-		for (unsigned i = 0; i < 40 && poster_link.preferredFrameRateRange.maximum == 30; ++i) usleep(10000);
+		usleep(300000);
 		print_range("7b writer over budget");
 		usleep(650000);
 		print_range("8 after the unlock animation");
+		sleep(5);
+		set_range(80, 120, 120, "9 unlock while writer over budget");
 	}
 	return 0;
 }
