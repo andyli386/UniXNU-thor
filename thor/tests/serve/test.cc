@@ -1135,6 +1135,77 @@ int main()
             qmiAnswer(kUimService, kModem, 0x40, qmi(2,91,0x2f,body).data(), unsigned(body.size()+7));
         expect(count() == before + 1 && !gUimCardPending, "publish a correlated PIN state exactly once");
     }
+    {
+        gKeep = gOnlineSeen = true;
+        gIpcrtr = &chan;
+        chan.up = 1;
+        uimPeer(0x40);
+        vector<uint8_t> sim{255,255,255,255,255,255,255,255,2, 1,0,0,0,0,1,
+                            2,1,0,0,0,0,7, 0xa0,0,0,0,0x87,0x10,2, 0,0,0,0,0,0,0,
+                            2,0,0,0,3,0};
+        vector<uint8_t> physical{2, 2,0,0,0,1,0,0,0,1,0, 1,0,0,0,0,0,0,0,0,0};
+        auto answer = [&](uint16_t msg, uint16_t txn, const vector<uint8_t> &body) {
+            deliver(packet(1,0,0x40,1,kUimPort,qmi(2,txn,msg,body)));
+        };
+        auto pair = [&](bool cardsFirst) {
+            gUimCardTxn = ++gTxn; gUimSlotTxn = ++gTxn;
+            gUimCardPending = gUimSlotPending = true;
+            auto cards = [&]() { answer(0x2f,gUimCardTxn,tlv(2,u32(0))+tlv(0x10,sim)); };
+            auto slots = [&]() { answer(0x47,gUimSlotTxn,tlv(2,u32(0))+tlv(0x10,physical)); };
+            gSent.clear();
+            if (cardsFirst) { cards(); slots(); } else { slots(); cards(); }
+        };
+        pair(true);
+        const auto txn = gProvision.txn;
+        auto body = qmi(0,txn,0x38,tlv(1,{0,1})+tlv(0x10,{1,7,0xa0,0,0,0,0x87,0x10,2}));
+        body.resize((body.size()+3)&~size_t(3));
+        expect(gProvision.pending && only().body == body && only().dstPort == 0x40 && only().srcPort == kUimPort,
+               "v288 detected USIM plus confirmed mapping sends its AID in a primary GW activation");
+        answer(0x38,txn-1,tlv(2,u32(0)));
+        answer(0x38,txn,tlv(2,u32(0))+tlv(2,u32(0)));
+        expect(gProvision.pending, "discard stale and malformed activation replies");
+        answer(0x38,txn,tlv(2,u32(0)));
+        expect(!gProvision.pending && gUimRefresh, "ACK schedules a real read of PIN and provisioning state");
+        pair(false);
+        expect(gSent.empty(), "duplicate detected status cannot retrigger early");
+        gNow += 31000000000ull;
+        sim[0] = 0; sim[1] = 0; sim[16] = 2;
+        pair(false);
+        expect(gSent.empty(), "provisioned app asking for PIN generates no request");
+        sim[0] = sim[1] = 255; sim[16] = 1;
+        physical[9] = 2; pair(false);
+        expect(gSent.empty(), "do not activate on a mismatched physical slot");
+        physical[9] = 1;
+        sim[15] = 5; pair(false);
+        expect(gSent.empty(), "ignore an ISIM instead of selecting it as USIM");
+        sim[15] = 2;
+        auto saved = sim;
+        sim.erase(sim.begin()+22, sim.begin()+29);
+        sim[21] = 0; pair(true);
+        expect(gSent.empty(), "a missing AID cannot produce an activation");
+        sim = saved;
+        gAccept = false; pair(false); gAccept = true;
+        expect(!gProvision.pending && !pending(), "apply backpressure without queueing a stale activation");
+        pair(false);
+        expect(gSent.size()==1 && gProvision.attempts[0]==2, "second response order works with fresh status");
+        gNow += 31000000000ull; pair(true);
+        expect(gSent.size()==1 && gProvision.attempts[0]==3, "lost replies retry on a fresh poll");
+        gNow += 31000000000ull; pair(true);
+        expect(gSent.empty(), "stop after three attempts on a continuously present card");
+        physical[1]=1; pair(false); physical[1]=2;
+        sim[0]=0; sim[1]=1;
+        pair(false);
+        expect(gSent.size()==1 && only().body[10]==2, "reinsertion restores budget and an occupied primary session is preserved");
+        uimPeer(0x41);
+        expect(!gProvision.pending && !gProvision.cards.statusValid && !gProvision.havePhysical,
+               "endpoint replacement discards the old activation and both snapshots");
+        expect(modemPollMs(15000,5000,true)==2 && modemPollMs(30000,2001,false)==10 &&
+               modemPollMs(30000,2000,true)==10 && modemPollMs(30000,2001,true)==50,
+               "retain fast startup and traffic cadence, then back off when settled and quiet");
+        gRxCredit[0].pending = true;
+        expect(modemPollMs(30000,3000,true)==10, "pending receive confirmation keeps the short interval");
+        gRxCredit[0].pending = false;
+    }
     rfsTeardown();
     bool released = true; for (const auto &p : gParts) released &= !p.shadow && !p.open && !p.bytes;
     expect(released, "shadows released");
