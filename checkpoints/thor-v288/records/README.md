@@ -19,3 +19,9 @@ v288 添加真实基带的 /baseband 存在标记，保留显示产品身份。U
 镜像为 images/v288-unified/boot-thor-unixnu-v288-unified.img，大小 96571392 字节，SHA-256 为 e167e801044a392e52b4c89d21837befaaa17772786552988824e5be9c3f8eb8，内核 UUID 为 7AA43FD9-7E68-3304-ABAD-C25A4D0763DF。发布脚本的 5 组测试全部成功。蜂窝主机测试通过 323 项检查。加载器用系统卷副本验证候选镜像和已装 v287，两次均为 147 个块匹配、0 个待写。2026-12-03 17:29，fastboot 接受临时启动，已装镜像仍为 v287。
 
 项目内新增 userland/thor-dialer。当前系统卷没有 MobilePhone.app，原有 InCallService 为 arm64 并声明处理 tel:。同版本 iPhone XR 恢复包的 MobilePhone 为 arm64e。独立的 arm64 拨号应用使用标准 tel: 交给系统处理，不申请 SIM、麦克风或通讯录权限。独立应用尚未随该镜像预装，实际语音注册、呼出、来电、双向音频需分别验证。
+
+## 首轮真机观察
+
+机主在这次临时启动看到了设置中的「蜂窝」，状态栏只有四个点且无运营商文字，随后界面卡住并手动进入 fastboot。「SIM 状态」面板的结果尚未回报，四个点不能区分等待 PIN、搜网和未附着。
+
+拨号应用的号码处理测试和 arm64 签名校验通过。另行编译的模拟器版本在 iOS 27 启动并显示号码输入框和拨号按钮。该测试未发起呼叫。Mac 上独立包 images/v288-unified/ThorDialer.ipa，SHA-256 为 f6324efd7642efde8bba05fe8ed347e3513b62b2e48ffb96dfce6070836a7350。
