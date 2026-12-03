@@ -7,6 +7,7 @@
 #   tick.m : the main-queue watchdog against a deliberately blocked main thread
 set -euo pipefail
 cd "$(dirname "$0")"
+host_dir=$(pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -Rp ../base "$work/source"
@@ -21,3 +22,7 @@ xcrun clang -framework Foundation -lobjc -fblocks -O1 -Wno-everything -DOWN_METH
 ./Preferences-host-test
 xcrun clang -framework Foundation -lobjc -fblocks -O1 -Wno-everything tick.m -o Preferences-tick-test
 ./Preferences-tick-test
+
+xcrun clang -framework Foundation -fobjc-arc -fblocks -Wall -Wextra -Werror \
+    "$host_dir/locked_plan.m" -o "$work/Preferences-plan-test"
+"$work/Preferences-plan-test"

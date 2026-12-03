@@ -3,6 +3,8 @@
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <stdint.h>
+#import <sys/sysctl.h>
+#import "locked_plan_queries.h"
 
 // Read the same two-slot snapshot that the modem worker updates atomically.
 // Dynamic lookup also lets Settings run on systems without the IOKit framework.
@@ -32,6 +34,35 @@ static NSData *readSlots(void) {
     if (data.length != 22) return nil;
     const uint8_t *bytes = data.bytes;
     return bytes[0] == 1 && bytes[1] <= 2 ? data : nil;
+}
+
+@interface ThorPlanInstallLock : NSObject
+@end
+@implementation ThorPlanInstallLock
+@end
+
+// Read the modem-owned IOKit property for each decision. A SIM swap, unlock or
+// missing snapshot immediately restores the native query; no CommCenter IPC here.
+static BOOL deferLockedPlanQuery(unsigned query) {
+    if (!thorOnlyLockedCards(readSlots())) return NO;
+    static unsigned reported;
+    if (!(reported & (1u << query))) { // Called only on the main thread.
+        reported |= 1u << query;
+        char line[96];
+        int n = snprintf(line, sizeof line, "Pong Settings: v291 deferred optional carrier query %u on locked SIM", query);
+        if (n > 0 && (size_t)n < sizeof line) (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
+    }
+    return YES;
+}
+
+static void installLockedPlanQueries(void) {
+    static BOOL carrier, activation;
+    @synchronized ([ThorPlanInstallLock class]) {
+        if (!carrier) carrier = thorInstallPlanQuery(objc_lookUpClass("PSUICarrierSpaceManager"),
+                             sel_registerName("supportsSweetgum"), 1, deferLockedPlanQuery);
+        if (!activation) activation = thorInstallPlanQuery(objc_lookUpClass("PSUICellularPlanManagerCache"),
+                             sel_registerName("isActivationCodeFlowSupported"), 2, deferLockedPlanQuery);
+    }
 }
 
 static NSString *describeSlot(const uint8_t *s) {
@@ -119,6 +150,7 @@ static NSString *lockTitle(NSData *data) {
     });
 }
 - (void)activate {
+    installLockedPlanQueries();
     [_buttonTitle release];
     _buttonTitle = nil;
     [self installButton];
@@ -171,6 +203,9 @@ static NSString *lockTitle(NSData *data) {
 
 void thorInstallSIMStatus(void) {
     if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.Preferences"]) return;
+    [NSNotificationCenter.defaultCenter addObserverForName:NSBundleDidLoadNotification object:nil queue:nil
+        usingBlock:^(__unused NSNotification *note) { installLockedPlanQueries(); }];
+    installLockedPlanQueries();
     ThorSIMStatus *status = [ThorSIMStatus shared];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *unused __attribute__((unused))) {
@@ -183,5 +218,6 @@ void thorInstallSIMStatus(void) {
     });
 }
 void thorSIMDidNavigate(void) {
+    installLockedPlanQueries();
     dispatch_async(dispatch_get_main_queue(), ^{ [[ThorSIMStatus shared] installButton]; });
 }
