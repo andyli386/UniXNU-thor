@@ -69,6 +69,7 @@ A working copy can be deleted at any time and is back in a few seconds.
    (v248 took `thor-camera`); the manifest's `chosen_selectors` must then name exactly what is left.
    `"replace_args": {"fb_filter=0": "fb_filter=1"}` (v251) replaces tokens of the boot command line: each source token
    must be there once, the destination not there before, and the line stays within 1023 bytes.
+   Use `append_args` for additional single tokens whose keys are absent from the parent. The same byte limit applies.
 2. Add to `kernel_strings`: `new` for messages this kernel prints and its parent did not, `gone` for the parent's
    that are no longer there; move earlier `new` ones into `carried`.
 3. `bootstrap.py` with the new file (the `checkpoint` is still the previous one, so the tree starts from it).

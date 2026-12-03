@@ -109,13 +109,18 @@ def inputs(version, work, place=0):
     # ("replace_args": {"fb_filter=0": "fb_filter=1"} in the version file: each source token once, the
     # destination not there before, the line still within the 1023 bytes of the ABI)
     replace = version.get('replace_args', {})
-    menu, args = image.new_menu(old[image.MENU_MEMBER], {'title': version['title'], 'replace_args': replace})
+    append = version.get('append_args', [])
+    menu, args = image.new_menu(old[image.MENU_MEMBER], {'title': version['title'], 'replace_args': replace, 'append_args': append})
     manifest = json.loads(old[image.MANIFEST_MEMBER])
     assert manifest['boot_args'] == receipt['boot_args'], 'the parent image and its record disagree about the boot arguments'
     expected_args = manifest['boot_args'].split()
     for source, destination in replace.items():
         assert expected_args.count(source) == 1 and destination not in expected_args, f'the parent does not carry {source} once'
         expected_args[expected_args.index(source)] = destination
+    for token in append:
+        key = token.split('=', 1)[0]
+        assert token.split() == [token] and key and all(t.split('=', 1)[0] != key for t in expected_args)
+        expected_args.append(token)
     assert args == ' '.join(expected_args) and len(args.encode()) <= 1023
     for token in ('tmlow=1', 'tmfull=1'):
         assert args.split().count(token) == 1                       # loader options
