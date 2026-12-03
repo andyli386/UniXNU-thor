@@ -10,6 +10,6 @@
 | 内核 UUID | F066DD48-5ACE-3D35-89AD-C80396AFA939 |
 | 内核 SHA-256 | 649cab757529ce7fca1d1b3bc486ddba6c326fafaa15c8ad19c100f9c7f06a79 |
 | 主机结果 | 5 组打包测试通过；控制台竞争和 panic 分页回归通过 |
-| 手机结果 | 本轮只在 Mac 构建。未临时启动，未刷写。温度峰值、正常使用时的温升与真机启动结果均未知。 |
+| 手机结果 | 14:53 在 a 槽执行 fastboot boot，Booting OKAY；未刷写启动分区。进入锁屏、交互和运行期温度需另行验证。 |
 
 运行主机回归可使用 `python3.13 -I thor/tests/console-handoff/run.py ../../work/v285-unified/build-tree/.cache/xnu-work`。
