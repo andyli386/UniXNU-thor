@@ -42,3 +42,24 @@ static BOOL thorInstallPlanQuery(Class cls, SEL sel, unsigned query, ThorPlanGat
         method_setImplementation(method, replacement);
     return YES;
 }
+
+// The native getters use this void method to refresh their cache. During a
+// confirmed lock they can still return the existing cache without waiting for IPC.
+static BOOL thorInstallPlanRefresh(Class cache, BOOL (*shouldDefer)(void)) {
+    if (!cache) return NO;
+    SEL sel = sel_registerName("_fetchPlanItemsIfNeeded");
+    Method method = class_getInstanceMethod(cache, sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return NO;
+    char ret[8] = {0};
+    method_getReturnType(method, ret, sizeof ret);
+    if (strcmp(ret, "v")) return NO;
+
+    void (*refresh)(id, SEL) = (void (*)(id, SEL))method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^(id receiver) {
+        if (!shouldDefer()) refresh(receiver, sel);
+    });
+    if (!replacement) return NO;
+    if (!class_addMethod(cache, sel, replacement, method_getTypeEncoding(method)))
+        method_setImplementation(method, replacement);
+    return YES;
+}

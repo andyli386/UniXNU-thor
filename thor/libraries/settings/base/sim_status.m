@@ -55,12 +55,28 @@ static BOOL deferLockedPlanQuery(unsigned query) {
     return YES;
 }
 
+static BOOL deferLockedPlanRefresh(void) {
+    if (!thorOnlyLockedCards(readSlots())) return NO;
+    static dispatch_once_t onMain, onWorker;
+    BOOL main = [NSThread isMainThread];
+    dispatch_once(main ? &onMain : &onWorker, ^{
+        char line[80];
+        int n = snprintf(line, sizeof line, "Pong Settings: v293 deferred plan cache refresh thread=%s",
+                         main ? "main" : "worker");
+        if (n > 0 && (size_t)n < sizeof line)
+            (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
+    });
+    return YES;
+}
+
 static void installLockedPlanQueries(void) {
-    static BOOL carrier, activation;
+    static BOOL carrier, activation, refresh;
     @synchronized ([ThorPlanInstallLock class]) {
         if (!carrier) carrier = thorInstallPlanQuery(objc_lookUpClass("PSUICarrierSpaceManager"),
                              sel_registerName("supportsSweetgum"), 1, deferLockedPlanQuery);
-        if (!activation) activation = thorInstallPlanQuery(objc_lookUpClass("PSUICellularPlanManagerCache"),
+        Class cache = objc_lookUpClass("PSUICellularPlanManagerCache");
+        if (!refresh) refresh = thorInstallPlanRefresh(cache, deferLockedPlanRefresh);
+        if (!activation) activation = thorInstallPlanQuery(cache,
                              sel_registerName("isActivationCodeFlowSupported"), 2, deferLockedPlanQuery);
     }
 }
