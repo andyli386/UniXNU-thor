@@ -1206,6 +1206,47 @@ int main()
         expect(modemPollMs(30000,3000,true)==10, "pending receive confirmation keeps the short interval");
         gRxCredit[0].pending = false;
     }
+    {
+        dmsPeer(0x35);
+        observeDmsMode(0, false);
+        gSent.clear();
+        subscribeDmsMode(0);
+        const uint16_t txn = gDmsEvents.txn;
+        expect(gSent.size()==1 && only().body[3]==1 && only().body[7]==0x14 && only().body[10]==1,
+               "subscribe to DMS Operating Mode Reporting");
+        auto answer = [&](uint32_t peer, uint8_t kind, uint16_t tx, uint16_t msg, const vector<uint8_t> &fields) {
+            deliver(packet(1,kModem,peer,1,kDmsPort,qmi(kind,tx,msg,fields)));
+        };
+        answer(0x35,2,txn+1,1,tlv(2,u32(0)));
+        expect(gDmsEvents.pending && !gDmsEvents.enabled,"ignore an unrelated subscription acknowledgement");
+        answer(0x35,2,txn,1,tlv(2,u32(0)));
+        expect(gDmsEvents.enabled && !gDmsEvents.pending,"record accepted event reporting");
+        gNextNas=90000;
+        answer(0x34,4,0,1,tlv(0x14,{1}));
+        answer(0x35,4,0,1,tlv(0x14,{1})+tlv(0x14,{0}));
+        answer(0x35,4,0,1,tlv(0x14,{1,0}));
+        answer(0x35,4,0,1,tlv(0x14,{0xff}));
+        expect(gOnlineSeen && gNextNas==90000,"ignore other endpoints and malformed or repeated mode fields");
+        answer(0x35,4,0,1,tlv(0x14,{1}));
+        expect(!gOnlineSeen && gNextNas==0,"low power schedules a fresh NAS reading");
+        answer(0x35,2,123,0x2d,tlv(2,u32(0))+tlv(1,{0}));
+        expect(!gOnlineSeen,"delayed online poll cannot supersede a newer low-power event");
+        gSent.clear();
+        keep(120000);
+        bool force=false;
+        for (auto &p:gSent) force |= p.srcPort==kDmsPort && p.body[3]==0x2e;
+        expect(!force && gDmsEvents.queryPending && gNextMode==180000,"no forced online or rapid polling in low power");
+        gNextNas=200000;
+        answer(0x35,4,0,1,tlv(0x14,{1}));
+        expect(gNextNas==200000,"duplicate mode events do not cause NAS polling");
+        answer(0x35,4,0,1,tlv(0x14,{0}));
+        expect(gOnlineSeen && gNextNas==0,"a real return to online wakes the network query");
+        dmsPeer(0x36); observeDmsMode(0,false);
+        for (unsigned ms=0;ms<150000;ms+=1000) subscribeDmsMode(ms);
+        expect(gDmsEvents.attempts==3 && !gDmsEvents.enabled,"unsupported event report has a bounded retry policy");
+        dmsPeer(0);
+        expect(!gDmsEvents.pending && gDmsEvents.wasOnline && !gOnlineSeen,"endpoint churn discards stale events and preserves the modem startup policy");
+    }
     rfsTeardown();
     bool released = true; for (const auto &p : gParts) released &= !p.shadow && !p.open && !p.bytes;
     expect(released, "shadows released");

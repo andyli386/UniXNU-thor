@@ -54,7 +54,27 @@ static NSString *describeSlot(const uint8_t *s) {
     return @"SIM 应用正在初始化或状态未知";
 }
 
-@interface ThorSIMStatus : NSObject
+// Prioritize PUK and permanent locks in the same order as the detailed status.
+static NSString *lockTitle(NSData *data) {
+    const uint8_t *bytes = data.bytes;
+    if (!bytes) return nil;
+    for (unsigned i = 0; i < bytes[1]; ++i) {
+        const uint8_t *s = bytes + 2 + i * 10;
+        if (s[0] != 1 || s[2] == 255) continue;
+        if (s[7] == 5) return @"SIM 已锁定";
+        if (s[4] == 4 || s[4] == 6) continue;
+        if (s[4] == 3 || s[7] == 4) return @"需要 PUK";
+        if (s[4] == 5) return @"SIM 已锁定";
+        if (s[4] == 2 || s[7] == 1)
+            return s[8] == 255 ? @"需要 SIM PIN" :
+                [NSString stringWithFormat:@"SIM PIN · 剩余 %u 次", s[8]];
+    }
+    return nil;
+}
+@interface ThorSIMStatus : NSObject {
+    NSUInteger _generation;
+    NSString *_buttonTitle;
+}
 @end
 @implementation ThorSIMStatus
 + (instancetype)shared {
@@ -81,12 +101,39 @@ static NSString *describeSlot(const uint8_t *s) {
     }
     return nil;
 }
+- (void)updateSnapshot:(NSUInteger)generation step:(NSUInteger)step {
+    if (generation != _generation || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSData *snapshot = readSlots();
+        NSString *title = lockTitle(snapshot);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != _generation || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+            [_buttonTitle release];
+            _buttonTitle = [title copy];
+            [self installButton];
+            static const unsigned delays[] = {1, 3, 8, 20};
+            if (!title && step < sizeof delays / sizeof delays[0])
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delays[step] * NSEC_PER_SEC),
+                    dispatch_get_main_queue(), ^{ [self updateSnapshot:generation step:step+1]; });
+        });
+    });
+}
+- (void)activate {
+    [_buttonTitle release];
+    _buttonTitle = nil;
+    [self installButton];
+    [self updateSnapshot:++_generation step:0];
+}
+- (void)deactivate {
+    ++_generation;
+}
 - (void)installButton {
     UIViewController *vc = [self visibleController];
     if (!vc || !vc.navigationController || [vc isKindOfClass:UIAlertController.class]) return;
     NSArray *before = vc.navigationItem.rightBarButtonItems ?: @[];
-    for (UIBarButtonItem *item in before) if (item.target == self) return;
-    UIBarButtonItem *button = [[[UIBarButtonItem alloc] initWithTitle:@"SIM 状态" style:UIBarButtonItemStylePlain
+    NSString *title = _buttonTitle ?: @"SIM 状态";
+    for (UIBarButtonItem *item in before) if (item.target == self) { item.title = title; return; }
+    UIBarButtonItem *button = [[[UIBarButtonItem alloc] initWithTitle:title style:UIBarButtonItemStylePlain
                                                               target:self action:@selector(showStatus)] autorelease];
     vc.navigationItem.rightBarButtonItems = [before arrayByAddingObject:button];
 }
@@ -127,9 +174,13 @@ void thorInstallSIMStatus(void) {
     ThorSIMStatus *status = [ThorSIMStatus shared];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *unused __attribute__((unused))) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [status installButton]; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [status activate]; });
         }];
-    dispatch_async(dispatch_get_main_queue(), ^{ [status installButton]; });
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) { [status deactivate]; }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) [status activate];
+    });
 }
 void thorSIMDidNavigate(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [[ThorSIMStatus shared] installButton]; });
