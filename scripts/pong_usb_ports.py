@@ -40,3 +40,27 @@ def native_serial():
     nodes=phone_usb_nodes()
     if len(nodes)==1:return nodes[0].get('USB Serial Number') or nodes[0].get('kUSBSerialNumberString')
     return None
+
+
+def thor_serial_ports(registry=None):
+    """Find ACM callouts for the Thor log device without opening unrelated serial ports."""
+    if registry is None:
+        try:
+            registry = plistlib.loads(subprocess.check_output(
+                ['/usr/sbin/ioreg', '-a', '-r', '-c', 'IOUSBHostDevice', '-l', '-w', '0'], timeout=5))
+        except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+            return []
+    found = set()
+    for device in _nodes(registry):
+        if 'bDeviceClass' not in device:
+            continue
+        if device.get('USB Serial Number') != 'THOR-SM8475' or device.get('USB Product Name') != 'Thor XNU console':
+            continue
+        nodes = list(_nodes(device))
+        if not any(i.get('bInterfaceClass') == 2 and i.get('bInterfaceSubClass') == 2 for i in nodes):
+            continue
+        for child in nodes:
+            port = child.get('IOCalloutDevice')
+            if isinstance(port, str) and port.startswith('/dev/cu.usbmodem'):
+                found.add(port)
+    return sorted(found)
