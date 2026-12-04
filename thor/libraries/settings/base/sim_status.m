@@ -5,6 +5,7 @@
 #import <stdint.h>
 #import <sys/sysctl.h>
 #import "locked_plan_queries.h"
+#import "sim_prompt.h"
 
 // Read the same two-slot snapshot that the modem worker updates atomically.
 // Dynamic lookup also lets Settings run on systems without the IOKit framework.
@@ -113,14 +114,16 @@ static NSString *lockTitle(NSData *data) {
         if (s[4] == 3 || s[7] == 4) return @"需要 PUK";
         if (s[4] == 5) return @"SIM 已锁定";
         if (s[4] == 2 || s[7] == 1)
-            return s[8] == 255 ? @"需要 SIM PIN" :
-                [NSString stringWithFormat:@"SIM PIN · 剩余 %u 次", s[8]];
+            return thorCanRequestPIN(data, i+1) ? @"输入 SIM PIN" : @"SIM PIN 状态";
     }
     return nil;
 }
 @interface ThorSIMStatus : NSObject {
     NSUInteger _generation;
     NSString *_buttonTitle;
+    NSUInteger _promptSerial;
+    BOOL _promptPending;
+    NSString *_promptNotice; // Static localized messages; never holds user input.
 }
 @end
 @implementation ThorSIMStatus
@@ -174,6 +177,9 @@ static NSString *lockTitle(NSData *data) {
 }
 - (void)deactivate {
     ++_generation;
+    ++_promptSerial;
+    _promptPending = NO;
+    _promptNotice = nil;
 }
 - (void)installButton {
     UIViewController *vc = [self visibleController];
@@ -184,6 +190,56 @@ static NSString *lockTitle(NSData *data) {
     UIBarButtonItem *button = [[[UIBarButtonItem alloc] initWithTitle:title style:UIBarButtonItemStylePlain
                                                               target:self action:@selector(showStatus)] autorelease];
     vc.navigationItem.rightBarButtonItems = [before arrayByAddingObject:button];
+}
+- (void)reportPrompt:(const char *)event slot:(unsigned)slot {
+    char line[96];
+    int n = snprintf(line, sizeof line, "Pong Settings: v294 SIM PIN prompt slot=%u %s", slot, event);
+    if (n > 0 && (size_t)n < sizeof line)
+        (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
+}
+- (void)finishPrompt:(NSUInteger)serial notice:(NSString *)notice {
+    if (serial != _promptSerial) return;
+    ++_promptSerial;
+    _promptPending = NO;
+    _promptNotice = notice;
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
+        [self showStatus];
+}
+- (void)requestPIN:(unsigned)slot {
+    if (_promptPending) return;
+    NSUInteger serial = ++_promptSerial;
+    _promptPending = YES;
+    _promptNotice = nil;
+    [self reportPrompt:"requested" slot:slot];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (serial != _promptSerial) return;
+        [self reportPrompt:"no-presentation-confirmed" slot:slot];
+        [self finishPrompt:serial notice:@"尚未看到系统密码窗口。请查看当前卡状态，稍后可重试。"];
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        static id<ThorSystemPINClient> client;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            (void)dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY | RTLD_LOCAL);
+            Class cls = objc_lookUpClass("CoreTelephonyClient");
+            if ([cls instancesRespondToSelector:@selector(initWithQueue:)])
+                client = [(id<ThorSystemPINClient>)[cls alloc] initWithQueue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+        });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+            BOOL sent = thorRequestPIN(readSlots(), slot, objc_lookUpClass("CTXPCServiceSubscriptionContext"), client, ^(NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self reportPrompt:(error ? "service-error" : "acknowledged") slot:slot];
+                    if (error && serial == _promptSerial)
+                        [self finishPrompt:serial notice:@"系统电话服务未能打开该卡的 PIN 输入窗口。"];
+                });
+            });
+            if (!sent) {
+                [self reportPrompt:"unavailable" slot:slot];
+                [self finishPrompt:serial notice:@"卡状态已变化，或系统电话服务暂不可用。"];
+            }
+        });
+    });
 }
 - (void)showStatus {
     UIViewController *vc = [self visibleController];
@@ -196,12 +252,22 @@ static NSString *lockTitle(NSData *data) {
             [lines addObject:[NSString stringWithFormat:@"逻辑卡槽 %u　%@", i+1, describeSlot(bytes+2+i*10)]];
     }
     if (!lines.count) [lines addObject:@"尚未收到有效的基带卡状态。请稍后再查看。"];
+    if (_promptNotice) [lines addObject:_promptNotice];
+    if (_promptPending) [lines addObject:@"正在请求系统打开 SIM PIN 输入窗口…"];
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Thor SIM 状态"
                                     message:[lines componentsJoinedByString:@"\n\n"] preferredStyle:UIAlertControllerStyleAlert];
     if (snapshot) {
         const uint8_t *bytes = snapshot.bytes;
         BOOL locked = NO;
         for (unsigned i = 0; i < bytes[1]; ++i) {
+            unsigned slot = i+1;
+            if (!_promptPending && thorCanRequestPIN(snapshot, slot)) {
+                NSString *label = [NSString stringWithFormat:@"卡槽 %u · 输入 SIM PIN", slot];
+                [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+                        [self requestPIN:slot];
+                    }]];
+            }
             const uint8_t *s = bytes + 2 + i * 10;
             if (s[0] == 1 && s[2] != 255 && s[7] != 5 &&
                 (s[4] == 2 || s[4] == 3 || s[7] == 1 || s[7] == 4)) locked = YES;

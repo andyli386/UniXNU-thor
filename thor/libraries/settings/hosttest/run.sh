@@ -26,3 +26,7 @@ xcrun clang -framework Foundation -lobjc -fblocks -O1 -Wno-everything tick.m -o 
 xcrun clang -framework Foundation -fobjc-arc -fblocks -Wall -Wextra -Werror \
     "$host_dir/locked_plan.m" -o "$work/Preferences-plan-test"
 "$work/Preferences-plan-test"
+
+xcrun clang -framework Foundation -fobjc-arc -fblocks -Wall -Wextra -Werror \
+    "$host_dir/sim_prompt.m" -o "$work/Preferences-SIM-prompt-test"
+"$work/Preferences-SIM-prompt-test"
