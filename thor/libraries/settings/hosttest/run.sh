@@ -30,3 +30,6 @@ xcrun clang -framework Foundation -fobjc-arc -fblocks -Wall -Wextra -Werror \
 xcrun clang -framework Foundation -fobjc-arc -fblocks -Wall -Wextra -Werror \
     "$host_dir/sim_prompt.m" -o "$work/Preferences-SIM-prompt-test"
 "$work/Preferences-SIM-prompt-test"
+
+xcrun clang -Wall -Wextra -Werror -I source "$host_dir/return_cache.c" -o "$work/Preferences-return-cache-test"
+"$work/Preferences-return-cache-test"
