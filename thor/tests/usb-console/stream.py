@@ -62,7 +62,35 @@ try:
             else:
                 raise AssertionError('an explicit port without the Thor identity was accepted')
         assert not empty.exists()
+        other_master, other_slave = pty.openpty()
+        tail = Path(tmp) / 'disconnect.log'
+        other_path = os.ttyname(other_slave)
+        unplugged = threading.Event()
+        dtr.clear()
+        def disconnect():
+            try:
+                if dtr.wait(2):
+                    os.write(other_master, b'last record before reboot\n')
+                    for _ in range(60):
+                        if tail.exists() and tail.read_bytes().endswith(b'reboot\n'):
+                            unplugged.set()
+                            break
+                        time.sleep(0.01)
+            finally:
+                os.close(other_master)
+        cable = threading.Thread(target=disconnect)
+        cable.start()
+        try:
+            unplug_args = [str(program), '--board', 'thor', '--seconds', '15', '--output', str(tail)]
+            with patch.object(sys, 'argv', unplug_args), patch.object(fcntl, 'ioctl', set_dtr), patch.object(pong_usb_ports, 'thor_serial_ports', return_value=[other_path]):
+                started = time.monotonic()
+                runpy.run_path(str(program), run_name='__main__')
+                assert time.monotonic() - started < 5
+            assert unplugged.is_set() and tail.read_bytes() == b'last record before reboot\n'
+        finally:
+            cable.join()
+            os.close(other_slave)
 finally:
     os.close(master)
     os.close(slave)
-print('Thor Mac collector: incremental capture, empty stream and device selection passed')
+print('Thor Mac collector: incremental capture, empty stream, device selection and disconnect passed')
