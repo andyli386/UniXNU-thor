@@ -14,13 +14,22 @@ from pong_usb_ports import serial_ports, thor_serial_ports
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--board', choices=('pong', 'thor'), default='pong')
 p.add_argument('--port', help='Pong CDC serial path; automatically selected when unambiguous')
+p.add_argument('--wait', type=float, default=0, help='seconds to wait for the selected board to enumerate (up to 600)')
 p.add_argument('--seconds', type=float, default=15)
 p.add_argument('--max-bytes', type=int, default=1048576)
 p.add_argument('--output', type=Path, required=True)
 a = p.parse_args()
 if not 0 < a.seconds <= 60 or not 1 <= a.max_bytes <= 16 * 1048576:
     p.error('use 0..60 seconds and 1..16777216 bytes')
-ports = [a.port] if a.port else (thor_serial_ports() if a.board == 'thor' else serial_ports())
+if not 0 <= a.wait <= 600:
+    p.error('--wait must be between 0 and 600 seconds')
+find_ports = thor_serial_ports if a.board == 'thor' else serial_ports
+deadline = time.monotonic() + a.wait
+while True:
+    ports = ([a.port] if os.path.exists(a.port) else []) if a.port else find_ports()
+    if ports or time.monotonic() >= deadline:
+        break
+    time.sleep(min(1, max(0, deadline - time.monotonic())))
 if len(ports) != 1:
     p.error(f'expected one {a.board} CDC log port; found {len(ports)}')
 if a.output.exists():
@@ -49,6 +58,8 @@ try:
                 data.extend(block)
             else:
                 time.sleep(0.01)
+    if not data and a.board == 'thor':
+        p.exit(2, 'Thor CDC port opened but delivered zero bytes\n')
     with a.output.open('xb') as output:
         output.write(data)
 finally:
