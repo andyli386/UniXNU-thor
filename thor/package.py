@@ -211,7 +211,6 @@ def inputs(version, work, place=0):
     frame_old = image.prologue_frame(image.bytes_at(old[image.KERNEL_MEMBER],
                                                       image.symbol_address(parent.with_name('kernel-ipados18-thor.macho'), '_qsort'), 64))
     assert frame == frame_old <= 0x100, (frame_old, frame)
-    tests = host_tests(work)
     members = {image.KERNEL_MEMBER: kernel_blob, ADT_MEMBER: dt,
                image.MANIFEST_MEMBER: image.json_bytes(manifest), image.MENU_MEMBER: menu}
     changed = {image.KERNEL_MEMBER, image.MANIFEST_MEMBER, image.MENU_MEMBER} | ({ADT_MEMBER} if dt != old[ADT_MEMBER] else set())
@@ -219,7 +218,7 @@ def inputs(version, work, place=0):
         members = {PATCH_MEMBER: patch, **members}              # written first: its place is the template's, not the others'
         changed.add(PATCH_MEMBER)
     return dict(parent=receipt, old=old, firmware=firmware, signature=signature, parent_sha=parent_sha, members=members,
-                changed=changed, qsort=frame, current=current, manifest=manifest, args=args, host_tests=tests, place=place)
+                changed=changed, qsort=frame, current=current, manifest=manifest, args=args, place=place)
 
 
 def build(folder, members):
@@ -368,12 +367,17 @@ def main():
     if not target.exists():
         with tempfile.TemporaryDirectory(dir=work, prefix='.package-') as folder:
             candidate, expected = assemble(Path(folder), version, work, expected)
+            # Layout discovery can rebuild the FAT volume. Test the runtime only once,
+            # after the actual patch offset is known and before the image is published.
+            expected['host_tests'] = host_tests(work)
             record = verify(version, work, candidate, expected)
             (Path(folder) / 'receipt').write_bytes(image.json_bytes(record))
             os.link(candidate, target)
             os.replace(Path(folder) / 'receipt', record_file)
-    elif PATCH_MEMBER in expected['members']:
-        expected = inputs(version, work, patch_place(target))      # the place the image was built with
+    else:
+        if PATCH_MEMBER in expected['members']:
+            expected = inputs(version, work, patch_place(target))
+        expected['host_tests'] = host_tests(work)
     record = verify(version, work, target, expected)
     assert record == json.loads(record_file.read_text()), 'the image differs from its record'
     if args.publish:
