@@ -102,25 +102,15 @@ static NSString *describeSlot(const uint8_t *s) {
     return @"SIM 应用正在初始化或状态未知";
 }
 
-// Prioritize PUK and permanent locks in the same order as the detailed status.
-static NSString *lockTitle(NSData *data) {
-    const uint8_t *bytes = data.bytes;
-    if (!bytes) return nil;
-    for (unsigned i = 0; i < bytes[1]; ++i) {
-        const uint8_t *s = bytes + 2 + i * 10;
-        if (s[0] != 1 || s[2] == 255) continue;
-        if (s[7] == 5) return @"SIM 已锁定";
-        if (s[4] == 4 || s[4] == 6) continue;
-        if (s[4] == 3 || s[7] == 4) return @"需要 PUK";
-        if (s[4] == 5) return @"SIM 已锁定";
-        if (s[4] == 2 || s[7] == 1)
-            return thorCanRequestPIN(data, i+1) ? @"输入 SIM PIN" : @"SIM PIN 状态";
-    }
-    return nil;
+static char entryKey;
+static void reportEntry(const char *stage) {
+    char line[80];
+    int n = snprintf(line, sizeof line, "Pong Settings: v295 SIM entry %s", stage);
+    if (n > 0 && (size_t)n < sizeof line)
+        (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
 }
+
 @interface ThorSIMStatus : NSObject {
-    NSUInteger _generation;
-    NSString *_buttonTitle;
     NSUInteger _promptSerial;
     BOOL _promptPending;
     NSString *_promptNotice; // Static localized messages; never holds user input.
@@ -133,63 +123,81 @@ static NSString *lockTitle(NSData *data) {
     dispatch_once(&once, ^{ instance = [ThorSIMStatus new]; });
     return instance;
 }
-- (UIViewController *)visibleController {
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+- (BOOL)canUseWindow:(UIWindow *)window {
+    return window && !window.hidden && window.alpha > 0 && window.windowLevel == UIWindowLevelNormal &&
+           window.rootViewController && window.rootViewController.viewIfLoaded.window == window;
+}
+- (UIWindow *)settingsWindow {
+    UIApplication *app = UIApplication.sharedApplication;
+    UIWindow *candidate = nil;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] ||
+            (scene.activationState != UISceneActivationStateForegroundActive &&
+             scene.activationState != UISceneActivationStateForegroundInactive)) continue;
         for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (!window.isKeyWindow) continue;
-            UIViewController *vc = window.rootViewController;
-            while (vc) {
-                if (vc.presentedViewController) vc = vc.presentedViewController;
-                else if ([vc isKindOfClass:UINavigationController.class]) vc = ((UINavigationController *)vc).visibleViewController;
-                else if ([vc isKindOfClass:UISplitViewController.class]) vc = ((UISplitViewController *)vc).viewControllers.lastObject;
-                else if ([vc isKindOfClass:UITabBarController.class]) vc = ((UITabBarController *)vc).selectedViewController;
-                else break;
-            }
-            if (vc) return vc;
+            if (![self canUseWindow:window]) continue;
+            if (window.isKeyWindow) return window;
+            if (!candidate) candidate = window;
         }
     }
-    return nil;
+    if (!candidate && [app.delegate respondsToSelector:@selector(window)]) {
+        UIWindow *window = app.delegate.window;
+        if ([self canUseWindow:window]) candidate = window;
+    }
+    return candidate;
 }
-- (void)updateSnapshot:(NSUInteger)generation step:(NSUInteger)step {
-    if (generation != _generation || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSData *snapshot = readSlots();
-        NSString *title = lockTitle(snapshot);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (generation != _generation || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-            [_buttonTitle release];
-            _buttonTitle = [title copy];
-            [self installButton];
-            static const unsigned delays[] = {1, 3, 8, 20};
-            if (!title && step < sizeof delays / sizeof delays[0])
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delays[step] * NSEC_PER_SEC),
-                    dispatch_get_main_queue(), ^{ [self updateSnapshot:generation step:step+1]; });
-        });
-    });
-}
-- (void)activate {
-    installLockedPlanQueries();
-    [_buttonTitle release];
-    _buttonTitle = nil;
-    [self installButton];
-    [self updateSnapshot:++_generation step:0];
+- (UIViewController *)visibleController {
+    UIViewController *vc = [self settingsWindow].rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
 }
 - (void)deactivate {
-    ++_generation;
     ++_promptSerial;
     _promptPending = NO;
     _promptNotice = nil;
 }
+- (void)tapEntry:(UIButton *)sender {
+    if (!sender.window) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ reportEntry("tapped"); });
+    [self showStatus];
+}
 - (void)installButton {
-    UIViewController *vc = [self visibleController];
-    if (!vc || !vc.navigationController || [vc isKindOfClass:UIAlertController.class]) return;
-    NSArray *before = vc.navigationItem.rightBarButtonItems ?: @[];
-    NSString *title = _buttonTitle ?: @"SIM 卡与 PIN";
-    for (UIBarButtonItem *item in before) if (item.target == self) { item.title = title; return; }
-    UIBarButtonItem *button = [[[UIBarButtonItem alloc] initWithTitle:title style:UIBarButtonItemStylePlain
-                                                              target:self action:@selector(showStatus)] autorelease];
-    vc.navigationItem.rightBarButtonItems = [before arrayByAddingObject:button];
+    UIWindow *window = [self settingsWindow];
+    if (!window) {
+        static dispatch_once_t waiting;
+        dispatch_once(&waiting, ^{ reportEntry("awaiting-window"); });
+        return;
+    }
+    UIViewController *root = window.rootViewController;
+    UIView *host = root.view;
+    UIButton *button = objc_getAssociatedObject(root, &entryKey);
+    if (button.superview == host) {
+        if (host.subviews.lastObject != button) [host bringSubviewToFront:button];
+        return;
+    }
+    if (!button) {
+        UIButtonConfiguration *config = [UIButtonConfiguration tintedButtonConfiguration];
+        config.title = @"SIM 卡与 PIN";
+        button = [UIButton buttonWithConfiguration:config primaryAction:nil];
+        button.accessibilityIdentifier = @"ThorSIMStatusEntry";
+        [button addTarget:self action:@selector(tapEntry:) forControlEvents:UIControlEventTouchUpInside];
+        button.translatesAutoresizingMaskIntoConstraints = NO;
+        objc_setAssociatedObject(root, &entryKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIEdgeInsets insets = root.additionalSafeAreaInsets;
+        insets.bottom += 52;
+        root.additionalSafeAreaInsets = insets;
+    }
+    [host addSubview:button];
+    UILayoutGuide *safe = window.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [button.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [button.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [button.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-4],
+        [button.heightAnchor constraintEqualToConstant:44]
+    ]];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ reportEntry("attached"); });
 }
 - (void)reportPrompt:(const char *)event slot:(unsigned)slot {
     char line[96];
@@ -298,19 +306,33 @@ static NSString *lockTitle(NSData *data) {
 @end
 
 void thorInstallSIMStatus(void) {
-    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.Preferences"]) return;
-    [NSNotificationCenter.defaultCenter addObserverForName:NSBundleDidLoadNotification object:nil queue:nil
-        usingBlock:^(__unused NSNotification *note) { installLockedPlanQueries(); }];
-    installLockedPlanQueries();
-    ThorSIMStatus *status = [ThorSIMStatus shared];
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
-        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *unused __attribute__((unused))) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [status activate]; });
-        }];
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil
-        queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) { [status deactivate]; }];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) [status activate];
+    // The caller already checked the executable name and the main thread.
+    // The bundle and its first content window may not exist in the constructor.
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:NSBundleDidLoadNotification object:nil queue:nil
+            usingBlock:^(__unused NSNotification *note) { installLockedPlanQueries(); }];
+        installLockedPlanQueries();
+        ThorSIMStatus *status = [ThorSIMStatus shared];
+        for (NSNotificationName name in @[UIApplicationDidBecomeActiveNotification, UISceneDidActivateNotification,
+                                          UIWindowDidBecomeKeyNotification, UIWindowDidBecomeVisibleNotification]) {
+            [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ [status installButton]; });
+                    if ([note.name isEqual:UIApplicationDidBecomeActiveNotification]) {
+                        // Settings can replace its launch controller after the scene is active.
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
+                                [status installButton];
+                        });
+                    }
+                }];
+        }
+        [center addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *note) { [status deactivate]; }];
+        reportEntry("registered");
+        dispatch_async(dispatch_get_main_queue(), ^{ [status installButton]; });
     });
 }
 void thorSIMDidNavigate(void) {
