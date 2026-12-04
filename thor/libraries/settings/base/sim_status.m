@@ -185,7 +185,7 @@ static NSString *lockTitle(NSData *data) {
     UIViewController *vc = [self visibleController];
     if (!vc || !vc.navigationController || [vc isKindOfClass:UIAlertController.class]) return;
     NSArray *before = vc.navigationItem.rightBarButtonItems ?: @[];
-    NSString *title = _buttonTitle ?: @"SIM 状态";
+    NSString *title = _buttonTitle ?: @"SIM 卡与 PIN";
     for (UIBarButtonItem *item in before) if (item.target == self) { item.title = title; return; }
     UIBarButtonItem *button = [[[UIBarButtonItem alloc] initWithTitle:title style:UIBarButtonItemStylePlain
                                                               target:self action:@selector(showStatus)] autorelease];
@@ -202,8 +202,22 @@ static NSString *lockTitle(NSData *data) {
     ++_promptSerial;
     _promptPending = NO;
     _promptNotice = notice;
-    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
-        [self showStatus];
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    // A local phone-service error can arrive while UIKit is dismissing the chooser.
+    UIViewController *visible = [self visibleController];
+    if ([visible isKindOfClass:UIAlertController.class]) {
+        if ([visible isBeingDismissed]) {
+            id<UIViewControllerTransitionCoordinator> transition = visible.transitionCoordinator;
+            if ([transition animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                if (_promptNotice == notice) [self showStatus];
+            }]) return;
+        } else if ([visible.title isEqualToString:@"Thor SIM 状态"]) {
+            UIAlertController *alert = (UIAlertController *)visible;
+            alert.message = notice;
+            return;
+        }
+    }
+    [self showStatus];
 }
 - (void)requestPIN:(unsigned)slot {
     if (_promptPending) return;
