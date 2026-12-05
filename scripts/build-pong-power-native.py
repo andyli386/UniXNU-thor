@@ -45,7 +45,7 @@ def main():
   print(f'Audio firmware not found at {audio_container}; writing empty profile header')
   (out/'PongAmpProfiles.h').write_text('#pragma once\n#define PONG_AMP_PROFILE_COUNT 0\n')
  objects=[]
- for name in ('QcomSmem.c','QcomGlink.c','QcomSmp2p.c','ShengGpr.c','ThorBatterySource.cpp','GeniI2c.c','ThorUsbConsole.cpp','PongPlatformResources.cpp'):
+ for name in ('QcomSmem.c','QcomGlink.c','QcomSmp2p.c','ShengGpr.c','ThorBatterySource.cpp','ThorBasebandBoard.cpp','GeniI2c.c','ThorUsbConsole.cpp','PongPlatformResources.cpp'):
   source=ROOT/'drivers/PongPower'/name;obj=out/(source.stem+'.o');cpp=source.suffix=='.cpp'
   cmd=['xcrun','clang++' if cpp else 'clang',*flags,*(['-std=gnu++17','-fno-exceptions','-fno-rtti'] if cpp else []),'-c',str(source),'-o',str(obj)]
   if name=='ThorUsbConsole.cpp':
@@ -53,6 +53,7 @@ def main():
    cmd.insert(2, '-I'+str(pong_paths.sheng_root()/'package'))
   r=subprocess.run(cmd,env=env,capture_output=True,text=True);(out/(source.stem+'.log')).write_text(r.stdout+r.stderr)
   if r.returncode:raise SystemExit(r.stderr)
+  if name=='ThorBasebandBoard.cpp':obj=late_init(obj,name,'ThorBasebandStaticInit')
   if name=='ThorBatterySource.cpp':obj=late_init(obj,name,'ThorBatteryStaticInit')
   if name=='PongBattery.cpp':obj=late_init(obj,name,'PongBatteryStaticInit')
   if name=='PongAudioService.cpp':obj=late_init(obj,name,'PongAudioServiceStaticInit')
