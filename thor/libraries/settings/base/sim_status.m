@@ -205,6 +205,21 @@ static void reportEntry(const char *stage) {
     if (n > 0 && (size_t)n < sizeof line)
         (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
 }
+- (void)reportService:(const char *)stage slot:(unsigned)slot error:(NSError *)error {
+    const char *domain = "none";
+    if (error) {
+        domain = "other";
+        for (NSString *known in @[NSPOSIXErrorDomain, NSCocoaErrorDomain, NSOSStatusErrorDomain,
+                                  @"kCTErrorDomain", @"com.apple.coretelephony", @"NSMachErrorDomain"]) {
+            if ([error.domain isEqualToString:known]) { domain = known.UTF8String; break; }
+        }
+    }
+    char line[160];
+    int n = snprintf(line, sizeof line, "Pong Settings: v298 SIM slot=%u stage=%s domain=%s code=%ld",
+                     slot, stage, domain, (long)error.code);
+    if (n > 0 && (size_t)n < sizeof line)
+        (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
+}
 - (void)finishPrompt:(NSUInteger)serial notice:(NSString *)notice {
     if (serial != _promptSerial) return;
     ++_promptSerial;
@@ -227,17 +242,21 @@ static void reportEntry(const char *stage) {
     }
     [self showStatus];
 }
-- (void)requestPIN:(unsigned)slot {
-    if (_promptPending) return;
-    NSUInteger serial = ++_promptSerial;
-    _promptPending = YES;
-    _promptNotice = nil;
-    [self reportPrompt:"requested" slot:slot];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (serial != _promptSerial) return;
-        [self reportPrompt:"no-presentation-confirmed" slot:slot];
-        [self finishPrompt:serial notice:@"尚未看到系统密码窗口。请查看当前卡状态，稍后可重试。"];
-    });
+- (void)resolvePIN:(unsigned)slot serial:(NSUInteger)serial {
+    if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    UIViewController *visible = [self visibleController];
+    if (!visible || ([visible isKindOfClass:UIAlertController.class] && [visible.title isEqualToString:@"Thor SIM 状态"])) {
+        // The action runs before UIKit has necessarily begun dismissing its alert.
+        // The request's existing deadline also bounds this check.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self resolvePIN:slot serial:serial];
+        });
+        return;
+    }
+    if ([visible isKindOfClass:UIAlertController.class]) {
+        [self finishPrompt:serial notice:@"请先关闭当前弹窗，再打开 SIM 卡与 PIN。"];
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         static id<ThorSystemPINClient> client;
         static dispatch_once_t once;
@@ -249,19 +268,58 @@ static void reportEntry(const char *stage) {
         });
         dispatch_async(dispatch_get_main_queue(), ^{
             if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-            BOOL sent = thorRequestPIN(readSlots(), slot, objc_lookUpClass("CTXPCServiceSubscriptionContext"), client, ^(NSError *error) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self reportPrompt:(error ? "service-error" : "acknowledged") slot:slot];
-                    if (error && serial == _promptSerial)
-                        [self finishPrompt:serial notice:@"系统电话服务未能打开该卡的 PIN 输入窗口。"];
-                });
-            });
-            if (!sent) {
-                [self reportPrompt:"unavailable" slot:slot];
-                [self finishPrompt:serial notice:@"卡状态已变化，或系统电话服务暂不可用。"];
+            if (!thorCanRequestPIN(readSlots(), slot) ||
+                ![(id)client respondsToSelector:@selector(getSubscriptionInfo:)] ||
+                ![(id)client respondsToSelector:@selector(promptForSIMUnlock:completion:)]) {
+                [self reportService:"unavailable" slot:slot error:nil];
+                [self finishPrompt:serial notice:@"卡状态已变化，或当前电话服务无法查询此卡。"];
+                return;
             }
+            [self reportService:"query-subscriptions" slot:slot error:nil];
+            [client getSubscriptionInfo:^(id<ThorSubscriptionList> info, NSError *queryError) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+                    if (queryError) {
+                        [self reportService:"subscription-error" slot:slot error:queryError];
+                        [self finishPrompt:serial notice:@"电话服务读取订阅失败，未能打开系统 PIN 输入窗口。"];
+                        return;
+                    }
+                    BOOL ambiguous = NO;
+                    id context = thorSubscriptionForSlot(info, slot, &ambiguous);
+                    if (!context || !thorCanRequestPIN(readSlots(), slot)) {
+                        const char *stage = context ? "state-changed" : (ambiguous ? "slot-ambiguous" : "slot-unlisted");
+                        [self reportService:stage slot:slot error:nil];
+                        NSString *notice = context ? @"卡状态已变化，请重新查看。" :
+                            (ambiguous ? @"电话服务为同一卡槽返回多个订阅，无法确定应解锁哪张卡。" :
+                             @"基带已识别此卡，但电话服务还未提供此卡槽的订阅，暂时无法打开系统 PIN 输入窗口。");
+                        [self finishPrompt:serial notice:notice];
+                        return;
+                    }
+                    [self reportService:"native-requested" slot:slot error:nil];
+                    [client promptForSIMUnlock:context completion:^(NSError *error) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [self reportService:error ? "native-error" : "acknowledged" slot:slot error:error];
+                            if (error && serial == _promptSerial)
+                                [self finishPrompt:serial notice:@"电话服务已找到此卡，但未能打开系统 PIN 输入窗口。"];
+                        });
+                    }];
+                });
+            }];
         });
     });
+}
+- (void)requestPIN:(unsigned)slot {
+    if (_promptPending) return;
+    NSUInteger serial = ++_promptSerial;
+    _promptPending = YES;
+    _promptNotice = nil;
+    [self reportPrompt:"requested" slot:slot];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (serial != _promptSerial) return;
+        [self reportPrompt:"no-presentation-confirmed" slot:slot];
+        [self finishPrompt:serial notice:@"尚未看到系统密码窗口。请查看当前卡状态，稍后可重试。"];
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [self resolvePIN:slot serial:serial]; });
 }
 - (void)showStatus {
     UIViewController *vc = [self visibleController];

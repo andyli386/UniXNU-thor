@@ -2,12 +2,17 @@
 #import <Foundation/Foundation.h>
 
 @protocol ThorSlotAddress
-+ (id)contextWithSlot:(long long)slot;
+- (NSUUID *)uuid;
 - (long long)slotID;
+@end
+
+@protocol ThorSubscriptionList
+- (NSArray *)subscriptions;
 @end
 
 @protocol ThorSystemPINClient
 - (instancetype)initWithQueue:(dispatch_queue_t)queue;
+- (void)getSubscriptionInfo:(void (^)(id<ThorSubscriptionList>, NSError *))completion;
 - (void)promptForSIMUnlock:(id)context completion:(void (^)(NSError *error))completion;
 @end
 
@@ -20,15 +25,22 @@ static BOOL thorCanRequestPIN(NSData *snapshot, unsigned slot) {
            s[4] == 2 && s[7] == 1 && s[8] != 0;
 }
 
-// A locked physical SIM can lack an active subscription. Address its actual
-// one-based logical slot and let the system decide whether it can present UI.
-static BOOL thorRequestPIN(NSData *snapshot, unsigned slot, Class factory,
-                           id<ThorSystemPINClient> client, void (^reply)(NSError *)) {
-    if (!thorCanRequestPIN(snapshot, slot) ||
-        ![factory respondsToSelector:@selector(contextWithSlot:)] ||
-        ![(id)client respondsToSelector:@selector(promptForSIMUnlock:completion:)]) return NO;
-    id context = [(Class<ThorSlotAddress>)factory contextWithSlot:slot];
-    if (![context respondsToSelector:@selector(slotID)] || [(id<ThorSlotAddress>)context slotID] != slot) return NO;
-    [client promptForSIMUnlock:context completion:reply];
-    return YES;
+// Use the object issued by CoreTelephony so its subscription identity survives IPC.
+static id thorSubscriptionForSlot(id<ThorSubscriptionList> info, unsigned slot, BOOL *ambiguous) {
+    *ambiguous = NO;
+    if (slot < 1 || slot > 2 || ![(id)info respondsToSelector:@selector(subscriptions)]) return nil;
+    id items = [info subscriptions];
+    if (![items isKindOfClass:NSArray.class]) return nil;
+    id<ThorSlotAddress> found = nil;
+    for (id item in items) {
+        if (![item respondsToSelector:@selector(slotID)] || ![item respondsToSelector:@selector(uuid)]) continue;
+        id<ThorSlotAddress> candidate = item;
+        if ([candidate slotID] != slot || ![[candidate uuid] isKindOfClass:NSUUID.class]) continue;
+        if (found && ![[found uuid] isEqual:[candidate uuid]]) {
+            *ambiguous = YES;
+            return nil;
+        }
+        if (!found) found = candidate;
+    }
+    return found;
 }

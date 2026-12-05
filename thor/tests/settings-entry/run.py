@@ -17,14 +17,18 @@ shutil.copy2(here / "Info.plist", app / "Info.plist")
 source = (base / "sim_status.m").read_text()
 start = source.index("static NSData *readSlots(void)")
 end = source.index("@interface ThorPlanInstallLock", start)
-(out / "fixture.m").write_text(source[:start] + """
+source = source[:start] + """
 static BOOL fixtureLocked;
 static NSData *readSlots(void) {
     if (!fixtureLocked) return nil;
     const uint8_t slots[22] = {1,2,1,0,0,2,2,0,0,1,3,10,2,3};
     return [NSData dataWithBytes:slots length:sizeof slots];
 }
-""" + source[end:])
+""" + source[end:]
+start = source.index("            (void)dlopen", source.index("static id<ThorSystemPINClient> client;"))
+end = source.index("        });", start)
+source = source[:start] + '            client = (id)[NSClassFromString(@"FixturePhone") new];\n' + source[end:]
+(out / "fixture.m").write_text(source)
 subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-target",
                 os.uname().machine + "-apple-ios18.0-simulator", "-fblocks", "-I", str(out),
                 "-I", str(base), "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Foundation", "-lobjc",

@@ -1,5 +1,26 @@
 #import "fixture.m"
 
+// Stand in for the native service only. Use the production chooser and UIKit transitions.
+static unsigned queries, prompts;
+static BOOL omitSubscription;
+@interface FixtureSubscription : NSObject <ThorSlotAddress> @end
+@implementation FixtureSubscription
+- (long long)slotID { return 1; }
+- (NSUUID *)uuid { return [[[NSUUID alloc] initWithUUIDString:@"00000000-0000-4000-8000-000000000001"] autorelease]; }
+@end
+@interface FixturePhone : NSObject <ThorSubscriptionList> @end
+@implementation FixturePhone
+- (NSArray *)subscriptions { return omitSubscription ? @[] : @[[[[FixtureSubscription alloc] init] autorelease]]; }
+- (void)getSubscriptionInfo:(void (^)(id<ThorSubscriptionList>, NSError *))reply {
+    queries++;
+    reply(self,nil);
+}
+- (void)promptForSIMUnlock:(id)context completion:(void (^)(NSError *))reply {
+    if ([context isKindOfClass:FixtureSubscription.class]) prompts++;
+    reply([NSError errorWithDomain:NSPOSIXErrorDomain code:5 userInfo:nil]);
+}
+@end
+
 @interface CheckApp : UIResponder <UIApplicationDelegate> @end
 @implementation CheckApp @end
 
@@ -76,7 +97,29 @@ static void later(dispatch_block_t block) {
                             ![actions containsObject:@"卡槽 1 · 输入 SIM PIN"] ||
                             [actions containsObject:@"卡槽 2 · 输入 SIM PIN"]) { finish(@"FAIL slot actions"); return; }
                         [observations addObject:@"slot 1 PIN action / slot 2 no PIN action"];
-                        finish(@"PASS");
+                        ThorSIMStatus *status = [ThorSIMStatus shared];
+                        [status requestPIN:1];
+                        [status requestPIN:1]; // Duplicate tap while the chooser is still on screen.
+                        later(^{
+                            if (queries || prompts) { finish(@"FAIL requested before dismissal"); return; }
+                            [locked dismissViewControllerAnimated:YES completion:nil];
+                            later(^{
+                                UIAlertController *failed = (id)nav.presentedViewController;
+                                if (queries != 1 || prompts != 1 || ![failed isKindOfClass:UIAlertController.class] ||
+                                    ![failed.message containsString:@"已找到此卡"]) { finish(@"FAIL prompt error display"); return; }
+                                [observations addObject:@"one native request after dismissal / immediate service error visible"];
+                                omitSubscription = YES;
+                                [status requestPIN:1];
+                                [failed dismissViewControllerAnimated:YES completion:nil];
+                                later(^{
+                                    UIAlertController *absent = (id)nav.presentedViewController;
+                                    if (queries != 2 || prompts != 1 || ![absent isKindOfClass:UIAlertController.class] ||
+                                        ![absent.message containsString:@"还未提供"]) { finish(@"FAIL missing subscription"); return; }
+                                    [observations addObject:@"missing subscription visible / zero additional native prompts"];
+                                    finish(@"PASS");
+                                });
+                            });
+                        });
                     });
                 });
             }];

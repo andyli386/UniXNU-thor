@@ -11,9 +11,9 @@
       "note": "embedded with .incbin (thor_metal_pool_payload.h)"
     },
     "libpong-settings-v185.dylib": {
-      "sha256": "f950cea5e91bff6364a12b4c4a902abae4d41b5f90bff96f5cbb532baba50cdc",
-      "uuid": "6041AC6E-54B8-3163-BA5D-8B4E9BDFD21F",
-      "bytes": 129072,
+      "sha256": "8239b032a4c731975b844165c191548a92f25de470ed309832bbb1d9ee081468",
+      "uuid": "1E69DB1D-9EB8-3BCF-B051-DE532042422B",
+      "bytes": 129344,
       "script": "prepare/settings/build.sh",
       "variable": "THOR_SETTINGS_RUNTIME"
     },
