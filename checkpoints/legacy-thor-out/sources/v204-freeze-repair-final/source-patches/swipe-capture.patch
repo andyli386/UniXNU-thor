@@ -1,0 +1,299 @@
+diff --git a/build-capture.sh b/build-capture.sh
+index 7c2c96218411fd06cec291e9730eb9e5080cd1c3..708bbd51f888f9f783b12efece3f289199348b61 100755
+--- a/build-capture.sh
++++ b/build-capture.sh
+@@ -1,8 +1,8 @@
+ #!/bin/bash
+ set -euo pipefail
+ cd "$(dirname "$0")"
+-xcrun --sdk iphoneos clang -std=gnu11 -target arm64-apple-ios18.0 -Os -Wall -Wextra -Werror -dynamiclib -Wl,-no_fixup_chains -install_name /pong/libpong-console-v203.dylib console-v203.c -o libpong-console-v203.dylib
+-codesign --force --sign - --pagesize 4096 libpong-console-v203.dylib
+-codesign --verify --strict libpong-console-v203.dylib
+-xcrun dyld_info -validate_only libpong-console-v203.dylib
+-shasum -a 256 libpong-console-v203.dylib
++xcrun --sdk iphoneos clang -std=gnu11 -target arm64-apple-ios18.0 -Os -Wall -Wextra -Werror -dynamiclib -Wl,-no_fixup_chains -install_name /pong/libpong-console-v204.dylib console-v204.c -o libpong-console-v204.dylib
++codesign --force --sign - --pagesize 4096 libpong-console-v204.dylib
++codesign --verify --strict libpong-console-v204.dylib
++xcrun dyld_info -validate_only libpong-console-v204.dylib
++shasum -a 256 libpong-console-v204.dylib
+diff --git a/console-v203.c b/console-v204.c
+similarity index 100%
+rename from console-v203.c
+rename to console-v204.c
+diff --git a/swipe_runtime.h b/swipe_runtime.h
+index 235dfb23524006171043316307f8db6e7a0b9fa8..332c269ab31c5752acdeac78d8f20f6e00b532a0 100644
+--- a/swipe_runtime.h
++++ b/swipe_runtime.h
+@@ -2,6 +2,7 @@
+ #define THOR_SWIPE_RUNTIME_H
+ #include <dlfcn.h>
+ #include <notify.h>
++#include <poll.h>
+ #include "stall_store.h"
+ #include "capture_clock.h"
+ #include "swipe_watch.h"
+@@ -15,14 +16,24 @@ struct swipe_channel {
+ };
+ 
+ static bool swipe_record(struct swipe_channel *c,const char *stage,uint64_t event,unsigned reason,
+-                         uint64_t contact,uint64_t swap,uint64_t sample)
++                         uint64_t contact,uint64_t swap,uint64_t sample,const struct swipe_monitor *watch)
+ {
+-    char line[368];
++    char line[thor_line_max+1];
+     int n=snprintf(line,sizeof(line),
+-        "thor-swipe-v202 role=%s boot=%s pid=%d stage=%s event_us=%llu reason=%u contact=%llu swap=%llu sample_us=%llu\n",
++        "thor-swipe-v204 role=%s boot=%s pid=%d stage=%s event_us=%llu reason=%u contact=%llu swap=%llu sample_us=%llu\n",
+         c->role,c->boot,getpid(),stage,(unsigned long long)event,reason,
+         (unsigned long long)contact,(unsigned long long)swap,(unsigned long long)sample);
+     if (n<=0 || (size_t)n>=sizeof(line)) return false;
++    if (watch) {
++        int m=snprintf(line+n-1,sizeof(line)-(size_t)n+1,
++            " enq=%llu written=%llu write_us=%llu done_us=%llu frame=%llu panel_us=%llu scan_us=%llu\n",
++            (unsigned long long)watch->enqueued,(unsigned long long)watch->written,
++            (unsigned long long)watch->write_at,(unsigned long long)watch->done_at,
++            (unsigned long long)watch->frame,(unsigned long long)watch->panel_at,
++            (unsigned long long)watch->scan_at);
++        if (m<=0 || (size_t)m>=sizeof(line)-(size_t)n+1) return false;
++        n+=m-1;
++    }
+     if (c->fd<0) c->fd=thor_stall_open(c->role,c->boot);
+     return c->fd>=0 && thor_stall_write(c->fd,line,(size_t)n);
+ }
+@@ -33,7 +44,7 @@ static bool swipe_image_line(void *context,const char *line) {
+ }
+ static void swipe_start_record(struct swipe_channel *c) {
+     char line[256];
+-    int n=snprintf(line,sizeof(line),"thor-swipe-v202 role=%s stage=startup raw_us=%llu monotonic_ms=%llu\n",
++    int n=snprintf(line,sizeof(line),"thor-swipe-v204 role=%s stage=startup raw_us=%llu monotonic_ms=%llu\n",
+         c->role,(unsigned long long)capture_event_us(),(unsigned long long)monotonic_ms());
+     if(n>0 && (size_t)n<sizeof(line)) (void)swipe_image_line(c,line);
+ }
+@@ -44,7 +55,7 @@ static bool swipe_channel_init(struct swipe_channel *c,const char *role)
+     if (sysctlbyname("kern.bootsessionuuid",c->boot,&n,NULL,0)!=0 || n==0 || n>sizeof(c->boot)) return false;
+     c->boot[sizeof(c->boot)-1]=0;
+     if (strlen(c->boot)!=36) return false;
+-    snprintf(c->key,sizeof(c->key),"com.pong.thor.swipe-v202.%s",c->boot);
++    snprintf(c->key,sizeof(c->key),"com.pong.thor.swipe-v204.%s",c->boot);
+     return true;
+ }
+ static bool swipe_subscribe(struct swipe_channel *c)
+@@ -56,9 +67,9 @@ static bool swipe_subscribe(struct swipe_channel *c)
+     return true;
+ }
+ static void swipe_save(struct swipe_channel *c,const char *stage,uint64_t event,unsigned reason,uint64_t sample) {
+-    swipe_record(c,stage,event,reason,0,0,sample);
++    swipe_record(c,stage,event,reason,0,0,sample,NULL);
+     bool saved=thor_swipe_snapshot(c->role,c->boot,event,reason);
+-    swipe_record(c,saved?"stack-complete":"stack-failed",event,reason,0,0,sample);
++    swipe_record(c,saved?"stack-complete":"stack-failed",event,reason,0,0,capture_event_us(),NULL);
+ }
+ #include "local_health.h"
+ static void swipe_publish(enum swipe_reason reason,const struct swipe_monitor *s,uint64_t observed,void *arg)
+@@ -68,16 +79,36 @@ static void swipe_publish(enum swipe_reason reason,const struct swipe_monitor *s
+     if (!capture_fresh(uptime,s->event,10000000)) {
+         if (!c->last_rejected || (uptime>=c->last_rejected && uptime-c->last_rejected>=10000000)) {
+             c->last_rejected=uptime;
+-            swipe_record(c,"source-clock-rejected",s->event,reason,s->contact,s->swap,uptime);
++            swipe_record(c,"source-clock-rejected",s->event,reason,s->contact,s->swap,uptime,s);
+         }
+         return;
+     }
++    if (reason==SWIPE_POST_SCANOUT) {
++        swipe_record(c,"post-scanout",s->event,SWIPE_ARMED,s->contact,s->swap,s->scan_at,s);
++        return;
++    }
+     const char *stage=reason==SWIPE_ARMED?"armed":reason==SWIPE_NO_PROGRESS?"stalled":"telemetry-gap";
+     bool sent=false;
+     if (swipe_subscribe(c) && notify_set_state(c->token,s->event*4+reason)==NOTIFY_STATUS_OK)
+         sent=notify_post(c->key)==NOTIFY_STATUS_OK;
+-    swipe_record(c,stage,s->event,reason,s->contact,s->swap,s->sample_at);
+-    if (!sent) swipe_record(c,"notify-failed",s->event,reason,s->contact,s->swap,observed);
++    swipe_record(c,stage,s->event,reason,s->contact,s->swap,s->sample_at,s);
++    if (!sent) swipe_record(c,"notify-failed",s->event,reason,s->contact,s->swap,observed,s);
++}
++/* Darwin notify retains the state for startup/relaunch. A dedicated fd also
++ * wakes the existing consumer immediately between its local health checks.
++ * The check-token polling path still works when fd registration is denied. */
++static void swipe_wait(struct swipe_channel *c,int *wake_fd)
++{
++    if (*wake_fd<0) { usleep(250000); return; }
++    struct pollfd p={.fd=*wake_fd,.events=POLLIN};
++    int rc=poll(&p,1,250);
++    if (!rc || (rc<0 && errno==EINTR)) return;
++    uint32_t token;
++    if (rc>0 && (p.revents&POLLIN) && read(*wake_fd,&token,sizeof(token))==sizeof(token)) return;
++    notify_cancel(c->token);  /* releases the descriptor */
++    c->token=-1;
++    *wake_fd=-1;
++    usleep(250000);
+ }
+ static void *swipe_consume(void *role_ptr)
+ {
+@@ -85,6 +116,7 @@ static void *swipe_consume(void *role_ptr)
+     struct swipe_channel c;
+     if (!swipe_channel_init(&c,role)) return NULL;
+     swipe_start_record(&c);
++    int wake_fd=-1;
+     uint64_t last=0;
+     static struct local_health health;
+     struct thor_loaded_state images={0};
+@@ -95,6 +127,13 @@ static void *swipe_consume(void *role_ptr)
+             void (*start_snapshot)(const char *)=dlsym(RTLD_DEFAULT,"pong_boot_snapshot_start");
+             if (start_snapshot) {start_snapshot(role); started=true;}
+         }
++        if (c.token<0) {
++            int token, fd;
++            if (notify_register_file_descriptor(c.key,&fd,0,&token)==NOTIFY_STATUS_OK) {
++                c.token=token;
++                wake_fd=fd;
++            }
++        }
+         uint64_t state=0;
+         if (swipe_subscribe(&c) && notify_get_state(c.token,&state)==NOTIFY_STATUS_OK && state && state!=last) {
+             last=state;
+@@ -106,7 +145,7 @@ static void *swipe_consume(void *role_ptr)
+         }
+         if(board) thor_loaded_tick(&images,monotonic_ms(),swipe_image_line,&c);
+         local_health_tick(&health,capture_event_us(),&c);
+-        usleep(250000);
++        swipe_wait(&c,&wake_fd);
+     }
+     return NULL;
+ }
+diff --git a/swipe_watch.h b/swipe_watch.h
+index 3c955fc39fbf678e7b442b87b79b6f62d8feb235..a584361949ca643a91956272f6762bdbed41ccff 100644
+--- a/swipe_watch.h
++++ b/swipe_watch.h
+@@ -6,14 +6,15 @@
+ #include <stdbool.h>
+ #include <errno.h>
+ 
+-enum swipe_reason { SWIPE_ARMED=1, SWIPE_NO_PROGRESS=2, SWIPE_TELEMETRY_GAP=3 };
++enum swipe_reason { SWIPE_ARMED=1, SWIPE_NO_PROGRESS=2, SWIPE_TELEMETRY_GAP=3, SWIPE_POST_SCANOUT=4 };
+ struct swipe_down { uint64_t id, at, x, y; };
+ struct swipe_monitor {
+     struct swipe_down finger[16];
+     uint64_t last_release, event, notified, motion_at, sample_at, swap, contact;
+-    uint64_t prior_sample, last_input;
++    uint64_t prior_sample, last_input, release_sample;
++    uint64_t scan_at, frame, panel_at, enqueued, written, write_at, done_at, post_event;
+     int dir;
+-    bool active, repeated, have_swap;
++    bool active, repeated, have_swap, reverse_sampled;
+ };
+ typedef void (*swipe_emit)(enum swipe_reason, const struct swipe_monitor *, uint64_t, void *);
+ 
+@@ -30,14 +31,45 @@ static bool swipe_field(const char *line,const char *key,uint64_t *out)
+     *out=n;
+     return true;
+ }
++/* Keep the contact, event timestamp and baseline from the same release even
++ * when several releases arrive during one console drain. */
++static void swipe_arm_latest(struct swipe_monitor *s, uint64_t now, swipe_emit emit, void *arg)
++{
++    s->event=s->last_release;
++    s->prior_sample=s->release_sample;
++    s->notified=now;
++    emit(SWIPE_ARMED,s,now,arg);
++}
+ static void swipe_line(struct swipe_monitor *s,const char *l,swipe_emit emit,void *arg)
+ {
+     uint64_t now=0,swap=0;
+-    if (strstr(l,"THOR GPU V183: owner=backboardd ") &&
+-        swipe_field(l," now_us=",&now) && swipe_field(l," swap=",&swap)) {
++    bool gpu=strstr(l,"THOR GPU V183: owner=backboardd ")!=NULL;
++    bool scanout=strstr(l,"THOR SCANOUT V187: ") && strstr(l," state=sampled ");
++    if (gpu || scanout) {
++        if (!swipe_field(l,gpu?" now_us=":" at_us=",&now) || !swipe_field(l," swap=",&swap)) return;
++        if (scanout && now>s->scan_at) {
++            uint64_t frame,written,enqueued;
++            if (swipe_field(l," frame=",&frame) && swipe_field(l," written=",&written) &&
++                swipe_field(l," enqueued=",&enqueued)) {
++                if (s->scan_at && frame!=s->frame) s->panel_at=now;
++                if (s->scan_at && written!=s->written) s->write_at=now;
++                s->frame=frame; s->written=written; s->enqueued=enqueued; s->scan_at=now;
++            }
++        }
+         if (s->sample_at && now<=s->sample_at) return;
+         if (!s->have_swap || s->swap!=swap) s->motion_at=now;
+         s->have_swap=true; s->swap=swap; s->sample_at=now;
++        /* Save the first physical scanout after each selected swipe on the
++         * producer alone. This requires neither notification nor thread stacks. */
++        if (scanout && s->scan_at==now && s->active && s->event==s->last_release &&
++            s->event && s->post_event!=s->event && now>=s->event) {
++            s->post_event=s->event;
++            emit(SWIPE_POST_SCANOUT,s,now,arg);
++        }
++        return;
++    }
++    if (strstr(l,"PONG TOUCH FRAME: ") || strstr(l,"PONG TOUCH FRAME GAP: ")) {
++        if (swipe_field(l," done_us=",&now) && now>s->done_at) s->done_at=now;
+         return;
+     }
+     uint64_t type,id,finger,x,y,sent;
+@@ -56,26 +88,52 @@ static void swipe_line(struct swipe_monitor *s,const char *l,swipe_emit emit,voi
+     d->id=0;
+     if (now<=down || now-down>1000000 || abs(dx)<8000 || abs(dx)<2*abs(dy)) return;
+     int dir=dx>0?1:-1;
+-    s->dir=dir; s->last_release=now;
++    if (now<=s->last_release) return;
++    bool new_burst=!s->active || now-s->last_release>2000000;
++    bool reversal=!new_burst && dir!=s->dir;
++    s->dir=dir;
++    s->last_release=now;
++    s->release_sample=s->sample_at;
+     s->contact=id;
+-    if (s->active) {s->repeated=true; return;}
+-    if (s->notified && (now<=s->notified || now-s->notified<5000000)) return;
+-    s->active=true; s->event=now; s->notified=now; s->prior_sample=s->sample_at;
+-    s->repeated=false;
+-    emit(SWIPE_ARMED,s,now,arg);
++    if (new_burst) {
++        s->active=true;
++        s->repeated=false;
++        s->reverse_sampled=false;
++        swipe_arm_latest(s,now,emit,arg);
++    } else {
++        s->repeated=true;
++        if (reversal && !s->reverse_sampled) {
++            s->reverse_sampled=true;
++            swipe_arm_latest(s,now,emit,arg);
++        }
++    }
+ }
+ static void swipe_tick(struct swipe_monitor *s,uint64_t now,swipe_emit emit,void *arg)
+ {
+-    if (!s->active || now<s->event || now-s->event<2500000) return;
+-    // The diagnostic notification and event ID remain anchored to the first
+-    // alternating pair. A final healthy swap may precede a later horizontal
+-    // gesture in the same burst. Require no progress after that newer gesture.
+-    if (now-s->event>6000000) {s->active=false; return;}
++    if (!s->active || now<s->last_release || now<s->notified) return;
++    /* For a sustained burst retain its latest release once every two seconds,
++     * instead of taking a whole-process stack (and syncing it) on each input. */
++    if (s->last_release>s->event && now-s->notified>=2000000 &&
++        now-s->last_release<=2500000) {
++        swipe_arm_latest(s,now,emit,arg);
++        return;
++    }
++    if (now-s->last_release<2500000) return;
++    if (now-s->last_release>6000000) {s->active=false; return;}
++    s->event=s->last_release;
++    s->prior_sample=s->release_sample;
+     if (s->sample_at<=s->prior_sample || s->sample_at<s->event ||
+         (now>=s->sample_at && now-s->sample_at>2000000)) {
+-        emit(SWIPE_TELEMETRY_GAP,s,now,arg);
++        /* Both kernel observers stop when the post-touch window expires.
++         * A drained write queue and an advancing panel after the final input
++         * distinguish that idle window from losing all progress telemetry. */
++        bool drained=s->scan_at>=s->last_release && s->panel_at>=s->last_release &&
++                     (s->write_at>=s->last_release || s->done_at>=s->last_release) &&
++                     s->enqueued==s->written;
++        if (!drained) emit(SWIPE_TELEMETRY_GAP,s,now,arg);
+         s->active=false;
+     } else if (s->repeated && s->have_swap && s->last_release>=s->motion_at &&
++               s->last_release>=s->write_at && s->last_release>=s->done_at &&
+                s->sample_at>=s->last_release && now>=s->motion_at && now-s->motion_at>=2250000) {
+         emit(SWIPE_NO_PROGRESS,s,now,arg);
+         s->active=false;

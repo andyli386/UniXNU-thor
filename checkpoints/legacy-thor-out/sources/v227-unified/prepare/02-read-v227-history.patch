@@ -1,0 +1,18 @@
+--- a/read-witness.py
++++ b/read-witness.py
+@@ -25,12 +25,14 @@
+     v224 = runpy.run_path(str(reader / "history_v224.py"))["inventory"](args.capture, rows)
+     v225 = runpy.run_path(str(reader / "history_v225.py"))["inventory"](args.capture, rows)
+     v226 = runpy.run_path(str(reader / "history_v226.py"))["inventory"](args.capture, rows)
++    v227 = runpy.run_path(str(reader / "history_v227.py"))["inventory"](args.capture, rows)
+     if (boot != legacy["confirmed_v219"] and boot not in current["corroborated_v220"]
+             and boot not in latest["corroborated_v221"] and boot not in v222["corroborated_v222"]
+             and boot not in v223["corroborated_v223"]
+             and boot not in v224["corroborated_v224"]
+             and boot not in v225["corroborated_v225"]
+-            and boot not in v226["corroborated_v226"]):
++            and boot not in v226["corroborated_v226"]
++            and boot not in v227["corroborated_v227"]):
+         raise ValueError("Requested boot is absent from both verified console histories")
+ report = runpy.run_path(str(reader / "freeze-evidence.py"))["report"](args.capture, boot)
+ startup, readings, errors = set(), [], {}

@@ -1,0 +1,65 @@
+--- a/translator/crates/metal2vulkan-runtime/src/texture.rs
++++ b/translator/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1592,7 +1592,6 @@
+     /// runtime extension, for a caller's helper texture).
+     pub fn new_texture(&self, descriptor: &TextureDescriptor) -> Result<Texture, Error> {
+         const CALL: &str = "new_texture";
+-        self.keep_room();
+         let descriptor = &self.texture_options(CALL, descriptor)?;
+         // An `Outside` texture takes no ID, so no ID's limit applies.
+         if descriptor.placement != IdPlacement::Outside {
+@@ -1605,6 +1604,7 @@
+         }
+         let texture = self.texture_as(CALL, descriptor, IdUse::Program(descriptor.placement))?;
+         self.take_device_sampler();
++        self.keep_room();
+         Ok(texture)
+     }
+ 
+--- a/translator/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/translator/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -1830,13 +1830,13 @@
+     /// answers nil, its validation stopping it), `Memoryless` storage
+     /// (`Invalid`).
+     pub fn new_buffer(&self, length: u64, options: ResourceOptions) -> Result<Buffer, Error> {
+-        self.keep_room();
+         let options = self.own_memory_options("new_buffer", options)?;
+         let (buffer, class) =
+             self.buffer_of_length("new_buffer", length, options, AddressPlacement::Any)?;
+         self.degrade_system_memory(&buffer, class, || {
+             format!("a `Shared` buffer of {length} bytes")
+         });
++        self.keep_room();
+         Ok(self.visible(buffer))
+     }
+ 
+--- a/translator/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
++++ b/translator/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+@@ -197,7 +197,6 @@
+         descriptor: BufferDescriptor<'_>,
+     ) -> Result<Buffer, Error> {
+         const CALL: &str = "new_buffer_with_descriptor";
+-        self.keep_room();
+         let BufferDescriptor {
+             length,
+             resource_options,
+@@ -265,6 +264,7 @@
+         if let Some(token) = range_token {
+             buffer.keep_range_token(token)?;
+         }
++        self.keep_room();
+         Ok(self.visible(buffer))
+     }
+ 
+@@ -277,10 +277,10 @@
+         options: ResourceOptions,
+     ) -> Result<Buffer, Error> {
+         const CALL: &str = "new_buffer_with_bytes";
+-        self.keep_room();
+         let options = self.own_memory_options(CALL, options)?;
+         let bytes = HostBytes::from_slice(bytes);
+         let buffer = self.buffer_with_bytes(CALL, bytes, options, AddressPlacement::Any)?;
++        self.keep_room();
+         Ok(self.visible(buffer))
+     }
+ 

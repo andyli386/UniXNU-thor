@@ -1,0 +1,12 @@
+--- a/read-witness.py
++++ b/read-witness.py
+@@ -19,7 +19,8 @@
+     rows = volume["files"]
+     legacy = runpy.run_path(str(reader / "legacy_history.py"))["inventory"](args.capture, rows)
+     current = runpy.run_path(str(reader / "history.py"))["inventory"](args.capture, rows)
+-    if boot != legacy["confirmed_v219"] and boot not in current["corroborated_v220"]:
++    latest = runpy.run_path(str(reader / "history_v221.py"))["inventory"](args.capture, rows)
++    if boot != legacy["confirmed_v219"] and boot not in current["corroborated_v220"] and boot not in latest["corroborated_v221"]:
+         raise ValueError("Requested boot is absent from both verified console histories")
+ report = runpy.run_path(str(reader / "freeze-evidence.py"))["report"](args.capture, boot)
+ startup, readings, errors = set(), [], {}

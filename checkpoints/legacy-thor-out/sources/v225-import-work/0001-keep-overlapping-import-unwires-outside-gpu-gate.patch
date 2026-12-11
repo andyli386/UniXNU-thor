@@ -1,0 +1,48 @@
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
+@@ -312,7 +312,7 @@
+     bool live_=false;
+     bool closing_=false;
+     bool closeActive_=false; // Protected by the shared device gate.
+-    bool unwiringImport_=false; // At most one ordinary import unwires outside the gate per connection.
++    unsigned pendingImportUnwires_=0; // One per detached live BO. Protected by g.lock.
+     bool cpuMappingActive_=false; // Protected by the shared device gate.
+     bool handoffOnly_=false;
+     IOBufferMemoryDescriptor *traceSnapshots_[2]{};
+@@ -526,7 +526,7 @@
+     closeActive_=true;
+     __atomic_store_n(&closing_,true,__ATOMIC_RELEASE);
+     // Stop new calls before waiting. The finishing BoFree only needs g.lock.
+-    while(unwiringImport_)IOLockSleep(g.lock,&unwiringImport_,THREAD_UNINT);
++    while(pendingImportUnwires_)IOLockSleep(g.lock,&pendingImportUnwires_,THREAD_UNINT);
+     IOLockUnlock(g.lock);
+     if(handoffOnly_ && handoffTask_) {pong_scanout_disconnect(handoffTask_);handoffTask_=nullptr;}
+     const IOReturn unmap=dropViews(0);
+@@ -1406,7 +1406,7 @@
+                 timing.extent(connection->core_,input);
+             connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
+             if(method==NativeAdrenoMethodBoFree)
+-                connection->core_->collectFreedPages(&freed,connection->unwiringImport_?nullptr:&retiredImport);
++                connection->core_->collectFreedPages(&freed,&retiredImport);
+             timing.largeMap=method==NativeAdrenoMethodBoMap && timing.bytes>=32u*1024u*1024u;
+             timing.largeFree=method==NativeAdrenoMethodBoFree && timing.bytes>=16u*1024u*1024u;
+             const auto operation=timing.largeFree?BoVmPhases::Unmap:BoVmPhases::Map;
+@@ -1421,15 +1421,15 @@
+             if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
+                 if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
+         if(retiredImport) {
+-            connection->unwiringImport_=true;
++            ++connection->pendingImportUnwires_;
+             timing.unlock();
+             const uint64_t start=timing.operation?BoTiming::now():0;
+             const IOReturn completion=retiredImport->complete();
+             if(start)timing.unwire=BoTiming::now()-start;
+             timing.lock();
+             status=connection->core_->finishImportFree(freedHandle,retiredImport,completion);
+-            connection->unwiringImport_=false;
+-            IOLockWakeup(g.lock,&connection->unwiringImport_,false);
++            if(--connection->pendingImportUnwires_==0)
++                IOLockWakeup(g.lock,&connection->pendingImportUnwires_,false);
+             timing.unlock();
+             if(!status) {
+                 const uint64_t began=timing.operation?BoTiming::now():0;

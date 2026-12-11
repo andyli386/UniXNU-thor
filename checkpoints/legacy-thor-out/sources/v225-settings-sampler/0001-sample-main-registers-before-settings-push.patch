@@ -1,0 +1,276 @@
+--- a/build-settings-trace.sh
++++ b/build-settings-trace.sh
+@@ -7,7 +7,7 @@
+ trap 'rm -rf "$tmp"' EXIT
+ xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -Os -dynamiclib -Wall -Wextra -Werror \
+   -Wl,-no_fixup_chains -install_name /pong/libpong-settings-v185.dylib \
+-  -lobjc -framework UIKit -framework Foundation -fblocks settings_trace18.c navigation_completion185.m general_prefetch223.m window_cpu223.m -o "$tmp/libpong-settings-v185.dylib"
++  -lobjc -framework UIKit -framework Foundation -fblocks settings_trace18.c navigation_completion185.m general_prefetch223.m window_cpu223.m tap_pc225.c -o "$tmp/libpong-settings-v185.dylib"
+ codesign --force --sign - --pagesize 4096 "$tmp/libpong-settings-v185.dylib"
+ codesign --verify --strict "$tmp/libpong-settings-v185.dylib"
+ xcrun dyld_info -validate_only "$tmp/libpong-settings-v185.dylib"
+--- a/settings_trace18.c
++++ b/settings_trace18.c
+@@ -6,6 +6,7 @@
+ #include <mach/mach_time.h>
+ #include "navigation_completion185.h"
+ #include "window_cpu223.h"
++#include "tap_pc225.h"
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
+ #include <objc/runtime.h>
+@@ -249,6 +250,7 @@
+             " send_cpu_us=%" PRId64 " in_window=%u", span->sequence,span->thread_id,
+             r->touch_us,r->window_us,span->nav_started_us,r->cpu_us,r->send_wall_us,r->send_cpu_us,r->in_window);
+         report(line,n);
++        settings_pc225_report(r->pc_token,span->sequence,r->touch_us,r->window_us,span->nav_started_us);
+     }
+ }
+ 
+@@ -319,6 +321,7 @@
+     if (navigation) {
+         span->nav_started_us = uptime_us();
+         if(method==NAV_PUSH)match_window_cpu223(span->nav_started_us,&span->window_cpu);
++        else (void)settings_pc225_end();
+         if(slot+1==TRACE_NAV_SPANS)stop_window_cpu223();
+     }
+     span->started_ms = monotonic_ms();
+@@ -559,6 +562,7 @@
+         (void)mach_port_deallocate(mach_task_self(), main_thread);
+         return;
+     }
++    settings_pc225_init(main_thread,trace_queue,report);
+     dispatch_async_f(trace_queue, NULL, started_report);
+     _dyld_register_func_for_add_image(image_added);
+ }
+--- /dev/null
++++ b/tap_pc225.c
+@@ -0,0 +1,145 @@
++/* SPDX-License-Identifier: MIT */
++#include "tap_pc225.h"
++#include "window_cpu223.h"
++#include <execinfo.h>
++#include <inttypes.h>
++#include <mach/arm/thread_status.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++#include <uuid/uuid.h>
++
++enum { TapBudget = 6, Points = 2, LatestUs = 350000 };
++static const unsigned delays_ms[Points] = {45, 145};
++
++struct pc_point {
++    unsigned token;
++    uint64_t first_us, last_us;
++    struct image_offset addresses[2];
++};
++
++struct pc_event {
++    uint64_t touch_us, window_us;
++    struct pc_point points[Points];
++};
++
++/* The main thread publishes each slot once. Only the serial diagnostic
++ * queue writes the point times/addresses and later emits them at a matched push. */
++static struct pc_event events[TapBudget];
++static unsigned used;
++static _Atomic(unsigned) active;
++static thread_t main_port;
++static dispatch_queue_t diagnostic_queue;
++static void (*write_line)(char *, int);
++
++void settings_pc225_init(thread_t port, dispatch_queue_t queue, void (*writer)(char *, int))
++{
++    main_port = port;
++    diagnostic_queue = queue;
++    write_line = writer;
++}
++
++unsigned settings_pc225_end(void)
++{
++    return atomic_exchange_explicit(&active, 0, memory_order_acq_rel);
++}
++
++#ifndef THOR_PC225_TEST
++static bool sample_registers(struct image_offset addresses[2])
++{
++    arm_thread_state64_t state = {0};
++    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
++    if (thread_get_state(main_port, ARM_THREAD_STATE64, (thread_state_t)&state, &count) != KERN_SUCCESS ||
++        count != ARM_THREAD_STATE64_COUNT)
++        return false;
++    void *pcs[2] = {(void *)arm_thread_state64_get_pc(state), (void *)arm_thread_state64_get_lr(state)};
++    backtrace_image_offsets(pcs, addresses, 2);
++    return true;
++}
++#else
++static bool sample_registers(struct image_offset addresses[2]);
++#endif
++
++static void capture(void *arg)
++{
++    struct pc_point *point = arg;
++    unsigned token = point->token;
++    if (atomic_load_explicit(&active, memory_order_acquire) != token)
++        return;
++    const uint64_t window = events[token - 1].window_us;
++    uint64_t first = settings_trace_uptime223();
++    if (first < window || first - window > LatestUs)
++        return;
++
++    struct image_offset addresses[2] = {0};
++    if (!sample_registers(addresses))
++        return;
++    uint64_t last = settings_trace_uptime223();
++    if (last < first || last - window > LatestUs ||
++        atomic_load_explicit(&active, memory_order_acquire) != token)
++        return;
++    memcpy(point->addresses, addresses, sizeof addresses);
++    point->first_us = first;
++    point->last_us = last;
++}
++
++#ifndef THOR_PC225_TEST
++static void schedule(unsigned delay, struct pc_point *point)
++{
++    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_MSEC),
++        diagnostic_queue, point, capture);
++}
++#else
++static void schedule(unsigned delay, struct pc_point *point);
++#endif
++
++void settings_pc225_arm(uint64_t touch, uint64_t window)
++{
++    if (used == TapBudget || !diagnostic_queue || !MACH_PORT_VALID(main_port) ||
++        !touch || !window || touch > window)
++        return;
++    unsigned token = ++used;
++    struct pc_event *event = &events[token - 1];
++    event->window_us = window;
++    event->touch_us = touch;
++    for (unsigned i = 0; i < Points; ++i)
++        event->points[i].token = token;
++    atomic_store_explicit(&active, token, memory_order_release);
++    for (unsigned i = 0; i < Points; ++i)
++        schedule(delays_ms[i], &event->points[i]);
++}
++
++static void image_label(const struct image_offset *addr, char out[48])
++{
++    if (uuid_is_null(addr->uuid)) {
++        strcpy(out, "-");
++        return;
++    }
++    uuid_string_t uuid;
++    uuid_unparse_upper(addr->uuid, uuid);
++    (void)snprintf(out, 48, "%s+%" PRIx32, uuid, addr->offset);
++}
++
++void settings_pc225_report(unsigned token, unsigned id, uint64_t touch,
++                           uint64_t window, uint64_t push)
++{
++    if (!token || token > TapBudget || !write_line)
++        return;
++    const struct pc_event *event = &events[token - 1];
++    if (touch != event->touch_us || window != event->window_us || push < window)
++        return;
++    for (unsigned i = 0; i < Points; ++i) {
++        const struct pc_point *p = &event->points[i];
++        if (!p->first_us || p->first_us < window || p->last_us < p->first_us || p->last_us >= push)
++            continue;
++        char pc[48], lr[48], line[256];
++        image_label(&p->addresses[0], pc);
++        image_label(&p->addresses[1], lr);
++        int len = snprintf(line, sizeof line, "Pong Settings: Trace tapPC225 id=%u ui=%" PRIu64
++            " w=%" PRIu64 " push=%" PRIu64 " n=%u first=%" PRIu64 " last=%" PRIu64
++            " pc=%s lr=%s", id, touch, window, push, i + 1, p->first_us, p->last_us, pc, lr);
++        if (len > 0 && (size_t)len < sizeof line)
++            write_line(line, len);
++    }
++}
+--- /dev/null
++++ b/tap_pc225.h
+@@ -0,0 +1,14 @@
++#ifndef THOR_TAP_PC225_H
++#define THOR_TAP_PC225_H
++#include <stdint.h>
++#include <dispatch/dispatch.h>
++#include <mach/mach.h>
++
++#define PC225_LOCAL __attribute__((visibility("hidden")))
++PC225_LOCAL void settings_pc225_init(thread_t main_port, dispatch_queue_t diagnostic_queue,
++    void (*write_line)(char *, int));
++PC225_LOCAL void settings_pc225_arm(uint64_t touch_us, uint64_t window_us);
++PC225_LOCAL unsigned settings_pc225_end(void);
++PC225_LOCAL void settings_pc225_report(unsigned token, unsigned nav_id, uint64_t touch_us,
++    uint64_t window_us, uint64_t push_us);
++#endif
+--- a/window_cpu223.h
++++ b/window_cpu223.h
+@@ -6,7 +6,7 @@
+ struct window_cpu_receipt {
+     uint64_t touch_us, window_us;
+     int64_t cpu_us, send_wall_us, send_cpu_us;
+-    unsigned in_window;
++    unsigned in_window, pc_token;
+ };
+ THOR_WINDOW_LOCAL bool install_window_cpu223(void);
+ THOR_WINDOW_LOCAL void match_window_cpu223(uint64_t push_us, struct window_cpu_receipt *result);
+--- a/window_cpu223.m
++++ b/window_cpu223.m
+@@ -1,4 +1,5 @@
+ #include "window_cpu223.h"
++#include "tap_pc225.h"
+ #ifndef THOR_WINDOW_HOST
+ #import <UIKit/UIKit.h>
+ #else
+@@ -65,6 +66,7 @@
+     // Any intervening touch invalidates the previous association, including
+     // a nested dispatch, a second finger or delivery to another window.
+     pending.start=0;
++    (void)settings_pc225_end();
+     if(accepted>=WindowBudget) {
+         send(window,selector,event);
+         return;
+@@ -84,6 +86,7 @@
+                 pending.cpu=cpu_clock();
+                 pending.end=0;
+                 pending.end_cpu=UINT64_MAX;
++                settings_pc225_arm(stamp,pending.start);
+             } else stamp=0;
+         }
+     }
+@@ -94,7 +97,7 @@
+         returned=true;
+     } @finally {
+         --depth;
+-        if(!returned)pending.start=0;
++        if(!returned){pending.start=0;(void)settings_pc225_end();}
+         if(returned && stamp && pending.start && pending.timestamp==stamp) {
+             pending.end_cpu=cpu_clock();
+             pending.end=settings_trace_uptime223();
+@@ -105,10 +108,12 @@
+ void match_window_cpu223(uint64_t push_us,struct window_cpu_receipt *out)
+ {
+     if(!pthread_main_np() || !out || !pending.start) return;
++    unsigned token=settings_pc225_end();
+     uint64_t start=pending.start;
+     pending.start=0;
+     if(depth>1 || push_us<start || push_us-start>MaxAgeUs) return;
+     uint64_t now=cpu_clock();
++    out->pc_token=token;
+     out->touch_us=pending.timestamp;
+     out->window_us=start;
+     out->cpu_us=delta_us(pending.cpu,now);
+@@ -119,7 +124,7 @@
+ }
+ void stop_window_cpu223(void)
+ {
+-    if(pthread_main_np()) {stopped=true;pending.start=0;}
++    if(pthread_main_np()) {stopped=true;pending.start=0;(void)settings_pc225_end();}
+ }
+ 
+ bool install_window_cpu223(void)

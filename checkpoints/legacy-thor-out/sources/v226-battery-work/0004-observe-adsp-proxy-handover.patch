@@ -1,0 +1,119 @@
+--- a/drivers/PongPower/QcomSmem.h
++++ b/drivers/PongPower/QcomSmem.h
+@@ -47,6 +47,7 @@
+ /* Caller holds the hardware SMEM lock for prepare; edge_state only samples. */
+ int qcom_smem_adsp_prepare_cold(const QcomSmem *smem, QcomAdspColdOwner *owner);
+ int qcom_smem_adsp_edge_state(const QcomSmem *smem, const QcomAdspColdOwner *owner);
++int qcom_smem_adsp_handover(const QcomSmem *smem, const QcomAdspColdOwner *owner);
+ /* Allocates an uncached item of size bytes (rounded up to 8). QcomSmemExists if it is there already (not an error for callers that
+  * only need it to exist). Hardware mutex held by the caller. */
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t size);
+--- a/drivers/PongPower/ThorBatterySource.cpp
++++ b/drivers/PongPower/ThorBatterySource.cpp
+@@ -38,7 +38,10 @@
+         if (s.has(ThorGauge::Status) && s.values[ThorGauge::Status] != 0)
+             setIsCharging(s.values[ThorGauge::Status] == 1);
+         else clearOptional(chargingKey);
+-        if (s.has(ThorGauge::UsbOnline)) setExternalConnected(s.values[ThorGauge::UsbOnline] == 1);
++        // Thor can charge wirelessly. USB online=0 cannot establish that every
++        // charging input is absent. Charging itself proves a connected supply.
++        if ((s.has(ThorGauge::UsbOnline) && s.values[ThorGauge::UsbOnline]) ||
++            (s.has(ThorGauge::Status) && s.values[ThorGauge::Status]==1)) setExternalConnected(true);
+         else clearOptional(externalConnectedKey);
+         updateStatus();
+     }
+@@ -216,9 +219,10 @@
+     IOLog("THOR BATTERY V226: edge=%u partition=%d slave=%#x glink_checked=%u glink_items=%#x\n",
+           unsigned(connected),partition,edge.peerBits,unsigned(edge.checkedGlink),edge.found);
+     const char *reason = "no-adsp-edge";
+-    unsigned idle = 0;
++    unsigned idle = 0, disabled = 0;
+     // No transaction ID in this PMIC protocol. After a timeout, close the
+-    // session rather than allowing a late response to match a later request.
++    // session on a mandatory timeout. Retire an unanswered optional field for
++    // this channel lifetime: its distinct opcode/property can never match again.
+     while (connected && !edge.down && inbound(p)) {
+         if (!edge.link.rx.data) {
+             uint32_t rx,bytes;
+@@ -229,6 +233,7 @@
+         }
+         if (qcom_glink_poll(&edge.link)<0) { reason="invalid-frame"; break; }
+         if (edge.down) { reason="channel-closed"; break; }
++        edge.cycle.skipDisabled(disabled);
+         if (edge.channel->up && edge.cycle.cursor == ThorGauge::FieldCount) {
+             publish();
+             edge.cycle = {};
+@@ -244,7 +249,11 @@
+                 idle = 0;
+             }
+         }
+-        if (++idle >= 150) { reason="peer-timeout"; break; }
++        if (++idle >= 150) {
++            if (edge.channel->up && edge.cycle.retireOptional(disabled)) { idle=0; continue; }
++            reason="peer-timeout";
++            break;
++        }
+         IOSleep(20);
+     }
+     withdraw();
+@@ -304,6 +313,9 @@
+     if (__atomic_load_n(&prepared,__ATOMIC_ACQUIRE)!=2) return QcomSmemInvalidSignal;
+     return qcom_smem_adsp_edge_state(&coldSmem,&coldOwner);
+ }
++extern "C" bool pong_thor_adsp_proxy_handover() {
++    return __atomic_load_n(&prepared,__ATOMIC_ACQUIRE)==2 && qcom_smem_adsp_handover(&coldSmem,&coldOwner);
++}
+ extern "C" void pong_thor_adsp_ready_notify() {
+     if (pong_thor_adsp_edge_state()!=1) return;
+     __atomic_store_n(&coldReleased,1,__ATOMIC_RELEASE);
+--- a/drivers/PongPower/ThorBatteryReading.h
++++ b/drivers/PongPower/ThorBatteryReading.h
+@@ -40,6 +40,16 @@
+         sent = false;
+         return true;
+     }
++    bool retireOptional(unsigned &disabled) {
++        if (cursor < Status || cursor >= FieldCount) return false;
++        disabled |= 1u << cursor;
++        ++cursor;
++        sent = false;
++        return true;
++    }
++    void skipDisabled(unsigned disabled) {
++        while (cursor < FieldCount && (disabled & (1u << cursor))) ++cursor;
++    }
+     bool has(Field f) const { return (valid & (1u << f)) != 0; }
+     bool measured() const { return has(Present) && values[Present] == 1 && has(Capacity); }
+     unsigned percent() const { return (values[Capacity] + 50) / 100; }
+--- a/drivers/PongPower/ThorAdspCold.inc
++++ b/drivers/PongPower/ThorAdspCold.inc
+@@ -69,8 +69,9 @@
+     return 0;
+ }
+ 
+-int qcom_smem_adsp_edge_state(const QcomSmem *s,const QcomAdspColdOwner *owner)
++static int adsp_live_snapshot(const QcomSmem *s,const QcomAdspColdOwner *owner,uint32_t *signals)
+ {
++    if (signals) *signals=0;
+     if (!owner || !owner->part) return QcomSmemInvalidSignal;
+     QcomSmemPartition p;
+     int rc=adsp_partition(s,&p);
+@@ -110,5 +111,18 @@
+     if (rd(s,at+4)!=version || rd(s,at+12)!=counts) return QcomSmemUnstable;
+     if (!matches) return QcomSmemUnpublished;
+     if (matches!=1 || (bits & ((1u<<0)|(1u<<3)|(1u<<7)))) return 2;
++    if (signals) *signals=bits;
+     return bits & (1u<<1) ? 1 : QcomSmemUnpublished;
+ }
++
++int qcom_smem_adsp_edge_state(const QcomSmem *s,const QcomAdspColdOwner *owner)
++{
++    return adsp_live_snapshot(s,owner,0);
++}
++
++int qcom_smem_adsp_handover(const QcomSmem *s,const QcomAdspColdOwner *owner)
++{
++    uint32_t signals=0;
++    adsp_live_snapshot(s,owner,&signals);
++    return !!(signals & (1u<<2));
++}

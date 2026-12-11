@@ -1,0 +1,48 @@
+--- a/drivers/PongPower/ThorActiveTcs.h
++++ b/drivers/PongPower/ThorActiveTcs.h
+@@ -16,6 +16,12 @@
+ 
+     template<class Io>
+     const char *vote(Io &io, uint32_t address, uint32_t value)
++    {
++        return transfer(io,address,value,nullptr);
++    }
++
++    template<class Io>
++    const char *transfer(Io &io, uint32_t address, uint32_t value, uint32_t *response)
+     {
+         selected = -1;
+         if (retained) return "prior-transaction-retained";
+@@ -69,9 +75,9 @@
+         }
+         if (!sync(b + 0x14, ctl & ~trigger) || !sync(b + 0x14, 0))
+             return "disarm-unconfirmed";
+-        io.write(b + 0x30, 0x10108); // 8 bytes, WRITE and response requested
++        io.write(b + 0x30, response ? 0x108 : 0x10108); // length 8, response requested; only writes set bit 16
+         io.write(b + 0x34, address);
+-        io.write(b + 0x38, value);
++        if (!response) io.write(b + 0x38, value);
+         io.write(b + 0x10, 1);
+         if (!sync(b + 0x1c, 1) || !sync(b + 0x14, mode)) return "arm-unconfirmed";
+         io.write(b + 0x14, mode | trigger);
+@@ -81,7 +87,11 @@
+             const unsigned status = io.read(b + 0x3c);
+             const bool idle = io.read(b + 0x18) != 0;
+             if (!idle || (status & completed) != completed) progressed = true;
+-            else if (progressed || (io.read(irqStatus) & bit)) {
++            else if ((!response && progressed) || (io.read(irqStatus) & bit)) {
++                // An ARC baseline must come from this read's IRQ and completed
++                // command. Capture slot zero before retiring it, and publish
++                // nothing to the caller until retirement also succeeds.
++                const uint32_t word = response ? io.read(b + 0x40) : 0;
+                 if (!sync(b + 0x14, mode) || !sync(b + 0x14, 0) || !sync(b + 0x1c, 0))
+                     return "retirement-unconfirmed";
+                 io.write(irqClear, bit);
+@@ -92,6 +102,7 @@
+                     if (!(io.read(irqEnable) & bit)) return "irq-restore-unconfirmed";
+                 }
+                 retained = false;
++                if (response) *response = word;
+                 return nullptr;
+             }
+             io.delay();

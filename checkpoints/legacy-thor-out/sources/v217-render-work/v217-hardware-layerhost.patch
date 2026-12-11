@@ -1,0 +1,40 @@
+--- a/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
++++ b/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
+@@ -6431,12 +6431,17 @@
+ 	    strcmp(path, "/usr/libexec/backboardd")) {
+ 		return 0;
+ 	}
++	bool existing_async_policy = false;
+ 	const char *end = imgp->ip_strendp;
+ 	for (const char *entry = imgp->ip_endargv; entry < end; ) {
+ 		size_t limit = (size_t)(end - entry);
+ 		size_t length = strnlen(entry, limit);
+ 		if (length == limit) {
+ 			return 0;
++		}
++		if (length >= sizeof(software_key) - 1 &&
++		    !memcmp(entry, software_key, sizeof(software_key) - 1)) {
++			existing_async_policy = true;
+ 		}
+ 		if (length >= key_length && !memcmp(entry, key, key_length)) {
+ 			if (software) {
+@@ -6462,6 +6467,19 @@
+ 			printf("THOR SW V208: backboardd CA_DISABLE_ASYNCHRONOUS=1 at exec\n");
+ 		} else {
+ 			printf("THOR METAL POOL: first backboardd exec given trial lookup path\n");
++			/* QuartzCore reads its server-side LayerHost option at startup.
++			 * Preserve an explicit policy, custom path, or stock respawn. */
++			if (!existing_async_policy &&
++			    imgp->ip_argspace >= sizeof(software_env) + 2 * pointer_size &&
++			    imgp->ip_strspace >= sizeof(software_env)) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(software_env),
++				    UIO_SYSSPACE, TRUE);
++				if (!error) {
++					imgp->ip_argspace -= pointer_size;
++					imgp->ip_envc++;
++					printf("THOR LAYERHOST V217: hardware backboardd CA_DISABLE_ASYNCHRONOUS=1 at exec\n");
++				}
++			}
+ 		}
+ 	}
+ 	return error;

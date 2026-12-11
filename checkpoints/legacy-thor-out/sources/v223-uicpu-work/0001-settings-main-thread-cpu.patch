@@ -1,0 +1,118 @@
+--- a/userland/checkpoints/thor-v158-ui/settings-navigation-timing.c
++++ b/userland/checkpoints/thor-v158-ui/settings-navigation-timing.c
+@@ -9,6 +9,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/sysctl.h>
++#include <time.h>
+ 
+ enum { ReceiptLimit = 32 };
+ static const uint64_t MaxAssociationUs = 500000;
+@@ -20,6 +21,10 @@
+     unsigned touch_sequence;
+     bool during_send_event;
+     char controller[56];
++    uint64_t received_cpu_us;
++    uint64_t push_cpu_us;
++    uint64_t send_return_us;
++    uint64_t send_return_cpu_us;
+ };
+ 
+ static mach_timebase_info_data_t timebase;
+@@ -30,6 +35,9 @@
+ static unsigned event_depth;
+ static uint64_t last_touch_us;
+ static uint64_t last_touch_timestamp_us;
++static uint64_t last_touch_cpu_us;
++static uint64_t last_send_return_us;
++static uint64_t last_send_return_cpu_us;
+ 
+ static SEL type_sel, touches_sel, count_sel, any_sel, phase_sel, timestamp_sel;
+ static void (*native_send_event)(id, SEL, id);
+@@ -40,6 +48,25 @@
+ {
+     const __uint128_t nanos = (__uint128_t)mach_absolute_time() * timebase.numer / timebase.denom;
+     return (uint64_t)(nanos / 1000);
++}
++
++// Both endpoints run on the Settings main thread. A failed CPU-clock read
++// leaves the wall-clock and navigation receipts usable on their own.
++static uint64_t
++main_thread_cpu_us(void)
++{
++    struct timespec value;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) != 0)
++        return UINT64_MAX;
++    return (uint64_t)value.tv_sec * 1000000 + (uint64_t)value.tv_nsec / 1000;
++}
++
++static long long
++cpu_delta_us(uint64_t first, uint64_t last)
++{
++    if (first == UINT64_MAX || last == UINT64_MAX || last < first)
++        return -1;
++    return (long long)(last - first);
+ }
+ 
+ static void
+@@ -56,6 +83,21 @@
+         (unsigned)record->during_send_event, record->controller);
+     if (length > 0 && (size_t)length < sizeof(line))
+         (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)length);
++
++    // A second short line preserves the legacy record, including its target.
++    // A push during sendEvent has no completed delivery interval yet.
++    long long send_wall = record->send_return_us ?
++        (long long)(record->send_return_us - record->received_us) : -1;
++    long long send_cpu = record->send_return_us ?
++        cpu_delta_us(record->received_cpu_us, record->send_return_cpu_us) : -1;
++    length = snprintf(line, sizeof(line),
++        "Pong Settings: navcpu223 touch=%u recv_us=%llu push_us=%llu "
++        "main_cpu_us=%lld send_wall_us=%lld send_cpu_us=%lld",
++        record->touch_sequence, (unsigned long long)record->received_us,
++        (unsigned long long)record->push_us,
++        cpu_delta_us(record->received_cpu_us, record->push_cpu_us), send_wall, send_cpu);
++    if (length > 0 && (size_t)length < sizeof(line))
++        (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)length);
+ }
+ 
+ static void
+@@ -72,6 +114,8 @@
+     last_touch_timestamp_us = timestamp > 0 && timestamp < 315360000 ?
+         (uint64_t)(timestamp * 1000000) : 0;
+     last_touch_us = current_time_us();
++    last_touch_cpu_us = main_thread_cpu_us();
++    last_send_return_us = 0;
+     ++touch_sequence;
+ }
+ 
+@@ -82,11 +126,18 @@
+         native_send_event(self, selector, event);
+         return;
+     }
++    unsigned prior_sequence = touch_sequence;
+     if (event && ((long (*)(id, SEL))objc_msgSend)(event, type_sel) == 0)
+         observe_terminal_touch(event);
++    unsigned delivered_sequence = touch_sequence;
+     ++event_depth;
+     native_send_event(self, selector, event);
+     --event_depth;
++    if (prior_sequence != delivered_sequence && delivered_sequence == touch_sequence &&
++        last_touch_us) {
++        last_send_return_cpu_us = main_thread_cpu_us();
++        last_send_return_us = current_time_us();
++    }
+ }
+ 
+ static void
+@@ -100,6 +151,10 @@
+             record->received_us = last_touch_us;
+             record->ui_touch_us = last_touch_timestamp_us;
+             record->push_us = now;
++            record->push_cpu_us = main_thread_cpu_us();
++            record->received_cpu_us = last_touch_cpu_us;
++            record->send_return_us = last_send_return_us;
++            record->send_return_cpu_us = last_send_return_cpu_us;
+             record->touch_sequence = touch_sequence;
+             record->during_send_event = event_depth != 0;
+             snprintf(record->controller, sizeof(record->controller), "%s",

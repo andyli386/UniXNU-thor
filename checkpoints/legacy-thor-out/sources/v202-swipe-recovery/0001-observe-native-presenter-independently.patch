@@ -1,0 +1,100 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -2693,6 +2693,8 @@
+ 	ThorDpuPhaseAudit fThorDpuPhase = {};
+ 	bool            fGpuColorReceipt;
+ 	bool            fThorRetainedCadence;
++	bool            fThorObserveFrames;
++	uint64_t        fThorLastCpuFrameReceipt;
+ 	ThorFrameReceiptQueue *fThorFrameReceiptQueue;
+ 	bool            fThorAreaScaling;
+ 	bool            fThorNativeCpuCopy;
+@@ -2912,7 +2914,8 @@
+ #if XNU_PONG_ADRENO_PLATFORM
+ 	uint32_t scanout = 0, memlog = 0;
+ 	const bool nativeScanout = PE_parse_boot_argn("pong_gpu_scanout", &scanout, sizeof(scanout)) && scanout == 1;
+-	fGpuColorReceipt = nativeScanout && PE_parse_boot_argn("memlog", &memlog, sizeof(memlog)) && memlog == 1;
++	const bool frameLog = PE_parse_boot_argn("memlog", &memlog, sizeof(memlog)) && memlog == 1;
++	fGpuColorReceipt = nativeScanout && frameLog;
+ 	uint32_t metal = 0, beatOverride = 0;
+ 	const bool scaledWorkspace = fWidth == 960 && fHeight == 2133;
+ 	const bool nativeThorWorkspace = thor && fWidth == fPanelWidth && fHeight == fPanelHeight;
+@@ -2920,6 +2923,9 @@
+ 	    ((nativeScanout && scaledWorkspace) || nativeThorWorkspace) &&
+ 	    PE_parse_boot_argn("pong_metal", &metal, sizeof(metal)) && metal == 1 &&
+ 	    !PE_parse_boot_argn("fb_beat", &beatOverride, sizeof(beatOverride));
++	// Observe the same presenter and swap IDs in the software-renderer control.
++	fThorObserveFrames = fThorRetainedCadence || (nativeThorWorkspace && frameLog);
++	fThorLastCpuFrameReceipt = 0;
+ 	fThorAreaScaling = thor && scaledWorkspace && fThorRetainedCadence && gThorArea != 0;
+ 	fThorNativeCpuCopy = nativeThorWorkspace && !fGpuOnly && gThorNativeGpuCopy == 0;
+ 	fReportedRetainedCadence = false;
+@@ -3593,7 +3599,7 @@
+ 	memcpy(fSwapSurfaces[slot], surfaces, sizeof(surfaces));
+ 	fSwapEnqueued[slot] = mach_absolute_time();
+ #if XNU_PONG_ADRENO_PLATFORM
+-	if (fThorRetainedCadence && fSwapSurfaces[slot][0] && strcmp(fSwapWho[slot], "backboardd") == 0) {
++	if (fThorObserveFrames && fSwapSurfaces[slot][0] && strcmp(fSwapWho[slot], "backboardd") == 0) {
+ 		__atomic_fetch_add(&gThorFrameEnqueues, 1, __ATOMIC_RELAXED);
+ 	}
+ #endif
+@@ -3729,7 +3735,7 @@
+ 	int presenterWhoPid;
+ 
+ #if XNU_PONG_ADRENO_PLATFORM
+-	if (fThorRetainedCadence) {
++	if (fThorObserveFrames) {
+ 		fThorFrameReceiptQueue = IONewZero(ThorFrameReceiptQueue, 1);
+ 		if (fThorFrameReceiptQueue) {
+ 			fThorFrameReceiptQueue->call = thread_call_allocate_with_options(ThorFrameReceiptQueue::drain,
+@@ -4161,8 +4167,10 @@
+ 	thorPresentStage(ThorPresentPhase::Finish);
+ 	const int presenterCPUEnd = samplePresenterCPU ? cpu_number() : -1;
+ 	fLastWriteback = drawn;
++	if (fThorObserveFrames && desktop && surfaces[0]) {
++		__atomic_fetch_add(&gThorFrameWritebacks, 1, __ATOMIC_RELAXED);
++	}
+ 	if (fThorRetainedCadence && desktop && surfaces[0]) {
+-		__atomic_fetch_add(&gThorFrameWritebacks, 1, __ATOMIC_RELAXED);
+ 		thorSwitcherCapture(swapID, baseSurface, enqueued, dequeued, ready, shown, drawn, readTiming, gpuFrame);
+ 	}
+ 	const uint64_t sampledTouch = interaction;
+@@ -4171,18 +4179,34 @@
+ 	const bool sampleFrame = traceWindow || fSwapsShown % 4 == 0;
+ 	uint32_t *const traceBudget = traceWindow ? &gBurstFrameReceipts : &gCadenceFrameReceipts;
+ 	const uint32_t traceLimit = traceWindow ? 1536 : 2048;
+-	const bool cadenceReceipt = sampleFrame && fThorRetainedCadence && desktop && layers && !gpuFrame &&
+-	    (traceWindow || (sampledTouch && sampledTouch <= drawn &&
+-	        micros(drawn - sampledTouch) <= 90000)) &&
++	// Software control: sample only recent input with the bounded async queue.
++	const bool nativeCpuSample = fThorObserveFrames && fThorNativeCpuCopy && layers == 1 && fThorFrameReceiptQueue;
++	const auto recentFrameTouch = [&]() {
++		return sampledTouch && sampledTouch <= drawn && micros(drawn - sampledTouch) <= 90000;
++	};
++	const bool budgetedReceipt = sampleFrame && (fThorRetainedCadence || nativeCpuSample) && desktop && layers && !gpuFrame &&
++	    (traceWindow || recentFrameTouch()) &&
+ 	    __atomic_load_n(traceBudget, __ATOMIC_RELAXED) < traceLimit &&
+ 	    __atomic_fetch_add(traceBudget, 1, __ATOMIC_RELAXED) < traceLimit;
++	// Retain content evidence on long swipe runs after the boot's detailed budget.
++	// One presenter owns the timestamp under fLock. Idle and inexact frames
++	// neither reserve a slot nor generate a sparse receipt.
++	const bool sparseCpuReceipt = !fThorRetainedCadence && !budgetedReceipt && !traceWindow &&
++	    sampleFrame && nativeCpuSample && desktop && !gpuFrame && recentFrameTouch() &&
++	    __atomic_load_n(&gCadenceFrameReceipts, __ATOMIC_RELAXED) >= traceLimit &&
++	    (!fThorLastCpuFrameReceipt || (drawn >= fThorLastCpuFrameReceipt &&
++	        micros(drawn - fThorLastCpuFrameReceipt) >= 1000000));
+ 	// The full-screen 1:1 copy preserves RGB and only sets the alpha byte.
+ 	// The display reader keeps this source stable until show() returns.
+-	const bool exactNativeSample = cadenceReceipt && fThorNativeCpuCopy && layers == 1 &&
++	const bool exactNativeSample = (budgetedReceipt || sparseCpuReceipt) && fThorNativeCpuCopy && layers == 1 &&
+ 	    canDrawLinearBGRA(base) && base->info.width >= fPanelWidth && base->info.height >= fPanelHeight &&
+ 	    !source[0] && !source[1] && !destination[0] && !destination[1] &&
+ 	    source[2] == (int32_t) fPanelWidth && source[3] == (int32_t) fPanelHeight &&
+ 	    destination[2] == (int32_t) fPanelWidth && destination[3] == (int32_t) fPanelHeight;
++	const bool cadenceReceipt = budgetedReceipt || (sparseCpuReceipt && exactNativeSample);
++	if (!fThorRetainedCadence && nativeCpuSample && cadenceReceipt) {
++		fThorLastCpuFrameReceipt = drawn;
++	}
+ 	const uint32_t sampleWidth = fPanelWidth, sampleHeight = fPanelHeight;
+ #endif
+ 	fSwapsShown++;

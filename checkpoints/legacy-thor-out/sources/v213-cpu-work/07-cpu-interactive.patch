@@ -1,0 +1,41 @@
+--- a/drivers/ArmCpu/PongCpuPolicy.h
++++ b/drivers/ArmCpu/PongCpuPolicy.h
+@@ -12,6 +12,7 @@
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+ extern "C" uint64_t pong_cpu_idle_mach(unsigned int);
++extern "C" uint64_t pong_touch_last_event_time(void) __attribute__((weak_import));
+ namespace PongCpuPolicy {
+ struct Domain {
+     unsigned first,count,cap_khz;
+@@ -113,11 +114,20 @@
+         }
+     }
+     uint64_t idle[8];for(unsigned c=0;c<8;++c)idle[c]=pong_cpu_idle_mach(c);
++    // A recent input can shorten the ramp on an already saturated domain.
++    // Sample the same idle counters at the original cadence and use the LUT/LMh
++    // limits below for every vote. Idle domains receive no touch-only votes.
++    constexpr unsigned sampleMs=32;
++    uint64_t touchWindow=0;
++    if(thorDemandDefault && &pong_touch_last_event_time)
++        clock_interval_to_absolutetime_interval(2*sampleMs,NSEC_PER_MSEC,&touchWindow);
+     uint64_t stamp=mach_absolute_time();
+     for(;;) {
+-        IOSleep(32);
++        IOSleep(sampleMs);
++        const uint64_t touch=touchWindow ? pong_touch_last_event_time() : 0;
+         const uint64_t now=mach_absolute_time(),elapsed=now-stamp;stamp=now;
+         if(!elapsed)continue;
++        const bool interactive=touch && touch<=now && now-touch<touchWindow;
+         unsigned busy[8]{};bool valid[8]{};
+         for(unsigned c=0;c<8;++c) {
+             const uint64_t value=pong_cpu_idle_mach(c);
+@@ -137,7 +147,7 @@
+             if(current>=d.levels){d.live=false;continue;}
+             unsigned freq=d.khz[current];if(!freq)freq=d.cap_khz;
+             uint64_t requested=uint64_t(freq)*load*125/10000;
+-            if(load>=90)requested=uint64_t(freq)*2;
++            if(load>=90)requested=interactive ? d.cap_khz : uint64_t(freq)*2;
+             unsigned cap=d.cap_khz;
+             if(d.regs[0x30c/4]&4) {
+                 const unsigned hardware=(d.regs[0x20/4]&255)*19200u;

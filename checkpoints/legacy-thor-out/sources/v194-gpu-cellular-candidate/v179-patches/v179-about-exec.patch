@@ -1,0 +1,64 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6404,6 +6404,24 @@
+ }
+ #endif
+ 
++#ifdef THOR_ABOUT_V179_STAGE_PATH
++static unsigned thor_about_v179_ready;
++
++static void
++thor_stage_about_v179(proc_t p)
++{
++	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_ABOUT_V179_STAGE_PATH,
++	    thor_about_v179_payload, sizeof(thor_about_v179_payload), false);
++	if (error) {
++		printf("THOR ABOUT V179: stage failed error=%d\n", error);
++		return;
++	}
++	__atomic_store_n(&thor_about_v179_ready, 1, __ATOMIC_RELEASE);
++	printf("THOR ABOUT V179: staged %s bytes=%zu\n", THOR_ABOUT_V179_STAGE_PATH,
++	    sizeof(thor_about_v179_payload));
++}
++#endif
++
+ #ifdef THOR_UI_RUNTIME_PAYLOAD
+ /* Keep the existing adapter untouched. A diagnostic candidate is published
+  * to the configured process list only after a successful native APFS write. */
+@@ -6554,6 +6572,26 @@
+ 			env[used++] = ':';
+ 			memcpy(env + used, library, sizeof(library));
+ 			printf("THOR CONSOLE V172: runningboardd diagnostic armed\n");
++		}
++	}
++#endif
++#ifdef THOR_ABOUT_V179_STAGE_PATH
++	static const char about_process[] = "Preferences";
++	static const char about_library[] = THOR_ABOUT_V179_STAGE_PATH;
++	const size_t about_env_size = used + 1 + sizeof(about_library);
++	if (any && about_env_size <= size &&
++	    imgp->ip_argspace >= about_env_size + 2 * sizeof(uint64_t) &&
++	    imgp->ip_strspace >= about_env_size + 2 * sizeof(uint64_t) &&
++	    __atomic_load_n(&thor_about_v179_ready, __ATOMIC_ACQUIRE) &&
++	    imgp->ip_ndp->ni_cnd.cn_namelen == sizeof(about_process) - 1 &&
++	    !memcmp(name, about_process, sizeof(about_process) - 1)) {
++		char path[128];
++		int path_length = sizeof(path);
++		if (imgp->ip_vp && vn_getpath(imgp->ip_vp, path, &path_length) == 0 &&
++		    !strcmp(path, "/Applications/Preferences.app/Preferences")) {
++			env[used++] = ':';
++			memcpy(env + used, about_library, sizeof(about_library));
++			printf("THOR ABOUT V179: Preferences diagnostic armed\n");
+ 		}
+ 	}
+ #endif
+@@ -8540,6 +8578,9 @@
+ 	    PE_parse_boot_argn("pong_stage_ui_v77", &stage_ui_runtime, sizeof(stage_ui_runtime)) &&
+ 	    stage_ui_runtime == 1) {
+ 		thor_stage_ui_runtime(p, installer_ready);
++#ifdef THOR_ABOUT_V179_STAGE_PATH
++		thor_stage_about_v179(p);
++#endif
+ #ifdef THOR_CONSOLE_V172_STAGE_PATH
+ 		thor_stage_console_v172(p);
+ #endif

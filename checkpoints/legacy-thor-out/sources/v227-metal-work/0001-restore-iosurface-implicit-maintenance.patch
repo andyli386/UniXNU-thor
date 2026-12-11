@@ -1,0 +1,29 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -269,7 +269,6 @@
+ @property(nonatomic) NmbTexture *handle;
+ @property(nonatomic) NmbTextureDescriptor descriptor;
+ @property(nonatomic,strong) NBBuffer *buffer;
+-- (NBBuffer *)hostSyncBacking;
+ @property(nonatomic) IOSurfaceRef surface;
+ @property(nonatomic) NSUInteger surfacePlane;
+ @property(nonatomic) NSUInteger offset,rowBytes;
+@@ -581,9 +580,6 @@
+ - (IOSurfaceRef)iosurface {return _surface;}
+ - (NSUInteger)iosurfacePlane {return _surfacePlane;}
+ - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
+-// IOSurface textures hide the backing from Metal clients. Both ownership
+-// phases need the retained full import, including row and plane padding.
+-- (NBBuffer *)hostSyncBacking {return _surface && IOSurfaceGetPlaneCount(_surface)>1?nil:_buffer;}
+ - (NSUInteger)bufferOffset {return _offset;}
+ - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
+ - (id<MTLTexture>)parentTexture {return _parent;}
+@@ -718,7 +714,7 @@
+    ranges.emplace_back((uintptr_t)buffer.wrapped,(uint64_t(buffer.length)+4095)&~uint64_t(4095));
+  };
+  auto addTexture=[&](NBTexture *texture) {
+-  for(unsigned depth=0;texture && depth<64;texture=texture.parent,++depth)addBuffer([texture hostSyncBacking]);
++  for(unsigned depth=0;texture && depth<64;texture=texture.parent,++depth)addBuffer(texture.buffer);
+  };
+  for(id o in owners) {
+   if([o isKindOfClass:[NBBuffer class]])addBuffer(o);

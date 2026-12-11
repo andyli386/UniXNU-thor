@@ -1,0 +1,96 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -3218,6 +3218,9 @@
+ 	uint32_t        stride;
+ 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
+ 	bool            filter, unscaled, nearestThreeToTwo, areaThreeToTwo;
++#if XNU_PONG_ADRENO_PLATFORM && defined(__aarch64__) && defined(__ARM_NEON)
++	bool            thorNativeCopy;
++#endif
+ };
+ 
+ #if XNU_PONG_ADRENO_PLATFORM && defined(__aarch64__) && defined(__ARM_NEON)
+@@ -3253,10 +3256,7 @@
+ 	if (y0 >= y1 || cx0 >= cx1) return;
+ 
+ #if XNU_PONG_ADRENO_PLATFORM && defined(__aarch64__) && defined(__ARM_NEON)
+-	if (fThorNativeCpuCopy && job->unscaled && sx == 0 && sy == 0 && px0 == 0 && py0 == 0 &&
+-	    sw == 1440 && sh == 3200 && fPanelWidth == 1440 && fPanelHeight == 3200 &&
+-	    (stride == 5888 || stride == 5760) && fRowBytes == 5760 &&
+-	    ((reinterpret_cast<uintptr_t>(pixels) | reinterpret_cast<uintptr_t>(fBase)) & 15) == 0) {
++	if (job->thorNativeCopy) {
+ 		for (int32_t y = y0; y < y1; y++) {
+ 			const auto *row = reinterpret_cast<const uint32_t *>(pixels + static_cast<size_t>(y) * stride);
+ 			auto *panel = reinterpret_cast<uint32_t *>(fBase + static_cast<size_t>(y) * fRowBytes);
+@@ -3361,12 +3361,33 @@
+ }
+ 
+ static constexpr int32_t kHelperRowGrain = 256;
++#if XNU_PONG_ADRENO_PLATFORM && defined(__aarch64__) && defined(__ARM_NEON)
++static constexpr int32_t kThorNativeRowGrain = 64;
++#endif
+ 
+ /* Enter and return with fHelperLock held. Each range is reserved once;
+  * render outside the lock using this thread's own optional blend row. */
+ void
+ IOMobileFramebuffer::drawClaimedRows(const RowJob * job, uint32_t * blendRow)
+ {
++#if XNU_PONG_ADRENO_PLATFORM && defined(__aarch64__) && defined(__ARM_NEON)
++	/* The native row job covers exactly 3200 rows. Admission and completion
++	 * still use fHelperLock, so the presenter owns the job and reader until
++	 * every participating helper has finished. Only the row cursor is shared
++	 * inside the copy loop. Independent claims need no ordering. */
++	if (job->thorNativeCopy) {
++		const int32_t end = fHelperEndRow;
++		IOLockUnlock(fHelperLock);
++		for (;;) {
++			const int32_t first = __atomic_fetch_add(&fHelperNextRow, kThorNativeRowGrain, __ATOMIC_RELAXED);
++			if (first >= end) break;
++			const int32_t remaining = end - first;
++			drawRows(job, first, first + (remaining < kThorNativeRowGrain ? remaining : kThorNativeRowGrain), blendRow);
++		}
++		IOLockLock(fHelperLock);
++		return;
++	}
++#endif
+ 	while (fHelperNextRow < fHelperEndRow) {
+ 		const int32_t first = fHelperNextRow;
+ 		const int32_t remaining = fHelperEndRow - first;
+@@ -3393,7 +3414,7 @@
+ 		done = fb->fHelperGeneration;
+ 		/* A helper that wakes after the presenter drained the work
+ 		 * must not retain or touch the stack-backed job. */
+-		if (!fb->fHelperJob || fb->fHelperNextRow >= fb->fHelperEndRow) continue;
++		if (!fb->fHelperJob || __atomic_load_n(&fb->fHelperNextRow, __ATOMIC_RELAXED) >= fb->fHelperEndRow) continue;
+ 		++fb->fHelpersBusy;
+ #if XNU_PONG_ADRENO_PLATFORM
+ 		__atomic_fetch_or(&gThorPresentHelperMask, 1u << index, __ATOMIC_RELAXED);
+@@ -3547,6 +3568,12 @@
+ 	job.cx0 = cx0;
+ 	job.cx1 = cx1;
+ 	job.filter = filter;
++#if XNU_PONG_ADRENO_PLATFORM && defined(__aarch64__) && defined(__ARM_NEON)
++	job.thorNativeCopy = fThorNativeCpuCopy && job.unscaled && sx == 0 && sy == 0 && px0 == 0 && py0 == 0 &&
++	    sw == 1440 && sh == 3200 && fPanelWidth == 1440 && fPanelHeight == 3200 &&
++	    (job.stride == 5888 || job.stride == 5760) && fRowBytes == 5760 &&
++	    ((reinterpret_cast<uintptr_t>(job.pixels) | reinterpret_cast<uintptr_t>(fBase)) & 15) == 0;
++#endif
+ #if XNU_PONG_ADRENO_PLATFORM
+ 	if (fThorRetainedCadence && job.unscaled && sx == 0 && sy == 0 && px0 == 0 && py0 == 0 &&
+ 	    sw == 1440 && sh == 3200) {
+@@ -3597,6 +3624,15 @@
+ 	IOLockUnlock(fHelperLock);
+ #if XNU_PONG_ADRENO_PLATFORM
+ 	thorPresentStage(ThorPresentPhase::Compose);
++#if XNU_PONG_ADRENO_PLATFORM && defined(__aarch64__) && defined(__ARM_NEON)
++	if (job.thorNativeCopy) {
++		static unsigned reportedNativeRows;
++		if (!__atomic_load_n(&reportedNativeRows, __ATOMIC_RELAXED) &&
++		    !__atomic_exchange_n(&reportedNativeRows, 1u, __ATOMIC_RELAXED)) {
++			IOLog("THOR SCANOUT V226: native atomic rows grain=%d threads=%u\n", kThorNativeRowGrain, fThreads);
++		}
++	} else
++#endif
+ 	if (fThorNativeCpuCopy) {
+ 		static unsigned reportedBalancedRows;
+ 		if (!__atomic_load_n(&reportedBalancedRows, __ATOMIC_RELAXED) &&

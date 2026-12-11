@@ -1,0 +1,120 @@
+--- a/device/drivers/PongPower/PongPlatformResources.cpp
++++ b/device/drivers/PongPower/PongPlatformResources.cpp
+@@ -530,6 +530,7 @@
+         if (firmwareReady) bus = ThorWifiPcie::exerciseHostBus(io, ack != 0);
+         ThorWifiPcie::Reference ref;
+         ThorWifiPcie::AuxClock aux;
++        ThorWifiPcie::PipeParent pipe;
+         const auto *mx = modemArc.find(0x30010);
+         const uint32_t mxAck = mx && mx->known ? mx->ack : 0;
+         const bool auxRailsReady = wifiMx.corner > 0 && wifiCx.corner > 0 &&
+@@ -546,7 +547,8 @@
+             } else {
+                 refBus = ThorWifiPcie::exerciseHostBus(io, true, [&]() {
+                     return ThorWifiPcie::exerciseReference(io, ref, [&]() {
+-                        return ThorWifiPcie::exerciseAux(io, aux, auxRailsReady);
++                        if (!ThorWifiPcie::exerciseAux(io, aux, auxRailsReady)) return false;
++                        return !aux.clocked || !aux.restored || ThorWifiPcie::exercisePipeParent(io, pipe);
+                     });
+                 });
+             }
+@@ -571,6 +573,12 @@
+                   "active_vote=%#x root=%#x cbcr=%#x final_vote=%#x owned=%u restored=%u\n",
+                   aux.state, mxAck, mxFloor, ack, cxFloor, aux.source, aux.before, aux.active,
+                   aux.root, aux.branch, aux.after, aux.owned, aux.restored);
++            IOLog("THOR WLAN V225: pipe=%s before=%#x active=%#x after=%#x vote=%#x branch=%#x "
++                  "end_vote=%#x end_branch=%#x attempted=%u restored=%u\n",
++                  pipe.state, pipe.before, pipe.active, pipe.after, pipe.vote, pipe.branch,
++                  pipe.endVote, pipe.endBranch, pipe.attempted, pipe.restored);
++            IOLog("THOR WLAN V225: noc_votes=%#x noc_branch=%#x rate_cmd=%#x rate_cfg=%#x rate_branch=%#x\n",
++                  pipe.nocVotes, pipe.nocBranch, pipe.rateCmd, pipe.rateCfg, pipe.rateBranch);
+         }
+     } else if (firmwareReady) {
+         IOLog("THOR WLAN V222: pcie0=host-map-unavailable\n");
+--- a/device/drivers/PongPower/ThorWifiPcie.h
++++ b/device/drivers/PongPower/ThorWifiPcie.h
+@@ -145,7 +145,7 @@
+     const char *state = "not-run";
+     uint32_t source = UINT32_MAX, before = UINT32_MAX, active = UINT32_MAX;
+     uint32_t root = UINT32_MAX, branch = UINT32_MAX, after = UINT32_MAX;
+-    bool owned = false, restored = false;
++    bool owned = false, restored = false, clocked = false;
+ };
+ inline bool auxAtXoRate(uint32_t cmd, uint32_t cfg)
+ {
+@@ -182,6 +182,7 @@
+             break;
+         }
+         if (!(aux.branch & clockOff) && !(aux.root & clockOff)) {
++            aux.clocked = true;
+             aux.state = "aux-clocked";
+             break;
+         }
+@@ -197,6 +198,67 @@
+     return !aux.owned || aux.restored;
+ }
+ 
++// The Thor PCIe host selects the external PIPE parent after GDSC power-up.
++// Only repoint the dedicated mux with the branch idle. Other clock consumers
++// share the NoC vote register with Adreno, so sample that register read-only.
++constexpr unsigned pipeMuxReg = 0x7b060, pipeCbcr = 0x7b03c;
++constexpr uint32_t pipeGate = 1U << 4, pipeSel = 3U, parkedXo = 2U;
++struct PipeParent {
++    const char *state = "not-run";
++    uint32_t before = UINT32_MAX, active = UINT32_MAX, after = UINT32_MAX;
++    uint32_t vote = UINT32_MAX, branch = UINT32_MAX;
++    uint32_t endVote = UINT32_MAX, endBranch = UINT32_MAX;
++    uint32_t nocVotes = UINT32_MAX, nocBranch = UINT32_MAX;
++    uint32_t rateCmd = UINT32_MAX, rateCfg = UINT32_MAX, rateBranch = UINT32_MAX;
++    bool attempted = false, restored = false;
++};
++
++inline bool pipeIsIdle(uint32_t vote, uint32_t cbcr)
++{
++    return vote != UINT32_MAX && !(vote & pipeGate) && cbcr != UINT32_MAX &&
++           (cbcr & clockOff) && !(cbcr & 1U);
++}
++
++template<class IO>
++bool exercisePipeParent(IO &io, PipeParent &p)
++{
++    p.nocVotes = io.read(0x62000);
++    p.nocBranch = io.read(0x7b08c);
++    p.rateCmd = io.read(0x7b048);
++    p.rateCfg = io.read(0x7b04c);
++    p.rateBranch = io.read(0x7b044);
++    p.vote = io.read(gateVote);
++    p.branch = io.read(pipeCbcr);
++    p.before = io.read(pipeMuxReg);
++    if (!pipeIsIdle(p.vote, p.branch)) {
++        p.state = "pipe-busy-or-unknown";
++        return true;
++    }
++    if (p.before == UINT32_MAX || (p.before & pipeSel) != parkedXo) {
++        p.state = (p.before & pipeSel) == 0 ? "external-inherited" : "source-unknown";
++        return true;
++    }
++    p.attempted = true;
++    io.write(pipeMuxReg, p.before & ~pipeSel);
++    p.active = io.read(pipeMuxReg);
++    p.endVote = io.read(gateVote);
++    p.endBranch = io.read(pipeCbcr);
++    p.after = io.read(pipeMuxReg);
++    if (!pipeIsIdle(p.endVote, p.endBranch)) {
++        p.state = "gate-changed";
++        return false; // Preserve the supplies of the unexpected PIPE consumer.
++    }
++    if (p.after != UINT32_MAX && (p.after & pipeSel) == 0) {
++        io.write(pipeMuxReg, (p.after & ~pipeSel) | parkedXo);
++        p.after = io.read(pipeMuxReg);
++    }
++    p.restored = p.after != UINT32_MAX && (p.after & pipeSel) == parkedXo;
++    p.state = !p.restored ? "restore-unconfirmed" :
++              p.active != UINT32_MAX && !(p.active & pipeSel) ? "external-selected" :
++              "select-unconfirmed";
++    return p.restored;
++}
++
+ template<class IO, class WhileReferenced>
+ bool exerciseReference(IO &io, Reference &r, WhileReferenced whileReferenced)
+ {

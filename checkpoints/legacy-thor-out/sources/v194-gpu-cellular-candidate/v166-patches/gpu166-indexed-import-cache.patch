@@ -1,0 +1,203 @@
+--- a/submit/NativeAdrenoCpu.cpp
++++ b/submit/NativeAdrenoCpu.cpp
+@@ -204,10 +204,11 @@
+ static constexpr size_t kPhysicalBatchBytes=64*kPhysicalPageBytes;
+ 
+ static IOReturn maintainPhysicalRange(const NativeAdrenoPhysicalSpan *spans,size_t count,
+-    size_t position,size_t end,NativeAdrenoCacheOperation op,uint64_t &batches)
++    size_t position,size_t end,NativeAdrenoCacheOperation op,uint64_t &batches,bool indexed)
+ {
+     size_t at=0;
+-    while(at<count && position>=spans[at].offset+spans[at].bytes)++at;
++    if(!indexed)
++        while(at<count && position>=spans[at].offset+spans[at].bytes)++at;
+     while(position<end) {
+         // A fragmented IOSurface may have thousands of one-page spans.
+         // Keep the same cache operations, but complete a bounded 64-page
+@@ -216,22 +217,33 @@
+         const size_t line=(size_t)4<<((ctr>>16)&15);
+         if(line>4096){enable_preemption();return kIOReturnUnsupported;}
+         __asm__ volatile("dsb sy":::"memory");
+-        for(unsigned pages=0;pages<64 && position<end;++pages,position+=4096) {
+-            while(at<count && position>=spans[at].offset+spans[at].bytes)++at;
+-            const auto &span=spans[at];
+-            const size_t within=position-span.offset;
+-            vm_offset_t alias=span.aperture;
+-            if(alias) {
+-                alias+=within;
+-            } else {
+-                const uint64_t physical=span.physical+within;
+-                // Unknown apertures still take the per-page check, including
+-                // uncached firmware or spans crossing a direct-map boundary.
+-                if(!pmap_valid_page(ppnum_t(physical>>12)))continue;
+-                alias=phystokv(physical);
++        const size_t remaining=end-position;
++        const size_t limit=position+(remaining<kPhysicalBatchBytes?remaining:kPhysicalBatchBytes);
++        if(indexed) {
++            // Each span is one wired page, with a complete direct-map alias
++            // prepared before publication. Preserve the page order and CMO.
++            for(;position<limit;position+=kPhysicalPageBytes) {
++                const uintptr_t alias=spans[position/kPhysicalPageBytes].aperture;
++                maintainCacheRange(alias,alias+kPhysicalPageBytes,line,op);
+             }
+-            if(!alias){__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
+-            maintainCacheRange(alias, alias + 4096, line, op);
++        } else {
++            for(;position<limit;position+=kPhysicalPageBytes) {
++                while(at<count && position>=spans[at].offset+spans[at].bytes)++at;
++                const auto &span=spans[at];
++                const size_t within=position-span.offset;
++                vm_offset_t alias=span.aperture;
++                if(alias) {
++                    alias+=within;
++                } else {
++                    const uint64_t physical=span.physical+within;
++                    // Unknown apertures still take the per-page check,
++                    // including uncached firmware or direct-map boundaries.
++                    if(!pmap_valid_page(ppnum_t(physical>>12)))continue;
++                    alias=phystokv(physical);
++                }
++                if(!alias){__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
++                maintainCacheRange(alias,alias+kPhysicalPageBytes,line,op);
++            }
+         }
+         __asm__ volatile("dsb sy":::"memory");enable_preemption();++batches;
+     }
+@@ -245,7 +257,7 @@
+     NativeAdrenoCacheOperation operation;
+     uint64_t batches=0;
+     IOReturn status=kIOReturnNotReady;
+-    bool claimed=false,done=false;
++    bool indexed=false,claimed=false,done=false;
+ };
+ IOLock *parallelCacheLock=nullptr;
+ thread_call_t parallelCacheCall=nullptr;
+@@ -265,7 +277,7 @@
+     IOLockUnlock(parallelCacheLock);
+ 
+     const auto status=maintainPhysicalRange(work->spans,work->count,work->start,work->end,
+-        work->operation,work->batches);
++        work->operation,work->batches,work->indexed);
+     IOLockLock(parallelCacheLock);
+     work->status=status;
+     work->done=true;
+@@ -291,7 +303,7 @@
+ 
+ static bool tryMaintainParallel(const NativeAdrenoPhysicalSpan *spans,size_t count,
+     size_t offset,size_t bytes,NativeAdrenoCacheOperation op,uint64_t &batches,IOReturn &status,
+-    bool &workerUsed)
++    bool &workerUsed,bool indexed)
+ {
+     if(!parallelCacheCall || !IOLockTryLock(parallelCacheLock))return false;
+     if(parallelCacheWork) {
+@@ -300,20 +312,21 @@
+     }
+     const size_t split=offset+((bytes/2)/kPhysicalBatchBytes)*kPhysicalBatchBytes;
+     ParallelCacheWork work{spans,count,split,offset+bytes,op};
++    work.indexed=indexed;
+     // Complete preceding CPU writes before issuing CMO from another core.
+     __asm__ volatile("dsb sy":::"memory");
+     parallelCacheWork=&work;
+     (void)thread_call_enter(parallelCacheCall);
+     IOLockUnlock(parallelCacheLock);
+ 
+-    status=maintainPhysicalRange(spans,count,offset,split,op,batches);
++    status=maintainPhysicalRange(spans,count,offset,split,op,batches,indexed);
+     IOLockLock(parallelCacheLock);
+     if(!work.claimed) {
+         // The worker has not started. Finish locally to bound dispatch delay.
+         // A late callback sees no job (or a different caller's current job).
+         parallelCacheWork=nullptr;
+         IOLockUnlock(parallelCacheLock);
+-        const auto tail=maintainPhysicalRange(spans,count,split,offset+bytes,op,batches);
++        const auto tail=maintainPhysicalRange(spans,count,split,offset+bytes,op,batches,indexed);
+         if(!status)status=tail;
+         return true;
+     }
+@@ -327,27 +340,36 @@
+     return true;
+ }
+ 
+-IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation op,bool parallel)
+-{
+-    if(!spans || !count || !bytes || ((offset|bytes)&4095) || offset>SIZE_MAX-bytes ||
++IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,
++    NativeAdrenoCacheOperation op,size_t preparedBytes)
++{
++    if(!spans || !count || !bytes || ((offset|bytes|preparedBytes)&4095) || offset>SIZE_MAX-bytes ||
+        op<NativeAdrenoClean || op>NativeAdrenoInvalidate)return kIOReturnBadArgument;
+-    uint64_t covered=0;
+-    for(size_t i=0;i<count;++i) {
+-        const auto &s=spans[i];
+-        if(s.offset!=covered || !s.physical || !s.bytes || ((s.physical|s.bytes)&4095) ||
+-           s.physical>UINT64_MAX-s.bytes || covered>UINT64_MAX-s.bytes)return kIOReturnBadArgument;
+-        covered+=s.bytes;
+-    }
+-    if(offset>covered || bytes>covered-offset)return kIOReturnBadArgument;
++    if(preparedBytes && (offset>preparedBytes || bytes>preparedBytes-offset ||
++       count>preparedBytes/kPhysicalPageBytes))return kIOReturnBadArgument;
++    // Task import preparation already scoped a complete, pinned, disjoint
++    // alias layout. If each span describes one page, cache maintenance can
++    // use the immutable aperture table directly without repeating that walk.
++    const bool indexed=preparedBytes && count==preparedBytes/kPhysicalPageBytes;
++    if(!indexed) {
++        uint64_t covered=0;
++        for(size_t i=0;i<count;++i) {
++            const auto &s=spans[i];
++            if(s.offset!=covered || !s.physical || !s.bytes || ((s.physical|s.bytes)&4095) ||
++               s.physical>UINT64_MAX-s.bytes || covered>UINT64_MAX-s.bytes)return kIOReturnBadArgument;
++            covered+=s.bytes;
++        }
++        if(offset>covered || bytes>covered-offset)return kIOReturnBadArgument;
++    }
+     const uint64_t began=mach_absolute_time();
+     uint64_t batches=0;
+     IOReturn status=kIOReturnSuccess;
+     bool workerUsed=false;
+     // Only prepared imports with validated, physically disjoint aperture spans
+     // opt in. Other callers keep the single-lane cache walk.
+-    const bool attempted=parallel && bytes>=16u*1024u*1024u &&
+-        tryMaintainParallel(spans,count,offset,bytes,op,batches,status,workerUsed);
+-    if(!attempted)status=maintainPhysicalRange(spans,count,offset,offset+bytes,op,batches);
++    const bool attempted=preparedBytes && bytes>=16u*1024u*1024u &&
++        tryMaintainParallel(spans,count,offset,bytes,op,batches,status,workerUsed,indexed);
++    if(!attempted)status=maintainPhysicalRange(spans,count,offset,offset+bytes,op,batches,indexed);
+     if(status)return status;
+     __atomic_fetch_add(&native_adreno_cache_batches[0],1,__ATOMIC_RELAXED);
+     __atomic_fetch_add(&native_adreno_cache_batches[1],batches,__ATOMIC_RELAXED);
+@@ -360,9 +382,9 @@
+         if(sample<=6 || (sample%1024)==0) {
+             uint64_t elapsed=0;
+             absolutetime_to_nanoseconds(mach_absolute_time()-began,&elapsed);
+-            IOLog("PONG GPU CACHE WORKER: samples=%llu assisted=%llu bytes=%zu worker=%u elapsed_us=%llu\n",
++            IOLog("PONG GPU CACHE WORKER: samples=%llu assisted=%llu bytes=%zu worker=%u elapsed_us=%llu indexed_v166=%u\n",
+                 (unsigned long long)sample,(unsigned long long)__atomic_load_n(&assisted,__ATOMIC_RELAXED),
+-                bytes,workerUsed?1u:0u,(unsigned long long)(elapsed/1000));
++                bytes,workerUsed?1u:0u,(unsigned long long)(elapsed/1000),indexed?1u:0u);
+         }
+     }
+     return kIOReturnSuccess;
+--- a/submit/NativeAdrenoMemory.h
++++ b/submit/NativeAdrenoMemory.h
+@@ -66,8 +66,10 @@
+ /* The same over whole physical pages of DRAM, through the kernel's physical aperture: data cache lines are physically tagged, so this
+  * reaches lines another task's mapping left (an imported IOSurface). Apple's sys_dcache_flush is only a DSB, so user space cannot. */
+ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation);
++/* A nonzero prepared_bytes is reserved for an immutable task-import
++ * backing already validated for parallel cache maintenance. */
+ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *,size_t count,size_t offset,size_t bytes,
+-    NativeAdrenoCacheOperation,bool allow_parallel=false);
++    NativeAdrenoCacheOperation,size_t prepared_bytes=0);
+ bool NativeAdrenoStartParallelCacheWorker();
+ /* Every CPU mapping of the spans' pages becomes write-combined (true) or takes the default cacheable attribute again (false). */
+ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t count,bool write_combined);
+--- a/submit/NativeAdrenoMemory.cpp
++++ b/submit/NativeAdrenoMemory.cpp
+@@ -679,5 +679,5 @@
+  * [offset, offset+bytes) by physical address. */
+ IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+ {
+-    return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op,parallel_cache_);
+-}
++    return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op,parallel_cache_?bytes_:0);
++}

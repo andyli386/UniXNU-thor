@@ -1,0 +1,178 @@
+--- a/drivers/PongPower/QcomSmem.c
++++ b/drivers/PongPower/QcomSmem.c
+@@ -94,7 +94,7 @@
+ 
+ /* Walk only the snapshotted bounds, never a live free mark. */
+ static int find_mss_uncached(const QcomSmem *smem, const QcomSmemPartition *part,
+-    uint32_t end, uint32_t *offset, uint32_t *length)
++    uint32_t end, uint16_t item, uint32_t *offset, uint32_t *length)
+ {
+     uint32_t at = PART_HEADER;
+     for (unsigned count = 0; at < end; ++count) {
+@@ -111,7 +111,7 @@
+             (data & 3) || !fits(data, bytes, end)) {
+             return QcomSmemCorrupt;
+         }
+-        if ((id >> 16) == 435) {
++        if ((id >> 16) == item) {
+             *offset = part->offset + (uint32_t)data;
+             *length = bytes - padding_data;
+             return QcomSmemOk;
+@@ -124,7 +124,7 @@
+ /* Cached SMEM entries grow downwards. The header slot immediately follows
+  * the payload and rounds up to the partition cacheline size. */
+ static int find_mss_cached(const QcomSmem *smem, const QcomSmemPartition *part,
+-    uint32_t cached, uint32_t *offset, uint32_t *length)
++    uint32_t cached, uint16_t item, uint32_t *offset, uint32_t *length)
+ {
+     const uint32_t header = align_up(ENTRY, part->cacheline);
+     uint32_t high = part->size;
+@@ -145,7 +145,7 @@
+             return QcomSmemCorrupt;
+         }
+         high = at - bytes;
+-        if ((id >> 16) == 435) {
++        if ((id >> 16) == item) {
+             *offset = part->offset + high;
+             *length = bytes - padding;
+             return QcomSmemOk;
+@@ -161,12 +161,31 @@
+ #endif
+ }
+ 
+-int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready)
++/* Read the 16-byte name with aligned MMIO accesses. Bytes after the NUL
++ * delimiter are padding and do not belong to the entry name. */
++static int mss_signal_name(const QcomSmem *smem, uint32_t at, const char *expected)
+ {
+-    if (!ready) {
++    for (unsigned word = 0; word < 4; ++word) {
++        uint32_t bytes = rd(smem, at + 4 * word);
++        for (unsigned byte = 0; byte < 4; ++byte, bytes >>= 8, ++expected) {
++            if ((uint8_t)bytes != (uint8_t)*expected) {
++                return 0;
++            }
++            if (!*expected) {
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
++static int snapshot_mss_signal(const QcomSmem *smem, uint16_t item,
++    uint32_t expected_pids, const char *name, uint32_t bit, uint32_t *signal)
++{
++    if (!signal) {
+         return QcomSmemInvalidSignal;
+     }
+-    *ready = 0;
++    *signal = 0;
+     QcomSmemPartition part;
+     int status = qcom_smem_partition(smem, QCOM_SMEM_HOST_APPS, 1, &part);
+     if (status) {
+@@ -179,9 +198,9 @@
+     }
+     smem_snapshot_barrier();
+     uint32_t data, bytes;
+-    status = find_mss_uncached(smem, &part, uncached, &data, &bytes);
++    status = find_mss_uncached(smem, &part, uncached, item, &data, &bytes);
+     if (status == QcomSmemMissing) {
+-        status = find_mss_cached(smem, &part, cached, &data, &bytes);
++        status = find_mss_cached(smem, &part, cached, item, &data, &bytes);
+     }
+     smem_snapshot_barrier();
+     if (rd(smem, part.offset + 12) != uncached || rd(smem, part.offset + 16) != cached) {
+@@ -206,7 +225,7 @@
+     const uint32_t capacity = counts & 0xffff;
+     const uint32_t valid = counts >> 16;
+     if (magic != QCOM_SMP2P_MAGIC || (version & 0xff) != QCOM_SMP2P_VERSION ||
+-        pids != 1 || !capacity || capacity > QCOM_SMP2P_MAX_ENTRIES ||
++        pids != expected_pids || !capacity || capacity > QCOM_SMP2P_MAX_ENTRIES ||
+         valid > capacity || !fits(header_bytes, valid * entry_bytes, bytes)) {
+         return QcomSmemInvalidSignal;
+     }
+@@ -214,9 +233,7 @@
+     uint32_t matches = 0, value = 0;
+     for (uint32_t i = 0; i < valid; ++i) {
+         const uint32_t at = data + header_bytes + i * entry_bytes;
+-        /* Match the NUL-terminated name "slave-kernel", including its terminator. */
+-        if (rd(smem, at) == 0x76616c73u && rd(smem, at + 4) == 0x656b2d65u &&
+-            rd(smem, at + 8) == 0x6c656e72u && !(rd(smem, at + 12) & 0xffu)) {
++        if (mss_signal_name(smem, at, name)) {
+             value = rd(smem, at + 16);
+             ++matches;
+         }
+@@ -229,10 +246,21 @@
+     if (matches != 1) {
+         return matches ? QcomSmemInvalidSignal : QcomSmemNoSignal;
+     }
+-    *ready = (value >> 1) & 1;
++    *signal = (value >> bit) & 1;
+     return QcomSmemOk;
+ }
+ 
++int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready)
++{
++    // Thor Recovery DT: qcom,smem = <435 428>, APSS=0 and MSS=1.
++    return snapshot_mss_signal(smem, 435, 1, "slave-kernel", 1, ready);
++}
++
++int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop)
++{
++    return snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", 0, stop);
++}
++
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t size)
+ {
+     uint32_t at;
+--- a/drivers/PongPower/QcomSmem.h
++++ b/drivers/PongPower/QcomSmem.h
+@@ -48,6 +48,8 @@
+ 
+ /* Snapshot Thor's private APSS/MSS item 435 and decode slave-kernel bit 1. */
+ int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready);
++/* Snapshot Thor's APSS-owned item 428 and decode master-kernel bit 0. */
++int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop);
+ 
+ uint32_t qcom_smem_read32(const QcomSmem *smem, uint32_t offset);
+ void qcom_smem_write32(const QcomSmem *smem, uint32_t offset, uint32_t value);
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -85,6 +85,20 @@
+ }
+ }
+ 
++static const char *mss_smp2p_state(int status)
++{
++    switch (status) {
++    case QcomSmemOk: return "published";
++    case QcomSmemNoTable: return "no-toc";
++    case QcomSmemNoPartition: return "no-apps-mss-partition";
++    case QcomSmemMissing: return "item-missing";
++    case QcomSmemUnpublished: return "not-published";
++    case QcomSmemNoSignal: return "entry-missing";
++    case QcomSmemUnstable: return "unstable-snapshot";
++    default: return "invalid-layout";
++    }
++}
++
+ /* Snapshot existing MSS state after IOKit mapping is ready. This does not
+  * negotiate SMP2P, ring an IPCC doorbell, or start the remote processor. */
+ extern "C" void pong_thor_mss_probe(void)
+@@ -106,9 +120,14 @@
+         return;
+     }
+     QcomSmem smem{reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()), size};
+-    uint32_t ready = 0;
++    uint32_t ready = 0, stop = 0;
+     const int status = qcom_smem_mss_ready(&smem, &ready);
++    const int hostStatus = qcom_smem_mss_host_stop(&smem, &stop);
+     map->release();
++    IOLog("THOR SMP2P V174: direction=apss-to-mss item=428 entry=master-kernel state=%s status=%d stop_bit=%d\n",
++        mss_smp2p_state(hostStatus), hostStatus, hostStatus == QcomSmemOk ? static_cast<int>(stop) : -1);
++    IOLog("THOR SMP2P V174: direction=mss-to-apss item=435 entry=slave-kernel state=%s status=%d ready_bit=%d\n",
++        mss_smp2p_state(status), status, status == QcomSmemOk ? static_cast<int>(ready) : -1);
+     if (status == QcomSmemOk) {
+         IOLog("THOR MODEM V159: observation-only state=bit-observed item=435 ready_bit=%u\n", ready);
+         return;

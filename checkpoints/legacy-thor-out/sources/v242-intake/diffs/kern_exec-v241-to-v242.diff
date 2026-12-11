@@ -1,0 +1,77 @@
+--- v241-unified/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c	2026-11-27 02:02:07
++++ v242-unified/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c	2026-11-27 10:44:35
+@@ -7286,21 +7286,21 @@
+ }
+ #endif
+ 
+-#ifdef THOR_WALLPAPER_V241_STAGE_PATH
+-static unsigned thor_wallpaper_v241_ready;
++#ifdef THOR_WALLPAPER_V242_STAGE_PATH
++static unsigned thor_wallpaper_v242_ready;
+ 
+ static void
+-thor_stage_wallpaper_v241(proc_t p)
++thor_stage_wallpaper_v242(proc_t p)
+ {
+-	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_WALLPAPER_V241_STAGE_PATH,
+-	    thor_wallpaper_v241_payload, sizeof(thor_wallpaper_v241_payload), false);
++	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_WALLPAPER_V242_STAGE_PATH,
++	    thor_wallpaper_v242_payload, sizeof(thor_wallpaper_v242_payload), false);
+ 	if (error) {
+-		printf("THOR WALLPAPER V241: stage failed error=%d\n", error);
++		printf("THOR WALLPAPER V242: stage failed error=%d\n", error);
+ 		return;
+ 	}
+-	__atomic_store_n(&thor_wallpaper_v241_ready, 1, __ATOMIC_RELEASE);
+-	printf("THOR WALLPAPER V241: staged %s bytes=%zu\n", THOR_WALLPAPER_V241_STAGE_PATH,
+-	    sizeof(thor_wallpaper_v241_payload));
++	__atomic_store_n(&thor_wallpaper_v242_ready, 1, __ATOMIC_RELEASE);
++	printf("THOR WALLPAPER V242: staged %s bytes=%zu\n", THOR_WALLPAPER_V242_STAGE_PATH,
++	    sizeof(thor_wallpaper_v242_payload));
+ }
+ #endif
+ 
+@@ -7546,7 +7546,7 @@
+ 		break;
+ 	}
+ #endif
+-#ifdef THOR_WALLPAPER_V241_STAGE_PATH
++#ifdef THOR_WALLPAPER_V242_STAGE_PATH
+ 	/* v241: the wallpaper catalog library goes into the processes that link WallpaperKit: SpringBoard
+ 	 * (through SpringBoard.framework, the home screen), chronod (through CoverSheet, the lock screen)
+ 	 * and CollectionsPoster (the extension that renders the stock collections); PosterBoard is listed
+@@ -7561,7 +7561,7 @@
+ 		{ "CollectionsPoster",
+ 		    "/System/Library/PrivateFrameworks/WallpaperKit.framework/PlugIns/CollectionsPoster.appex/CollectionsPoster" },
+ 	};
+-	static const char wallpaper_library[] = THOR_WALLPAPER_V241_STAGE_PATH;
++	static const char wallpaper_library[] = THOR_WALLPAPER_V242_STAGE_PATH;
+ 	for (unsigned i = 0; i < sizeof(wallpaper_targets) / sizeof(wallpaper_targets[0]); ++i) {
+ 		const size_t length = strlen(wallpaper_targets[i].name);
+ 		if (imgp->ip_ndp->ni_cnd.cn_namelen != length ||
+@@ -7571,12 +7571,12 @@
+ 		int path_length = sizeof(path);
+ 		if (wallpaper_size > size || imgp->ip_argspace < wallpaper_size + 2 * sizeof(uint64_t) ||
+ 		    imgp->ip_strspace < wallpaper_size + 2 * sizeof(uint64_t) ||
+-		    !__atomic_load_n(&thor_wallpaper_v241_ready, __ATOMIC_ACQUIRE) || !imgp->ip_vp ||
++		    !__atomic_load_n(&thor_wallpaper_v242_ready, __ATOMIC_ACQUIRE) || !imgp->ip_vp ||
+ 		    vn_getpath(imgp->ip_vp, path, &path_length) != 0 || strcmp(path, wallpaper_targets[i].path)) break;
+ 		if (any) env[used++] = ':';
+ 		memcpy(env + used, wallpaper_library, sizeof(wallpaper_library));
+ 		used += sizeof(wallpaper_library) - 1;
+-		printf("THOR WALLPAPER V241: %s catalog library armed\n", wallpaper_targets[i].name);
++		printf("THOR WALLPAPER V242: %s catalog library armed\n", wallpaper_targets[i].name);
+ 		any = true;
+ 		break;
+ 	}
+@@ -9593,8 +9593,8 @@
+ #ifdef THOR_PROBE_V241_STAGE_PATH
+ 		thor_stage_probe_v239(p);
+ #endif
+-#ifdef THOR_WALLPAPER_V241_STAGE_PATH
+-		thor_stage_wallpaper_v241(p);
++#ifdef THOR_WALLPAPER_V242_STAGE_PATH
++		thor_stage_wallpaper_v242(p);
+ #endif
+ #ifdef THOR_WIFID_V241_STAGE_PATH
+ 		thor_stage_wifid_v241(p);

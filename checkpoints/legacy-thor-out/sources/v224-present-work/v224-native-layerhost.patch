@@ -1,0 +1,25 @@
+--- a/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
++++ b/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
+@@ -6467,19 +6467,9 @@
+ 			printf("THOR SW V208: backboardd CA_DISABLE_ASYNCHRONOUS=1 at exec\n");
+ 		} else {
+ 			printf("THOR METAL POOL: first backboardd exec given trial lookup path\n");
+-			/* QuartzCore reads its server-side LayerHost option at startup.
+-			 * Preserve an explicit policy, custom path, or stock respawn. */
+-			if (!existing_async_policy &&
+-			    imgp->ip_argspace >= sizeof(software_env) + 2 * pointer_size &&
+-			    imgp->ip_strspace >= sizeof(software_env)) {
+-				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(software_env),
+-				    UIO_SYSSPACE, TRUE);
+-				if (!error) {
+-					imgp->ip_argspace -= pointer_size;
+-					imgp->ip_envc++;
+-					printf("THOR LAYERHOST V217: hardware backboardd CA_DISABLE_ASYNCHRONOUS=1 at exec\n");
+-				}
+-			}
++			/* Let QuartzCore select the hardware LayerHost policy at launch. */
++			printf("THOR LAYERHOST V224: hardware backboardd async_policy=%s\n",
++			    existing_async_policy ? "provided" : "framework-default");
+ 		}
+ 	}
+ 	return error;

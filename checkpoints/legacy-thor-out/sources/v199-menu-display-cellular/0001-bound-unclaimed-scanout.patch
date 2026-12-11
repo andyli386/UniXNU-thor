@@ -1,0 +1,48 @@
+--- a/drivers/PongAdreno/PongAdrenoScanout.cpp
++++ b/drivers/PongAdreno/PongAdrenoScanout.cpp
+@@ -183,19 +183,9 @@
+     if(!scanout_gate || !source || stride<uint64_t(width)*4 || width!=mode.width || height!=mode.height || (offset&4095))return 0;
+     IOLockLock(scanout_gate);
+     if(poisoned){IOLockUnlock(scanout_gate);return 2;}
+-    // A registered worker can be between Wait calls. Without a live listener, use the CPU.
++    // A registered worker can claim an offer on its next Wait. The source
++    // stays owned by this pending sequence until the caller retires it.
+     if(!client || !workerReady || pending.offered){IOLockUnlock(scanout_gate);return 0;}
+-    // The worker briefly leaves its receive window while it retires the
+-    // previous command buffer. Wait only for that handoff state; if the
+-    // worker is gone or another offer is outstanding, fall back immediately.
+-    if(!waiting) {
+-        const uint64_t readyUntil=deadline(12);
+-        while(client && !poisoned && workerReady && !waiting && !pending.offered) {
+-            const wait_result_t result=IOLockSleepDeadline(scanout_gate,&pending,readyUntil,THREAD_UNINT);
+-            if(result!=THREAD_AWAKENED)break;
+-        }
+-    }
+-    if(!client || poisoned || !workerReady || !waiting || pending.offered){IOLockUnlock(scanout_gate);return poisoned?2:0;}
+     size_t bytes=(size_t(stride)*height+4095)&~size_t(4095);
+     if(offset>source->getLength() || bytes>source->getLength()-offset){IOLockUnlock(scanout_gate);return 0;}
+     // Retain the compositor's bounded surface pool across frames. Mapping a
+@@ -216,9 +206,20 @@
+     pending={true,false,false,++sequence,0,slot->memory,slot->map,stride,slot};
+     gpuTraceEvent(GpuTraceDisplay,0,pending.id,7,uint64_t(uintptr_t(source)),0,0,slot->generation,0,0,1);
+     gpuTraceEvent(GpuTraceDisplaySurface,0,pending.id,0,width,height,stride,mode.format,bytes,slot->memory->getLength());
+-    IOLockWakeup(scanout_gate,&pending,false);const uint64_t until=deadline(2000);
+-    while(!pending.done && !poisoned)
+-        if(IOLockSleepDeadline(scanout_gate,&pending,until,THREAD_UNINT)!=THREAD_AWAKENED)break;
++    // An unclaimed frame cannot be in use by the GPU. Limit that handoff
++    // to 8 ms (one 120 Hz period is 8.33 ms), including a worker between
++    // Wait calls. Recheck delivery under the gate before allowing CPU copy.
++    const uint64_t claimUntil=deadline(8);
++    const uint64_t retireUntil=deadline(2000);
++    IOLockWakeup(scanout_gate,&pending,false);
++    while(!pending.delivered && !pending.done && !poisoned) {
++        if(IOLockSleepDeadline(scanout_gate,&pending,claimUntil,THREAD_UNINT)!=THREAD_AWAKENED)break;
++    }
++    // Once delivered, the worker can submit DMA. Only confirmed completion
++    // or its explicit not-submitted result permits retiring the source.
++    while(pending.delivered && !pending.done && !poisoned) {
++        if(IOLockSleepDeadline(scanout_gate,&pending,retireUntil,THREAD_UNINT)!=THREAD_AWAKENED)break;
++    }
+     if(pending.delivered && (!pending.done || (pending.status && pending.status!=PongScanoutNotSubmitted))) {
+         poisoned=true;note("GPU copy not retired; retain pages and previous frame",pending.id,pending.status?:kIOReturnTimeout);
+         IOLockUnlock(scanout_gate);return 2;

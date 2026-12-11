@@ -1,0 +1,359 @@
+--- v240-unified/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c	2026-11-27 00:08:51
++++ v241-unified/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c	2026-11-27 01:40:47
+@@ -2334,21 +2334,26 @@
+ 
+ 
+ #if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
+-/* ---- v240: when wifid may start, and whether it is alive -----------------------------
++/* ---- v240/v241: when wifid may run, and whether it is alive -----------------------------
+  * v239 let launchd start wifid at once (the device tree names a wlan node).  With wifid up
+  * from the first second the status bar lost its battery number and the Wi-Fi pane stayed
+  * empty: whatever asks Wi-Fi synchronously was left waiting.  Upstream's wifi-bootstrap asks
+  * for wifid only after configd lists en0 and its service, and the audio processor that
+- * provides the battery level comes up about a minute into the boot.  So wifid now starts only
+- * once configd has prepared en0 and a power source is on the registry (or 150 seconds into the
+- * boot), and a wifid that has not asked the driver for anything within 90 seconds is stopped
+- * and held for the rest of the boot: whatever asks Wi-Fi then fails at once, as it did up to
+- * v238, instead of waiting.  The command line is not involved. */
++ * provides the battery level comes up about a minute into the boot.
++ *
++ * v241: the kernel neither delays nor refuses wifid's exec.  A start that waits inside exec
++ * holds launchd's spawn call, and a refused start leaves the service's ports reserved with
++ * nobody to serve them.  launchd starts wifid as before; the small library the kernel puts into
++ * it (libpong-wifid-v241.dylib) waits in its constructor until kern.pong_wifi_gate is 1: configd
++ * has listed en0 and given it a network service, a power source is on the registry, or 150
++ * seconds have gone by since wifid first asked.  Then wifid runs untouched.  A wifid that has
++ * not asked the Wi-Fi driver for anything 60 seconds after it may run is killed; launchd starts
++ * it again, and every client that was waiting on it gets its connection interrupted instead of
++ * waiting for ever.  The command line is not involved. */
+ volatile int             thor_wifid_pid = -1;
+ static unsigned         thor_wifid_requests;
+ static uint32_t         thor_wifi_ready;       /* 1: configd prepared en0; 2: a power source is on the registry */
+-static uint32_t         thor_wifi_gate;       /* 1: wifid may start */
+-static uint32_t         thor_wifid_banned;
++static int               thor_wifi_gate;       /* 1: wifid may run; the library reads it through kern.pong_wifi_gate */
+ static thread_call_t    thor_wifid_watch;     /* a persistent call: re-armed for every new wifid */
+ static uint64_t         thor_wifi_boot_abs;
+ 
+@@ -2363,7 +2368,8 @@
+ static uint64_t
+ thor_wifi_since_launch(void)
+ {
+-	/* The SoC counter is not reset by a warm boot, so the clock is taken from the first use. */
++	/* The SoC counter is not reset by a warm boot, so the clock is taken from the first use:
++	 * the first time wifid's library asks for the switch. */
+ 	uint64_t base = __atomic_load_n(&thor_wifi_boot_abs, __ATOMIC_ACQUIRE);
+ 	if (!base) {
+ 		base = thor_wifi_us();
+@@ -2373,6 +2379,24 @@
+ }
+ 
+ static void
++thor_wifid_watchdog(thread_call_param_t a, thread_call_param_t b);
++
++static void
++thor_wifid_arm_watchdog(void)
++{
++	if (!thor_wifid_watch) {
++		thor_wifid_watch = thread_call_allocate_with_options(thor_wifid_watchdog, NULL,
++		    THREAD_CALL_PRIORITY_KERNEL, 0);
++	}
++	if (thor_wifid_watch) {
++		uint64_t deadline = 0;
++		(void)thread_call_cancel(thor_wifid_watch);
++		clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
++		(void)thread_call_enter_delayed(thor_wifid_watch, deadline);
++	}
++}
++
++static void
+ thor_wifi_maybe_open(void)
+ {
+ 	if (__atomic_load_n(&thor_wifi_gate, __ATOMIC_ACQUIRE)) {
+@@ -2383,17 +2407,31 @@
+ 	if ((ready & 3) == 3) {
+ 		why = "configd has prepared en0 and a power source is on the registry";
+ 	} else if (thor_wifi_since_launch() >= 150000000ull) {
+-		why = "150 seconds into the boot, before both preparations";
++		why = "150 seconds since wifid first asked, before both preparations";
+ 	}
+ 	if (!why) {
+ 		return;
+ 	}
+-	if (__atomic_exchange_n(&thor_wifi_gate, 1U, __ATOMIC_ACQ_REL)) {
++	if (__atomic_exchange_n(&thor_wifi_gate, 1, __ATOMIC_ACQ_REL)) {
+ 		return;
+ 	}
+-	printf("THOR WIFI V240: wifid may start: %s (ready=%#x)\n", why, ready);
++	printf("THOR WIFI V241: wifid may run: %s (ready=%#x)\n", why, ready);
++	if (__atomic_load_n(&thor_wifid_pid, __ATOMIC_ACQUIRE) > 0) {
++		thor_wifid_arm_watchdog();
++	}
+ }
+ 
++static int
++sysctl_pong_wifi_gate SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	thor_wifi_maybe_open();
++	int gate = __atomic_load_n(&thor_wifi_gate, __ATOMIC_ACQUIRE);
++	return SYSCTL_OUT(req, &gate, sizeof(gate));
++}
++SYSCTL_PROC(_kern, OID_AUTO, pong_wifi_gate, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_pong_wifi_gate, "I", "1 once wifid may run");
++
+ void
+ thor_wifi_configd_ready(void)
+ {
+@@ -2415,7 +2453,7 @@
+ 		return;
+ 	}
+ 	if (__atomic_add_fetch(&thor_wifid_requests, 1U, __ATOMIC_RELAXED) == 1) {
+-		printf("THOR WIFI V240: wifid asked the driver for something (pid %d)\n", pid);
++		printf("THOR WIFI V241: wifid asked the driver for something (pid %d)\n", pid);
+ 	}
+ }
+ 
+@@ -2424,23 +2462,25 @@
+ {
+ #pragma unused(a, b)
+ 	const int pid = __atomic_load_n(&thor_wifid_pid, __ATOMIC_ACQUIRE);
+-	if (pid <= 0 || __atomic_load_n(&thor_wifid_requests, __ATOMIC_RELAXED)) {
+-		return;
++	if (pid <= 0 || !__atomic_load_n(&thor_wifi_gate, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&thor_wifid_requests, __ATOMIC_RELAXED)) {
++		return;                             /* not running, still held, or it talks to the driver */
+ 	}
+ 	proc_t p = proc_find(pid);
+ 	if (p == PROC_NULL) {
+-		return;                             /* it left on its own; a later start is armed again */
++		return;                             /* it left on its own; the next start arms the call again */
+ 	}
+-	const bool same = strncmp(p->p_comm, "wifid", sizeof(p->p_comm)) == 0;
++	/* p_comm is not padded beyond its terminator: compare the name and its terminator only. */
++	const bool same = strncmp(p->p_comm, "wifid", sizeof("wifid")) == 0;
+ 	proc_rele(p);
+ 	if (!same) {
+ 		return;
+ 	}
++	static unsigned kills;
+ 	proc_signal(pid, SIGKILL);
+-	__atomic_store_n(&thor_wifid_banned, 1U, __ATOMIC_RELEASE);
+-	printf("THOR WIFI V240: wifid ran 60 seconds without asking the driver for anything: "
+-	    "stopped and held for the rest of this boot, so whatever asks Wi-Fi fails at once "
+-	    "instead of waiting\n");
++	printf("THOR WIFI V241: wifid (pid %d) has not asked the driver for anything in the 60 seconds "
++	    "since it may run: stopped (stop number %u); launchd starts it again\n", pid,
++	    __atomic_add_fetch(&kills, 1U, __ATOMIC_RELAXED) + 1);
+ }
+ 
+ static int
+@@ -2454,40 +2494,17 @@
+ 	if (length != sizeof("wifid") - 1 || memcmp(name, "wifid", length)) {
+ 		return 0;
+ 	}
+-	if (__atomic_load_n(&thor_wifid_banned, __ATOMIC_ACQUIRE)) {
+-		return EPERM;
+-	}
+-	if (!__atomic_load_n(&thor_wifi_gate, __ATOMIC_ACQUIRE)) {
+-		/* launchd starts wifid in the first second of the boot and does not retry a start whose exec
+-		 * failed, so this exec waits (at most the 150 seconds of the fallback) instead of failing. */
+-		const uint64_t began = thor_wifi_us();
+-		printf("THOR WIFI V240: wifid's start waits for configd to prepare en0 and for a power source "
+-		    "on the registry (at most 150 seconds)\n");
+-		while (!__atomic_load_n(&thor_wifi_gate, __ATOMIC_ACQUIRE)) {
+-			thor_wifi_maybe_open();
+-			if (!__atomic_load_n(&thor_wifi_gate, __ATOMIC_ACQUIRE)) {
+-				delay_for_interval(NSEC_PER_SEC / 20, NSEC_PER_SEC);
+-			}
+-		}
+-		printf("THOR WIFI V240: the wait is over after %llu ms\n", (unsigned long long)(thor_wifi_us() - began));
+-	}
+ 	const int pid = proc_pid(vfs_context_proc(imgp->ip_vfs_context));
+-	if (pid != __atomic_load_n(&thor_wifid_pid, __ATOMIC_ACQUIRE)) {
+-		static unsigned starts;
+-		printf("THOR WIFI V240: wifid starts (pid %d, start number %u)\n", pid,
+-		    __atomic_add_fetch(&starts, 1U, __ATOMIC_RELAXED) + 1);
+-		__atomic_store_n(&thor_wifid_requests, 0U, __ATOMIC_RELAXED);
+-		__atomic_store_n(&thor_wifid_pid, pid, __ATOMIC_RELEASE);
+-		if (!thor_wifid_watch) {
+-			thor_wifid_watch = thread_call_allocate_with_options(thor_wifid_watchdog, NULL,
+-			    THREAD_CALL_PRIORITY_KERNEL, 0);
+-		}
+-		if (thor_wifid_watch) {
+-			uint64_t deadline = 0;
+-			(void)thread_call_cancel(thor_wifid_watch);
+-			clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
+-			(void)thread_call_enter_delayed(thor_wifid_watch, deadline);
+-		}
++	if (pid == __atomic_load_n(&thor_wifid_pid, __ATOMIC_ACQUIRE)) {
++		return 0;
++	}
++	static unsigned starts;
++	printf("THOR WIFI V241: wifid starts (pid %d, start number %u)\n", pid,
++	    __atomic_add_fetch(&starts, 1U, __ATOMIC_RELAXED) + 1);
++	__atomic_store_n(&thor_wifid_requests, 0U, __ATOMIC_RELAXED);
++	__atomic_store_n(&thor_wifid_pid, pid, __ATOMIC_RELEASE);
++	if (__atomic_load_n(&thor_wifi_gate, __ATOMIC_ACQUIRE)) {
++		thor_wifid_arm_watchdog();
+ 	}
+ 	return 0;
+ }
+@@ -3097,6 +3114,9 @@
+  * This only changes posix_spawn file actions, never PID 1's exec descriptors. */
+ static TUNABLE(uint32_t, exec_applog, "applog", 0);
+ static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
++#ifdef THOR_WIFID_V241_STAGE_PATH
++static unsigned thor_wifid_v241_ready;     /* set once the hold library is staged on Data */
++#endif
+ 
+ /* The earlier port's selected-program os_log route also covers services started by
+  * xpcproxy rather than our launchd plists. Leave all other environments alone;
+@@ -3106,6 +3126,12 @@
+ {
+ 	const char *p = exec_applog_name;
+ 	if (exec_applog >= 2) return true;
++#ifdef THOR_WIFID_V241_STAGE_PATH
++	/* v241: wifid's os_log goes to its error output, where the hold library keeps it in a file. */
++	if (__atomic_load_n(&thor_wifid_v241_ready, __ATOMIC_ACQUIRE) && imgp->ip_ndp != NULL &&
++	    imgp->ip_ndp->ni_cnd.cn_namelen == sizeof("wifid") - 1 &&
++	    !memcmp(imgp->ip_ndp->ni_cnd.cn_nameptr, "wifid", sizeof("wifid") - 1)) return true;
++#endif
+ 	if (!exec_applog || !*p || imgp->ip_ndp == NULL) return false;
+ 	const char *name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+ 	if (name == NULL) return false;
+@@ -7257,9 +7283,43 @@
+ 	__atomic_store_n(&thor_probe_v240_ready, 1, __ATOMIC_RELEASE);
+ 	printf("THOR PROBE V240: staged %s bytes=%zu\n", THOR_PROBE_V240_STAGE_PATH,
+ 	    sizeof(thor_probe_v240_payload));
++}
++#endif
++
++#ifdef THOR_WALLPAPER_V241_STAGE_PATH
++static unsigned thor_wallpaper_v241_ready;
++
++static void
++thor_stage_wallpaper_v241(proc_t p)
++{
++	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_WALLPAPER_V241_STAGE_PATH,
++	    thor_wallpaper_v241_payload, sizeof(thor_wallpaper_v241_payload), false);
++	if (error) {
++		printf("THOR WALLPAPER V241: stage failed error=%d\n", error);
++		return;
++	}
++	__atomic_store_n(&thor_wallpaper_v241_ready, 1, __ATOMIC_RELEASE);
++	printf("THOR WALLPAPER V241: staged %s bytes=%zu\n", THOR_WALLPAPER_V241_STAGE_PATH,
++	    sizeof(thor_wallpaper_v241_payload));
+ }
+ #endif
+ 
++#ifdef THOR_WIFID_V241_STAGE_PATH
++static void
++thor_stage_wifid_v241(proc_t p)
++{
++	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_WIFID_V241_STAGE_PATH,
++	    thor_wifid_v241_payload, sizeof(thor_wifid_v241_payload), false);
++	if (error) {
++		printf("THOR WIFI V241: stage failed error=%d\n", error);
++		return;
++	}
++	__atomic_store_n(&thor_wifid_v241_ready, 1, __ATOMIC_RELEASE);
++	printf("THOR WIFI V241: staged %s bytes=%zu\n", THOR_WIFID_V241_STAGE_PATH,
++	    sizeof(thor_wifid_v241_payload));
++}
++#endif
++
+ #ifdef THOR_UI_RUNTIME_PAYLOAD
+ /* Keep the existing adapter untouched. A diagnostic candidate is published
+  * to the configured process list only after a successful native APFS write. */
+@@ -7358,7 +7418,7 @@
+ 	lck_mtx_unlock(&exec_inject_lock);
+ 	printf("THOR INJECT: armed from boot args (%u chars) %.96s\n",
+ 	    (unsigned)strnlen(conf, sizeof(conf)), conf);
+-	printf("THOR WIFI V240: wifid starts once configd has prepared en0 and a power source is on the registry\n");
++	printf("THOR WIFI V241: wifid runs once configd has prepared en0 and a power source is on the registry\n");
+ }
+ 
+ static bool
+@@ -7483,10 +7543,68 @@
+ 		memcpy(env + used, probe_library, sizeof(probe_library));
+ 		used += sizeof(probe_library) - 1;
+ 		printf("THOR PROBE V240: %s probe armed\n", probe_targets[i].name);
++		any = true;
++		break;
++	}
++#endif
++#ifdef THOR_WALLPAPER_V241_STAGE_PATH
++	/* v241: the wallpaper catalog library goes into the processes that link WallpaperKit: SpringBoard
++	 * (through SpringBoard.framework, the home screen), chronod (through CoverSheet, the lock screen)
++	 * and CollectionsPoster (the extension that renders the stock collections); PosterBoard is listed
++	 * as well in case it loads the framework later.  The restore carries only the iPad catalogs while
++	 * this port shows the identity of an iPhone, so WallpaperKit ended every request in its "Solid
++	 * Black" bundle.  The library answers WallpaperKit's own MobileGestalt questions with the iPad and
++	 * lets the iPad bundles pass the screen-class check; it changes nothing else in a process. */
++	static const struct { const char *name, *path; } wallpaper_targets[] = {
++		{ "SpringBoard", "/System/Library/CoreServices/SpringBoard.app/SpringBoard" },
++		{ "chronod", "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod" },
++		{ "PosterBoard", "/Applications/PosterBoard.app/PosterBoard" },
++		{ "CollectionsPoster",
++		    "/System/Library/PrivateFrameworks/WallpaperKit.framework/PlugIns/CollectionsPoster.appex/CollectionsPoster" },
++	};
++	static const char wallpaper_library[] = THOR_WALLPAPER_V241_STAGE_PATH;
++	for (unsigned i = 0; i < sizeof(wallpaper_targets) / sizeof(wallpaper_targets[0]); ++i) {
++		const size_t length = strlen(wallpaper_targets[i].name);
++		if (imgp->ip_ndp->ni_cnd.cn_namelen != length ||
++		    memcmp(name, wallpaper_targets[i].name, length)) continue;
++		const size_t wallpaper_size = used + (any ? 1 : 0) + sizeof(wallpaper_library);
++		char path[192];
++		int path_length = sizeof(path);
++		if (wallpaper_size > size || imgp->ip_argspace < wallpaper_size + 2 * sizeof(uint64_t) ||
++		    imgp->ip_strspace < wallpaper_size + 2 * sizeof(uint64_t) ||
++		    !__atomic_load_n(&thor_wallpaper_v241_ready, __ATOMIC_ACQUIRE) || !imgp->ip_vp ||
++		    vn_getpath(imgp->ip_vp, path, &path_length) != 0 || strcmp(path, wallpaper_targets[i].path)) break;
++		if (any) env[used++] = ':';
++		memcpy(env + used, wallpaper_library, sizeof(wallpaper_library));
++		used += sizeof(wallpaper_library) - 1;
++		printf("THOR WALLPAPER V241: %s catalog library armed\n", wallpaper_targets[i].name);
+ 		any = true;
+ 		break;
+ 	}
+ #endif
++#ifdef THOR_WIFID_V241_STAGE_PATH
++	/* v241: the hold of wifid (see thor_wifi_gate_admit() above).  It runs only when the device tree
++	 * names a wlan node: without one launchd never starts wifid. */
++	static const char wifid_name[] = "wifid";
++	static const char wifid_path[] = "/usr/sbin/wifid";
++	static const char wifid_library[] = THOR_WIFID_V241_STAGE_PATH;
++	if (imgp->ip_ndp->ni_cnd.cn_namelen == sizeof(wifid_name) - 1 &&
++	    !memcmp(name, wifid_name, sizeof(wifid_name) - 1) &&
++	    __atomic_load_n(&thor_wifid_v241_ready, __ATOMIC_ACQUIRE)) {
++		const size_t wifid_size = used + (any ? 1 : 0) + sizeof(wifid_library);
++		char path[128];
++		int path_length = sizeof(path);
++		if (wifid_size <= size && imgp->ip_argspace >= wifid_size + 2 * sizeof(uint64_t) &&
++		    imgp->ip_strspace >= wifid_size + 2 * sizeof(uint64_t) && imgp->ip_vp &&
++		    vn_getpath(imgp->ip_vp, path, &path_length) == 0 && !strcmp(path, wifid_path)) {
++			if (any) env[used++] = ':';
++			memcpy(env + used, wifid_library, sizeof(wifid_library));
++			used += sizeof(wifid_library) - 1;
++			printf("THOR WIFI V241: hold library armed\n");
++			any = true;
++		}
++	}
++#endif
+ 	return any;
+ }
+ #endif
+@@ -9476,6 +9594,12 @@
+ #ifdef THOR_PROBE_V240_STAGE_PATH
+ 		thor_stage_probe_v239(p);
+ #endif
++#ifdef THOR_WALLPAPER_V241_STAGE_PATH
++		thor_stage_wallpaper_v241(p);
++#endif
++#ifdef THOR_WIFID_V241_STAGE_PATH
++		thor_stage_wifid_v241(p);
++#endif
+ #ifdef THOR_CONSOLE_V172_STAGE_PATH
+ 		thor_stage_console_v172(p);
+ #endif

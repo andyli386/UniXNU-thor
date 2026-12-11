@@ -1,0 +1,52 @@
+--- a/drivers/PongMetal/NativeBridgeMetalFrontend.mm
++++ b/drivers/PongMetal/NativeBridgeMetalFrontend.mm
+@@ -661,8 +661,8 @@
+   ranges[merged++]=*it;
+  }
+  ranges.resize(merged);
+- // Several exact kernel replies can together cover the merged surface
+- // range. Keep the whole fallback when any part lacks confirmed coverage.
++ // The kernel returns page-aligned exact import extents for this phase.
++ // Flush every uncovered byte, including a gap between two such extents.
+  HostRanges confirmed=kernelSynced;
+  std::sort(confirmed.begin(),confirmed.end());
+  size_t count=0;
+@@ -676,19 +676,26 @@
+   confirmed[count++]=range;
+  }
+  confirmed.resize(count);
++ size_t nextConfirmed=0;
++ auto flush=[&](uintptr_t address,size_t bytes) {
++  const uint64_t began=nowUs();
++  sys_dcache_flush(reinterpret_cast<void *>(address),bytes);
++  gSurfaceFlushBytes+=bytes;gTimeSurfaceFlush.add(began);
++ };
+  for(const auto &range:ranges) {
+-  // Only omit the user VA flush when this exact phase successfully
+-  // maintained retained physical imports covering the entire range.
+-  // NotFound/unsupported, copied backings and uncovered ranges retain the
+-  // conservative path. Kernel physical maintenance includes CPU aliases.
+-  bool covered=false;
+-  for(const auto &synced:confirmed)
+-   if(range.first>=synced.first && range.second<=synced.second &&
+-      range.first-synced.first<=synced.second-range.second){covered=true;break;}
+-  if(covered)continue;
+-  const uint64_t began=nowUs();
+-  sys_dcache_flush(reinterpret_cast<void *>(range.first),range.second);
+-  gSurfaceFlushBytes+=range.second;gTimeSurfaceFlush.add(began);
++  uintptr_t cursor=range.first;
++  const uintptr_t end=cursor+range.second;
++  while(nextConfirmed<confirmed.size()) {
++   const auto &covered=confirmed[nextConfirmed];
++   const uintptr_t coveredEnd=covered.first+covered.second;
++   if(coveredEnd<=cursor){++nextConfirmed;continue;}
++   if(covered.first>=end)break;
++   if(cursor<covered.first)flush(cursor,covered.first-cursor);
++   if(coveredEnd>=end){cursor=end;break;}
++   cursor=coveredEnd;
++   ++nextConfirmed;
++  }
++  if(cursor<end)flush(cursor,end-cursor);
+  }
+ }
+ // Publish only the active command's retained host imports. The kernel

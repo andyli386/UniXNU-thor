@@ -1,0 +1,98 @@
+--- /dev/null
++++ b/device/drivers/PongAdreno/ThorSoftwareDisplayPolicy.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++
++/* Thor keeps the real CP and its acknowledged parent power votes in the
++ * kernel when software composition is selected. Never publish a GPU endpoint
++ * for an application or the render server in that mode. */
++static inline int pongThorSoftwareDisplay(void)
++{
++    char board[16] = {0};
++    unsigned software = 0;
++    return PE_parse_boot_argn("arp0", board, sizeof(board)) &&
++        strncmp(board, "thor", sizeof(board)) == 0 &&
++        PE_parse_boot_argn("pong_ui_software", &software, sizeof(software)) && software == 1;
++}
+--- /dev/null
++++ b/build-tree/.cache/xnu-work/bsd/kern/ThorSoftwareDisplayPolicy.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++
++/* Thor keeps the real CP and its acknowledged parent power votes in the
++ * kernel when software composition is selected. Never publish a GPU endpoint
++ * for an application or the render server in that mode. */
++static inline int pongThorSoftwareDisplay(void)
++{
++    char board[16] = {0};
++    unsigned software = 0;
++    return PE_parse_boot_argn("arp0", board, sizeof(board)) &&
++        strncmp(board, "thor", sizeof(board)) == 0 &&
++        PE_parse_boot_argn("pong_ui_software", &software, sizeof(software)) && software == 1;
++}
+--- a/device/drivers/PongAdreno/PongAdrenoNativeGlue.cpp
++++ b/device/drivers/PongAdreno/PongAdrenoNativeGlue.cpp
+@@ -2,6 +2,7 @@
+ /* A730 board -> complete upstream NativeAdreno publication/runtime. */
+ #include "PongAdrenoCp.h"
+ #include "PongAdrenoScanout.h"
++#include "ThorSoftwareDisplayPolicy.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <pexpert/pexpert.h>
+@@ -48,6 +49,10 @@
+ {
+     if(backend || !device || !device->healthy())return false;
+     backend=device;
++    if (pongThorSoftwareDisplay()) {
++        IOLog("THOR GPU V205: healthy kernel backend; raw and Metal services withheld for software display\n");
++        return true;
++    }
+     const IOReturn result=native_adreno_publish(device->vm,device->submit,device->ring,
+         &device->clock,device->timer,&device->info,32,device->output_bits);
+     if(result)return false;
+--- a/device/drivers/PongAdreno/PongAdrenoScanout.cpp
++++ b/device/drivers/PongAdreno/PongAdrenoScanout.cpp
+@@ -4,6 +4,7 @@
+  * or submission scanout_gate. Only a real completed GPU copy retires a frame.
+  */
+ #include "PongAdrenoScanout.h"
++#include "ThorSoftwareDisplayPolicy.h"
+ #define NATIVE_GPU_TRACE_OPTIONAL
+ #include "submit/NativeGpuTrace.h"
+ #include <IOKit/IOLib.h>
+@@ -45,6 +46,7 @@
+ }
+ extern "C" void pong_scanout_initialize(uint64_t address,size_t bytes,uint32_t stride,uint32_t width,uint32_t height)
+ {
++    if (pongThorSoftwareDisplay()) return;
+     unsigned enabled=0;
+     if(scanout_gate || !PE_parse_boot_argn("pong_gpu_scanout",&enabled,sizeof(enabled)) || enabled!=1)return;
+     if(!address || (address&4095) || !width || !height || stride<uint64_t(width)*4 ||
+--- a/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
++++ b/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
+@@ -6286,6 +6286,7 @@
+ #endif
+ 
+ #ifdef THOR_METAL_POOL_PAYLOAD_BYTES
++#include "ThorSoftwareDisplayPolicy.h"
+ static unsigned thor_metal_pool_ready;
+ static unsigned thor_metal_pool_tried;
+ #define THOR_METAL_POOL_DIR "/private/var/" THOR_METAL_POOL_NAME
+@@ -6297,6 +6298,10 @@
+ static void
+ thor_stage_metal_pool_trial(proc_t p)
+ {
++	if (pongThorSoftwareDisplay()) {
++		printf("THOR UI V205: software compositor selected; custom graphics library pool disabled\n");
++		return;
++	}
+ 	vfs_context_t context = vfs_context_current();
+ 	vnode_t data = NULLVP, directory = NULLVP;
+ 	int error = vnode_lookup("/private/var", VNODE_LOOKUP_NOFOLLOW_ANY, &data, context);

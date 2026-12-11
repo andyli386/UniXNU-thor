@@ -1,0 +1,13 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1872,7 +1872,9 @@
+   dispatch_group_leave(self->_handlers);
+  };
+  dispatch_queue_t queue=_queue.completionQueue;
+- if(queue)dispatch_async(queue,run);else run();
++ // An empty handler list has no client work to dispatch. A waiter may
++ // itself be running on the client's serial completion queue.
++ if(queue && completedHandlers.count)dispatch_async(queue,run);else run();
+  // Transport only after all ownership calls and normal handler dispatch.
+  for(size_t i=0;i<releaseSamples.count;++i) {
+   const auto &entry=releaseSamples.samples[i];

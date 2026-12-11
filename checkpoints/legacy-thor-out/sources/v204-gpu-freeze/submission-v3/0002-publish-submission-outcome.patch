@@ -1,0 +1,124 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1103,6 +1103,10 @@
+ @property(atomic,strong) dispatch_queue_t completionQueue;   // SPI: where command buffers' handlers run (nil: the runtime's thread)
+ @end
+ @interface NBCommandBuffer : NBObject {
++@private
++ bool _submissionDecided;
++ unsigned _submissionWaiters;
++@protected
+  std::vector<pongsurface::HeldSurface> displayHandoffs;
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+@@ -1132,6 +1136,8 @@
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+ @property(nonatomic) BOOL schedulingDelivered,resourceHandoffFinished;
+ @property(nonatomic) unsigned resourceHandoffWaiters;
++- (void)publishSubmissionDecision;
++- (void)waitForSubmissionDecision;
+ - (void)waitForResourceHandoff;
+ - (void)refuse:(NSString *)what;
+ @end
+@@ -1855,6 +1861,8 @@
+ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
+ // The runtime has submitted the work. Deliver scheduling without waiting for GPU completion.
+ - (void)didSchedule {
++ // The runtime can deliver scheduling before its commit call returns.
++ [self publishSubmissionDecision];
+  [self tracePhase:2];
+  {
+   const uint64_t took=nowUs()-self.committedUs;
+@@ -1948,10 +1956,14 @@
+  }
+ }
+ - (void)commit {
+- if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++ @synchronized(self){
++  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++  dispatch_group_enter(_handlers);
++  dispatch_group_enter(_schedulingHandlers);
++  self.committedUs=nowUs();
++  self.committed=YES;
++ }
+  [self tracePhase:1];
+- self.committed=YES;
+- self.committedUs=nowUs();
+  {
+   std::lock_guard<std::mutex> lock(gCommitLock);
+   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
+@@ -1959,8 +1971,6 @@
+   CommitRecord &r=gCommitRing[index%32];
+   r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
+  }
+- dispatch_group_enter(_handlers);
+- dispatch_group_enter(_schedulingHandlers);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
+  if(!self.encodeFailure) {
+   if(producerTimingOn() && _surfaces.count)writerBeginUs=nowUs();
+@@ -1979,16 +1989,39 @@
+   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context)) {
+    if(writerBeginUs && !displayHandoffs.empty())submitUs=nowUs();
+-   if(nmb_command_buffer_commit(_handle))return;
++   if(nmb_command_buffer_commit(_handle)){
++    [self publishSubmissionDecision];
++    return;
++   }
+   }
+   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
+   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
+  }
+- self.failedLocally=YES;gCommitFailures++;
++ self.failedLocally=YES;
++ [self publishSubmissionDecision];
++ gCommitFailures++;
+  // This thread waits for real GPU completion and delivers Metal handlers.
+  // Match the runtime's iOS user-interactive completion policy; cache cleanup
+  // remains on its separate utility queue.
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{[self finish];});
++}
++// Until the frontend either submits or rejects this buffer, its runtime
++// handle has no completion to wait for. Only contenders enter the sleep path.
++- (void)publishSubmissionDecision {
++ if(__atomic_load_n(&_submissionDecided,__ATOMIC_ACQUIRE))return;
++ pthread_mutex_lock(&gResourceHandoffMutex);
++ __atomic_store_n(&_submissionDecided,true,__ATOMIC_RELEASE);
++ if(_submissionWaiters)pthread_cond_broadcast(&gResourceHandoffChanged);
++ pthread_mutex_unlock(&gResourceHandoffMutex);
++}
++- (void)waitForSubmissionDecision {
++ if(__atomic_load_n(&_submissionDecided,__ATOMIC_ACQUIRE))return;
++ pthread_mutex_lock(&gResourceHandoffMutex);
++ ++_submissionWaiters;
++ while(!__atomic_load_n(&_submissionDecided,__ATOMIC_ACQUIRE))
++  pthread_cond_wait(&gResourceHandoffChanged,&gResourceHandoffMutex);
++ --_submissionWaiters;
++ pthread_mutex_unlock(&gResourceHandoffMutex);
+ }
+ - (void)waitForResourceHandoff {
+  pthread_mutex_lock(&gResourceHandoffMutex);
+@@ -2010,6 +2043,7 @@
+  // A runtime refusal (own handler, dependency cycle, thread cap or process
+  // exit) means this thread cannot make the requested wait safely. Waiting
+  // again on the frontend group would reintroduce the rejected deadlock.
++ [self waitForSubmissionDecision];
+  if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0){
+   NBLOG(@"native-metal: waitUntilCompleted refused: %@",lastError());
+   return;
+@@ -2030,6 +2064,7 @@
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
+  const uint64_t began=nowUs();
++ [self waitForSubmissionDecision];
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+  }
+@@ -2042,6 +2077,7 @@
+ static void completed(void *context) {
+  gCompleted++;
+  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
++ [commandBuffer publishSubmissionDecision];
+  const uint64_t callbackBegan=nowUs();
+  if(commandBuffer->submitUs)commandBuffer->callbackUs=callbackBegan;
+  int64_t scheduledUs=-1;

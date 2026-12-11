@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="/opt/homebrew/bin:$PATH"
+out=$(cd "$(dirname "$0")" && pwd)
+old="$(dirname "$out")/v176-switcher-guard"
+base="$(dirname "$(dirname "$out")")"
+py=/opt/homebrew/bin/python3.13
+installer="$base/thor-out/v151-balanced-rows/runtime/thor-apps-install"
+turnip="$out/runtime/libvulkan_freedreno.dylib"
+tag=$(cat "$out/runtime/ui-tag.txt")
+test -f "$out/isolation.ready"
+test -f "$out/runtime/verified.ready"
+test ! -f "$out/pack.ready"
+cd "$out"
+if [[ ! -f "$out/kernel/build.ready" ]]; then
+    "$py" -I "$out/rebase-derived-v177.py"
+    "$py" -I "$out/rewind-xnu.py" --restore-times
+    "$out/build-kernel.sh" kernel
+fi
+"$py" -I "$base/UniXNU-pong/scripts/prelink-thor-kernel.py" --gpu \
+    --native "$out/kernel/mach.development.pong" --output "$out/kernel/kernel-ipados18-thor.macho" \
+    --plan-json "$out/kernel/prelink-thor.json"
+"$py" -I "$out/verify-copyinstr-v156.py"
+"$py" -I "$out/verify-gpu-prep-v156.py"
+"$py" -I "$out/verify-v177-kernel.py" "$out" "$old" "$tag" "$installer" "$turnip"
+touch "$out/kernel/verified.ready"
+"$py" -I "$out/pack-v177.py"
+touch "$out/pack.ready"

@@ -1,0 +1,144 @@
+diff --git a/PongModemRmtfs.h b/PongModemRmtfs.h
+index f63c1da..07e0ce7 100644
+--- a/PongModemRmtfs.h
++++ b/PongModemRmtfs.h
+@@ -6,12 +6,22 @@
+  */
+ constexpr uint32_t RmtfsPort=0x102,RmtfsBytes=0x280000;
+ extern "C" int pong_ufs_factory_nv(unsigned,uint64_t,void *,uint32_t,uint64_t *) __attribute__((weak_import));
+-struct RmtfsStorage {const char *path,*file;uint8_t *shadow=nullptr;uint32_t bytes=0,node=0;bool open=false;};
++constexpr uint32_t RmtfsNvMiB=1024*1024;
++constexpr uint32_t RmtfsNvReadChunk=128*1024;
++struct RmtfsStorage {
++    const char *path;
++    uint32_t expectedBytes;
++    uint8_t *shadow=nullptr;
++    uint32_t bytes=0,node=0;
++    bool open=false;
++};
++// Thor LUN 5 GPT: modemst1, modemst2, fsg, fsc, in Pong ABI slot order.
++// At most 25 MiB of boot-session shadow; the shared DMA lease is separate.
+ RmtfsStorage rmtfsStorage[]={
+-    {"/boot/modem_fs1","/pong/firmware/efs/modemst1.bin"},
+-    {"/boot/modem_fs2","/pong/firmware/efs/modemst2.bin"},
+-    {"/boot/modem_fsg","/pong/firmware/efs/fsg.bin"},
+-    {"/boot/modem_fsc","/pong/firmware/efs/fsc.bin"},
++    {"/boot/modem_fs1",8*RmtfsNvMiB},
++    {"/boot/modem_fs2",8*RmtfsNvMiB},
++    {"/boot/modem_fsg",8*RmtfsNvMiB},
++    {"/boot/modem_fsc",RmtfsNvMiB},
+ };
+ IOMemoryMap *rmtfsMapping;
+ uint8_t *rmtfsAddress;
+@@ -38,48 +48,61 @@ bool rmtfsDma(uint32_t node,uint32_t bytes) {
+     if(!rmtfsShared)rmtfsQuarantined=true; // no release after uncertain secure ownership
+     return rmtfsShared;
+ }
+-bool rmtfsLoad(RmtfsStorage &storage) {
+-    if(storage.shadow)return true;
+-    if(pong_ufs_factory_nv) {
+-        const unsigned slot=unsigned(&storage-rmtfsStorage);uint64_t bytes=0;
+-        int error=pong_ufs_factory_nv(slot,0,nullptr,0,&bytes);
+-        if(error||!bytes||bytes>4*1024*1024||bytes%512) {
+-            IOLog("PongModem: actual factory NV source unavailable slot=%u errno=%d; stale snapshot not substituted\n",slot,error);
+-            return false;
+-        }
+-        auto *shadow=static_cast<uint8_t *>(IOMallocData(bytes));if(!shadow)return false;
+-        for(uint64_t done=0;done<bytes;) {
+-            const uint32_t count=uint32_t(bytes-done>128*1024?128*1024:bytes-done);
+-            uint64_t observed=0;error=pong_ufs_factory_nv(slot,done,shadow+done,count,&observed);
+-            if(!error&&observed!=bytes)error=EIO;
+-            if(error)break;
+-            done+=count;
++int rmtfsFactoryNvGeometry(unsigned slot, uint64_t &bytes)
++{
++    bytes=0;
++    if(slot>=sizeof rmtfsStorage/sizeof *rmtfsStorage)return EINVAL;
++    if(!pong_ufs_factory_nv)return ENXIO;
++    const int error=pong_ufs_factory_nv(slot,0,nullptr,0,&bytes);
++    if(error)return error;
++    return bytes==rmtfsStorage[slot].expectedBytes?0:EIO;
++}
++
++int rmtfsFactoryNvPreflight()
++{
++    for(unsigned slot=0;slot<sizeof rmtfsStorage/sizeof *rmtfsStorage;++slot) {
++        uint64_t bytes=0;
++        const int error=rmtfsFactoryNvGeometry(slot,bytes);
++        if(error) {
++            IOLog("ThorRmtfs: factory NV geometry rejected slot=%u errno=%d expected=%u observed=%llu\n",
++                slot,error,rmtfsStorage[slot].expectedBytes,(unsigned long long)bytes);
++            return error;
+         }
+-        if(error){IOFreeData(shadow,bytes);return false;}
+-        storage.shadow=shadow;storage.bytes=uint32_t(bytes);
+-        IOLog("PongModem: RMTFS loaded current original UFS NV slot=%u bytes=%u; modem writes stay in RAM\n",slot,storage.bytes);
+-        return true;
+     }
+-    // Compatibility for builds without the native UFS aggregate only.
+-    // An available physical backend's failure never falls back to a stale
+-    // host export, so its missing dependency stays a real modem error.
+-    void *file=nullptr;uint64_t bytes=0;
+-    const int opened=sheng_fw_open(storage.file,&file,&bytes);
+-    if(opened){IOLog("PongModem: RMTFS actual NV snapshot open failed errno=%d\n",opened);return false;}
+-    if(!bytes||bytes>4*1024*1024||bytes%512){sheng_fw_close(file);return false;}
++    return 0;
++}
++
++bool rmtfsLoad(RmtfsStorage &storage)
++{
++    if(storage.shadow)return true;
++    const unsigned slot=unsigned(&storage-rmtfsStorage);
++    uint64_t bytes=0;
++    int error=rmtfsFactoryNvGeometry(slot,bytes);
++    if(error) {
++        IOLog("ThorRmtfs: live factory NV unavailable slot=%u errno=%d\n",slot,error);
++        return false;
++    }
+     auto *shadow=static_cast<uint8_t *>(IOMallocData(bytes));
+-    bool loaded=shadow!=nullptr;
+-    // The firmware reader deliberately bounds each request to1MiB. NV
+-    // snapshots may be several MiB; respect the same bound as MPSS loading.
+-    for(uint64_t done=0;loaded&&done<bytes;) {
+-        const size_t count=size_t(bytes-done>1024*1024?1024*1024:bytes-done);
+-        const int error=sheng_fw_read(file,done,shadow+done,count);
+-        if(error){IOLog("PongModem: RMTFS actual NV snapshot read failed errno=%d\n",error);loaded=false;}
++    if(!shadow)return false;
++
++    for(uint64_t done=0;done<bytes;) {
++        const uint64_t remaining=bytes-done;
++        const uint32_t count=uint32_t(remaining>RmtfsNvReadChunk?RmtfsNvReadChunk:remaining);
++        uint64_t observed=0;
++        error=pong_ufs_factory_nv(slot,done,shadow+done,count,&observed);
++        if(error||observed!=bytes) {
++            bzero(shadow,bytes);
++            IOFreeData(shadow,bytes);
++            IOLog("ThorRmtfs: live factory NV read failed slot=%u errno=%d\n",slot,error?error:EIO);
++            return false;
++        }
+         done+=count;
+     }
+-    sheng_fw_close(file);
+-    if(!loaded){if(shadow)IOFreeData(shadow,bytes);return false;}
+-    storage.shadow=shadow;storage.bytes=uint32_t(bytes);return true;
++
++    storage.bytes=uint32_t(bytes);
++    storage.shadow=shadow;
++    IOLog("ThorRmtfs: loaded original Thor factory NV slot=%u bytes=%u into RAM shadow\n",slot,storage.bytes);
++    return true;
+ }
+ uint32_t rmtfsAnswer(uint32_t node,const uint8_t *request,uint32_t bytes,uint8_t *out,uint32_t capacity) {
+     QcomQmiMessage m{};
+diff --git a/PongModemRuntime.cpp b/PongModemRuntime.cpp
+index 0106523..b501e50 100644
+--- a/PongModemRuntime.cpp
++++ b/PongModemRuntime.cpp
+@@ -274,6 +274,8 @@ bool start() {
+     const uint64_t rfsDeadline=nowMs()+120000;
+     while(!pong_rfs_ready()&&nowMs()<rfsDeadline)IOSleep(20);
+     if(!pong_rfs_ready()){sheng_fw_close(file);fail(2,EAGAIN);return false;}
++    rc=rmtfsFactoryNvPreflight();
++    if(rc){sheng_fw_close(file);fail(2,rc);return false;}
+     IOLog("PongModem: actual native RFS storage ready before PAS4 start\n");
+     rc=qcom_mdt_parse(&image,size,read,file);
+     if(rc||image.elf64||image.min_address!=ModemBase||qcom_mdt_span(&image)>ModemBytes||

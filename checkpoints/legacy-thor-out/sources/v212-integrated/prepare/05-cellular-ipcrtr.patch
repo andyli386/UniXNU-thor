@@ -1,0 +1,266 @@
+--- /dev/null
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "ThorMssVersion.h"
++
++namespace ThorMssChannel {
++enum Command : uint16_t { Open=2, Close=3, OpenAck=4, CloseAck=11 };
++enum class Result { Waiting, Closed, EarlyClose, Blocked, Invalid, Epoch, NoVersion, Timeout };
++constexpr uint16_t LocalId=1; // First and only channel on this cold, exclusively owned edge.
++struct Record {
++    bool tx;
++    uint16_t cmd, cid;
++    uint32_t txHead, rxTail;
++};
++struct Session {
++    uint32_t txHead{}, rxTail{}, prevTxTail{}, prevRxHead{}, openEnd{}, ackEnd{}, closeEnd{};
++    uint16_t remoteId{}, blockedCmd{0xffff};
++    bool localAck{}, established{}, remoteClose{}, localCloseAck{}, bound{};
++    Record log[8]{};
++    unsigned count{};
++};
++inline bool begin(Session &s,const ThorMssVersion::Session &v,ThorMssVersion::State result) {
++    if (s.bound || result!=ThorMssVersion::State::Agreed || !v.bound ||
++        !ThorMssVersion::coldOk(v.cold) || !v.offers || v.peerVersion!=1 ||
++        !v.sentAck || !v.matchingAck || v.previousTxTail!=v.txHead) return false;
++    s.txHead=v.txHead;
++    s.rxTail=v.rxTail;
++    s.prevTxTail=v.previousTxTail;
++    s.prevRxHead=v.previousRxHead;
++    s.bound=true;
++    return true;
++}
++struct Packet {
++    uint32_t word{}, param{}, nameLow{}, nameHigh{};
++    uint32_t length{};
++    unsigned nameLength() const { return param & 0xffffu; } // OPEN encodes priority in the upper half.
++    unsigned cmd() const { return word & 0xffff; }
++    uint16_t cid() const { return uint16_t(word>>16); }
++};
++template<class Port> Packet peek(Port &p,const QcomMssGlinkSample &r) {
++    Packet packet{};
++    const uint32_t avail=r.cursor[3]-r.cursor[2];
++    if (avail<8) return packet;
++    const uint32_t at=r.rx_offset+r.cursor[2];
++    packet.word=p.read(at);
++    packet.param=p.read(at+4);
++    packet.length=8;
++    if (packet.cmd()==Open && packet.nameLength()==7) {
++        if (avail<16) { packet.length=0; return packet; }
++        packet.length=16;
++        packet.nameLow=p.read(at+8);
++        packet.nameHigh=p.read(at+12);
++    }
++    return packet;
++}
++inline bool samePacket(const Packet &a,const Packet &b) {
++    return a.word==b.word && a.param==b.param && a.nameLow==b.nameLow &&
++           a.nameHigh==b.nameHigh && a.length==b.length;
++}
++inline bool geometry(const QcomMssGlinkSample &r,const QcomMssGlinkSample &v,const Session &s) {
++    if (!ThorMssVersion::sameLocal(r,v) || r.present!=7 || r.rx_offset!=v.rx_offset ||
++        r.size[2]!=v.size[2] || r.size[2]!=16384) return false;
++    const uint32_t tt=r.cursor[0], th=r.cursor[1], rt=r.cursor[2], rh=r.cursor[3];
++    // The VERSION exchange starts at zero, and this trial publishes at most
++    // four packets. Treat wrap or a cursor from a different epoch as terminal.
++    return !((tt|th|rt|rh)&7) && th<r.size[1] && rh<r.size[2] && tt<=th && rt<=rh &&
++           th==s.txHead && rt==s.rxTail && tt>=s.prevTxTail && rh>=s.prevRxHead;
++}
++template<class Port> Result step(Session &s,const ThorMssVersion::Session &v,Port &p) {
++    if (!s.bound) return Result::NoVersion;
++    if (!p.live()) return Result::Epoch;
++    if (!p.inTime()) return Result::Timeout;
++    QcomMssGlinkSample r{};
++    int rc=p.snapshot(r);
++    if (rc==QcomSmemUnstable) return Result::Waiting;
++    if (rc || !geometry(r,v.ring,s)) return Result::Epoch;
++    const auto tail=r.cursor[0];
++    s.prevTxTail=tail; s.prevRxHead=r.cursor[3];
++    // An OPEN_ACK counts only after the remote advanced past our OPEN.
++    // Both halves and remote consumption of our ACK must be witnessed.
++    if (!s.remoteClose && !s.established && s.localAck && s.ackEnd && tail>=s.ackEnd)
++        s.established=true;
++    if (s.localCloseAck && s.remoteClose && tail==s.txHead)
++        return p.live() ? (s.established ? Result::Closed : Result::EarlyClose) : Result::Epoch;
++
++    uint16_t tx=0, cid=0;
++    bool consume=false;
++    Packet packet{};
++    // Revoke promptly even if unrelated messages have arrived since the ACK.
++    if (!s.closeEnd && s.openEnd && (s.established || s.remoteClose)) {
++        tx=Close; cid=LocalId;
++    } else if (r.cursor[2]!=r.cursor[3]) {
++        packet=peek(p,r);
++        if (!packet.length) return Result::Waiting;
++        const uint16_t id=packet.cid();
++        switch (packet.cmd()) {
++        case Open:
++            if (packet.nameLength()!=7 || packet.nameLow!=0x52435049 ||
++                (packet.nameHigh & 0x00ffffff)!=0x5254) {
++                s.blockedCmd=Open;return Result::Blocked;
++            }
++            if (s.ackEnd || s.closeEnd) return Result::Invalid;
++            tx=OpenAck; cid=id; break;
++        // OPEN_ACK, CLOSE and CLOSE_ACK identify a channel by param1.
++        // Their second word has no receive-side meaning in this transport.
++        case OpenAck:
++            if (id!=LocalId || !s.openEnd || s.localAck) return Result::Invalid;
++            if (tail<s.openEnd) return Result::Waiting;
++            break;
++        case Close:
++            if (!s.ackEnd || id!=s.remoteId || s.remoteClose) return Result::Invalid;
++            tx=CloseAck; cid=id; break;
++        case CloseAck:
++            if (id!=LocalId || !s.closeEnd || s.localCloseAck) return Result::Invalid;
++            if (tail<s.closeEnd) return Result::Waiting;
++            break;
++        default:
++            s.blockedCmd=uint16_t(packet.cmd()); return Result::Blocked;
++        }
++        consume=true;
++    } else if (s.remoteClose && !s.openEnd && tail==s.txHead) {
++        // The peer closed its half before we advertised a local channel.
++        return Result::EarlyClose;
++    } else if (!s.openEnd && !s.remoteClose) {
++        tx=Open; cid=LocalId;
++    } else return Result::Waiting;
++    const uint32_t txBytes=tx==Open ? 16 : (tx ? 8 : 0);
++    if (s.count+unsigned(consume)+unsigned(tx!=0)>8) return Result::Invalid;
++    if (tx && (r.size[1]-(s.txHead-tail)<txBytes+16 || s.txHead+txBytes>=r.size[1]))
++        return Result::Waiting;
++    QcomMssGlinkSample check{};
++    rc=p.snapshot(check);
++    if (rc==QcomSmemUnstable) return Result::Waiting;
++    if (rc || !geometry(check,v.ring,s)) return Result::Epoch;
++    if (!ThorMssVersion::sameSample(r,check)) return Result::Waiting;
++    if (consume && !samePacket(packet,peek(p,check))) return Result::Epoch;
++    if (!p.live()) return Result::Epoch;
++    if (!p.inTime()) return Result::Timeout;
++    if (consume) {
++        p.beforeConsume();
++        s.rxTail+=packet.length;
++        p.write(r.desc_offset+8,s.rxTail);
++        s.log[s.count++]={false,uint16_t(packet.cmd()),packet.cid(),s.txHead,s.rxTail};
++        switch (packet.cmd()) {
++        case Open:s.remoteId=packet.cid();break;
++        case OpenAck:s.localAck=true;break;
++        case Close:s.remoteClose=true;break;
++        case CloseAck:s.localCloseAck=true;break;
++        }
++    }
++    if (tx) {
++        const auto at=r.tx_offset+s.txHead;
++        p.write(at,(uint32_t(cid)<<16)|tx);
++        p.write(at+4,tx==Open?7:0);
++        if (tx==Open) {
++            // NUL-terminated "IPCRTR", with one zero alignment byte.
++            p.write(at+8,0x52435049);p.write(at+12,0x5254);
++        }
++        p.beforePublish();
++        s.txHead+=txBytes;
++        p.write(r.desc_offset+4,s.txHead);
++        s.log[s.count++]={true,tx,cid,s.txHead,s.rxTail};
++        switch(tx) {
++        case Open:s.openEnd=s.txHead;break;
++        case OpenAck:s.ackEnd=s.txHead;break;
++        case Close:s.closeEnd=s.txHead;break;
++        }
++        p.kick();
++    }
++    return Result::Waiting;
++}
++}
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -1,15 +1,17 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Included by Thor's PAS4 worker. No other worker writes these rings.
++#include "ThorMssChannel.h"
+ static unsigned glinkVersionClaimed;
+-static bool pasVersionSelected()
++static bool pasGlinkFlag(const char *name)
+ {
+     IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
+-    auto data=chosen ? OSDynamicCast(OSData,chosen->getProperty("thor-glink-version")) : nullptr;
++    auto data=chosen ? OSDynamicCast(OSData,chosen->getProperty(name)) : nullptr;
+     uint32_t value=0;
+     if (data && data->getLength()==sizeof(value)) memcpy(&value,data->getBytesNoCopy(),sizeof(value));
+     if (chosen) chosen->release();
+     return value==1;
+ }
++static bool pasVersionSelected() { return pasGlinkFlag("thor-glink-version"); }
+ struct PasVersionPort {
+     QcomSmem smem;
+     volatile uint32_t *doorbell;
+@@ -34,6 +36,42 @@
+ };
+ struct PasVersionTrial {
+     bool enabled{};
++    const bool channelRequested=pasGlinkFlag("thor-glink-ipcrtr");
++    ThorMssChannel::Session channel{};
++    ThorMssChannel::Result channelResult=ThorMssChannel::Result::NoVersion;
++    void runChannel(PasVersionPort &port) {
++        using Result=ThorMssChannel::Result;
++        if (!begin(channel,session,final)) return;
++        clock_interval_to_deadline(250,NSEC_PER_MSEC,&port.deadline);
++        channelResult=Result::Timeout;
++        for (unsigned polls=0; polls<128 && port.inTime(); ++polls) {
++            const auto result=step(channel,session,port);
++            if (result!=Result::Waiting) {channelResult=result;break;}
++            IOSleep(2);
++        }
++    }
++    void reportChannel() const {
++        if (!channelRequested) return;
++        using Result=ThorMssChannel::Result;
++        const char *name="timeout";
++        switch(channelResult) {
++        case Result::Closed:name="closed";break;
++        case Result::EarlyClose:name="peer-closed-early";break;
++        case Result::Blocked:name="blocked";break;
++        case Result::Invalid:name="invalid";break;
++        case Result::Epoch:name="epoch";break;
++        case Result::NoVersion:name="version-unconfirmed";break;
++        default:break;
++        }
++        for(unsigned i=0;i<channel.count;i++) {
++            const auto &event=channel.log[i];
++            IOLog("THOR IPCRTR V212: frame=%u op=%s cmd=%u cid=%u tx_head=%u rx_tail=%u\n",
++                  i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.txHead,event.rxTail);
++        }
++        IOLog("THOR IPCRTR V212: final=%s established=%u rcid=%u local_ack=%u remote_close=%u close_ack=%u blocked_cmd=%u tx_head=%u tx_tail=%u rx_tail=%u rx_head=%u\n",
++              name,unsigned(channel.established),channel.remoteId,unsigned(channel.localAck),unsigned(channel.remoteClose),
++              unsigned(channel.localCloseAck),channel.blockedCmd,channel.txHead,channel.prevTxTail,channel.rxTail,channel.prevRxHead);
++    }
+     ThorMssVersion::Session session{};
+     ThorMssVersion::State final=ThorMssVersion::State::Missing;
+     bool run(IOMemoryMap *smem,IOMemoryMap *ipcc) {
+@@ -59,6 +97,7 @@
+             if (next!=State::Wait) { final=next; break; }
+             if (port.inTime()) IOSleep(2);
+         }
++        if (channelRequested && final==State::Agreed) runChannel(port);
+         return port.live();
+     }
+     void report() const {
+@@ -77,5 +116,6 @@
+         IOLog("THOR GLINK V209: final=%s offer=%u peer_version=%u peer_features=%#x sent_ack=%u matching_ack=%u "
+               "frames=%u managed=%u tx_head=%u rx_tail=%u blocked_cmd=%u tx_tail=%u rx_head=%u\n",name,s.offers,s.peerVersion,
+               s.peerFeatures,s.sentAck,s.matchingAck,s.frames,unsigned(s.bound),s.txHead,s.rxTail,s.blockedCmd,s.previousTxTail,s.previousRxHead);
++        reportChannel();
+     }
+ };
+--- a/device/drivers/PongPower/QcomSmem.c
++++ b/device/drivers/PongPower/QcomSmem.c
+@@ -423,7 +423,8 @@
+                     }
+                     continue;
+                 }
+-                if ((cmd & 0xffffu) == 2 && (cmd >> 16) && param == 7 && avail >= 8) {
++                /* OPEN param2 packs priority in bits [31:16], length in [15:0]. */
++                if ((cmd & 0xffffu) == 2 && (param & 0xffffu) == 7 && avail >= 8) {
+                     uint32_t lo = rd(s, offset[2] + position), hi = rd(s, offset[2] + position + 4);
+                     /* "IPCRTR\0" little endian; the final alignment byte is unspecified. */
+                     if (lo == 0x52435049 && (hi & 0xffffffu) == 0x5254) {

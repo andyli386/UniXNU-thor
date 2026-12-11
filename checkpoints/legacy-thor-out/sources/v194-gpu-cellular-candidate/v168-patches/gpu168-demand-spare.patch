@@ -1,0 +1,92 @@
+--- a/submit/NativeAdrenoPublish.cpp
++++ b/submit/NativeAdrenoPublish.cpp
+@@ -725,34 +725,48 @@
+ extern "C" void thread_get_thread_name(thread_t thread,char *name);
+ #endif
+ 
+-static void reportRenderSpareRequest(bool consumed,IOReturn status)
+-{
+-    const auto thread=current_thread();
+-    const char *role="other";
++static bool isRenderSpareRoomThread()
++{
+ #if PONG_GUEST_22H374
+     char name[MAXTHREADNAMESIZE]={};
+-    thread_get_thread_name(thread,name);
+-    if(!strcmp(name,"metal2vulkan-room"))role="room";
++    thread_get_thread_name(current_thread(),name);
++    return !strcmp(name,"metal2vulkan-room");
++#else
++    return false;
+ #endif
+-    IOLog("PONG GPU PREWARM: 64 MiB %s pid=%d status=0x%x role=%s tid=%llu\n",
++}
++
++static void reportRenderSpareRequest(bool consumed,IOReturn status,bool room,bool reserved)
++{
++    IOLog("PONG GPU PREWARM: 64 MiB %s pid=%d status=0x%x role=%s tid=%llu reserved=%u\n",
+         consumed?"consumed":"direct miss",proc_selfpid(),static_cast<unsigned>(status),
+-        role,static_cast<unsigned long long>(thread_tid(thread)));
+-}
+-
+-static bool takeRenderSpare(NativeAdrenoSystemPages &pages)
++        room?"room":"other",static_cast<unsigned long long>(thread_tid(current_thread())),
++        reserved?1u:0u);
++}
++
++static bool takeRenderSpare(NativeAdrenoSystemPages &pages,bool room,bool &reserved)
+ {
+     NativeAdrenoSystemPages *claimed=nullptr;
+-    for(auto &slot:g.prepared_spares) {
+-        claimed=__atomic_exchange_n(&slot,nullptr,__ATOMIC_ACQ_REL);
++    // Refill publishes slot zero first. Keep it available to a demand
++    // allocation when the background room thread empties the shared slots.
++    // An exchange claims each shared slot exactly once across both roles.
++    for(size_t index=1;index<sizeof(g.prepared_spares)/sizeof(g.prepared_spares[0]);++index) {
++        claimed=__atomic_exchange_n(&g.prepared_spares[index],nullptr,__ATOMIC_ACQ_REL);
+         if(claimed)break;
+     }
++    if(!claimed && room) {
++        reserved=__atomic_load_n(&g.prepared_spares[0],__ATOMIC_ACQUIRE)!=nullptr;
++        return false;
++    }
++    if(!claimed)
++        claimed=__atomic_exchange_n(&g.prepared_spares[0],nullptr,__ATOMIC_ACQ_REL);
+     if(!claimed)return false;
+     pages=*claimed;
+     *claimed={};
+     IODelete(claimed,NativeAdrenoSystemPages,1);
+     static unsigned reported;
+     if(gBoTiming && BoTiming::take(reported,24)) {
+-        reportRenderSpareRequest(true,kIOReturnSuccess);
++        reportRenderSpareRequest(true,kIOReturnSuccess,room,false);
+     }
+     scheduleRenderSpare(kRenderSpareRefillDelayMs);
+     return true;
+@@ -992,13 +1006,15 @@
+                 const uint64_t prepStart=timing.operation?BoTiming::now():0;
+                 const bool eligible=g.prewarm_call && request.bytes==kRenderSpareBytes &&
+                     !strcmp(connection->name_,"backboardd");
+-                const bool reused=eligible && takeRenderSpare(pages);
++                const bool room=eligible && isRenderSpareRoomThread();
++                bool reserved=false;
++                const bool reused=eligible && takeRenderSpare(pages,room,reserved);
+                 const IOReturn prepared=reused?kIOReturnSuccess:
+                     NativeAdrenoMemory::prepareSystem(size_t(request.bytes),&pages);
+                 if(eligible && !reused) {
+                     static unsigned misses;
+                     if(gBoTiming && BoTiming::take(misses,24)) {
+-                        reportRenderSpareRequest(false,prepared);
++                        reportRenderSpareRequest(false,prepared,room,reserved);
+                     }
+                     scheduleRenderSpare(kRenderSpareRefillDelayMs);
+                 }
+@@ -1570,7 +1586,7 @@
+         g.prewarm_call=thread_call_allocate_with_options(prepareRenderSpare,nullptr,
+             THREAD_CALL_PRIORITY_LOW,THREAD_CALL_OPTIONS_ONCE);
+         if(g.prewarm_call && gBoTiming) {
+-            IOLog("PONG GPU PREWARM: policy slots=%zu refill_delay_ms=%u\n",
++            IOLog("PONG GPU PREWARM V168: policy slots=%zu refill_delay_ms=%u demand_reserve=1\n",
+                 sizeof(g.prepared_spares)/sizeof(g.prepared_spares[0]),kRenderSpareRefillDelayMs);
+         }
+         scheduleRenderSpare(2000);

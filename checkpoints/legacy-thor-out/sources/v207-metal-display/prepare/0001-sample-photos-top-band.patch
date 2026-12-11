@@ -1,0 +1,175 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -2487,6 +2487,77 @@
+ 
+ 
+ #if XNU_PONG_ADRENO_PLATFORM
++// Low word identifies the Photos process which is presently foreground.
++// The high word timestamps its role change in monotonic milliseconds.
++static uint64_t gThorPhotosRole;
++extern "C" void
++thor_photos_role_observed(uint32_t pid, bool foreground, uint64_t nowUs)
++{
++	if (!pid) return;
++	const uint32_t ms = static_cast<uint32_t>(nowUs / 1000);
++	uint64_t old = __atomic_load_n(&gThorPhotosRole, __ATOMIC_ACQUIRE);
++	for (;;) {
++		const uint32_t previousPid = static_cast<uint32_t>(old);
++		if ((foreground && previousPid == pid) || (!foreground && previousPid != pid)) return;
++		if (old && static_cast<int32_t>(ms - static_cast<uint32_t>(old >> 32)) < 0) return;
++		const uint64_t next = (static_cast<uint64_t>(ms) << 32) | (foreground ? pid : 0);
++		if (__atomic_compare_exchange_n(&gThorPhotosRole, &old, next, false,
++		    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return;
++	}
++}
++
++struct ThorPhotosSampleBudget {
++	uint64_t lastRole = 0;
++	unsigned activations = 0, frames = 0;
++
++	unsigned select(uint64_t role, uint64_t enqueuedUs, uint64_t readyUs)
++	{
++		if (!static_cast<uint32_t>(role)) return 0;
++		const uint32_t since = static_cast<uint32_t>(role >> 32);
++		// Exclude swaps submitted before focus, including its ambiguous first millisecond.
++		const int queuedMs = static_cast<int32_t>(static_cast<uint32_t>(enqueuedUs/1000) - since);
++		const int readyMs = static_cast<int32_t>(static_cast<uint32_t>(readyUs/1000) - since);
++		if (queuedMs <= 0 || readyMs < queuedMs || readyMs > 2500) return 0;
++		if (role != lastRole) {
++			if (activations >= 6) return 0;
++			++activations;
++			lastRole = role;
++			frames = 0;
++		}
++		if (frames >= 64) return 0;
++		++frames;
++		return frames <= 4 || frames % 8 == 0 ? frames : 0;
++	}
++};
++
++struct ThorPhotosTopSample {
++	static constexpr unsigned Rows = 6, Cols = 8;
++	uint32_t before[Rows * Cols];
++	uint32_t changed = 0, mismatch = 0, seedBefore = 0, seedAfter = 0;
++
++	// Read 48 aligned, visible BGRA pixels from normal framebuffer memory.
++	// Only equality counts leave this function's caller, never pixels or hashes.
++	void observe(const uint8_t *src, uint32_t srcStride, const uint8_t *dst, uint32_t dstStride)
++	{
++		constexpr uint32_t rows[Rows] = {0, 7, 31, 63, 127, 255};
++		for (unsigned i = 0; i < Rows; ++i) {
++			for (unsigned j = 0; j < Cols; ++j) {
++				const uint32_t x = 48 + j * 192;
++				const uint32_t rgb = *reinterpret_cast<const volatile uint32_t *>(
++				    src + static_cast<size_t>(rows[i]) * srcStride + 4 * x) & 0xffffffu;
++				if (dst) {
++					const uint32_t visible = *reinterpret_cast<const volatile uint32_t *>(
++					    dst + static_cast<size_t>(rows[i]) * dstStride + 4 * x) & 0xffffffu;
++					changed += rgb != before[i*Cols+j];
++					mismatch += rgb != visible;
++				} else {
++					before[i*Cols+j] = rgb;
++				}
++			}
++		}
++	}
++};
++
+ struct ThorFrameReceipt {
+ 	uint32_t swap;
+ 	uint64_t touch, enqueued, ready, shown, drawn, fingerprint;
+@@ -2712,6 +2783,7 @@
+ 	bool            fThorObserveFrames;
+ 	uint64_t        fThorLastCpuFrameReceipt;
+ 	ThorFrameReceiptQueue *fThorFrameReceiptQueue;
++	ThorPhotosSampleBudget fThorPhotosSamples;
+ 	bool            fThorAreaScaling;
+ 	bool            fThorNativeCpuCopy;
+ 	bool            fReportedRetainedCadence;
+@@ -4185,6 +4257,35 @@
+ 	 * CPU write. Result 2 poisons the handoff; result 0 permits CPU fallback. */
+ 	if(pong_scanout_quarantined()){IOLockUnlock(fLock);return kIOReturnNotReady;}
+ #endif
++#if XNU_PONG_ADRENO_PLATFORM
++	const uint64_t photosRole = __atomic_load_n(&gThorPhotosRole, __ATOMIC_ACQUIRE);
++	const unsigned photosFrame = (static_cast<uint32_t>(photosRole) && fThorNativeCpuCopy && fThorObserveFrames && desktop) ?
++	    fThorPhotosSamples.select(photosRole, micros(enqueued), micros(ready)) : 0;
++	unsigned photosMask = 0;
++	uint32_t photosFormat = 0, photosStride = 0;
++	bool photosExact = false;
++	ThorPhotosTopSample photosTop;
++	if (photosFrame) {
++		if (base) {
++			photosFormat = base->info.pixelFormat;
++			photosStride = base->info.bytesPerRow;
++		}
++		for (unsigned layer = 0; layer < SWAP_LAYERS; ++layer) {
++			if (swapWord(swap, SWAP_SURFACE(layer))) photosMask |= 1u << layer;
++		}
++		photosExact = photosMask == 1 && canDrawLinearBGRA(base) && !gpuFrame &&
++		    fPanelWidth == 1440 && fPanelHeight == 3200 && fRowBytes == 5760 &&
++		    base->info.width >= fPanelWidth && base->info.height >= fPanelHeight &&
++		    ((reinterpret_cast<uintptr_t>(base->pixels()) | reinterpret_cast<uintptr_t>(fBase) |
++		    base->info.bytesPerRow) & 3u) == 0 &&
++		    !source[0] && !source[1] && !destination[0] && !destination[1] &&
++		    source[2] == 1440 && source[3] == 3200 && destination[2] == 1440 && destination[3] == 3200;
++		if (photosExact) {
++			photosTop.seedBefore = __atomic_load_n(&base->shared()->seed, __ATOMIC_RELAXED);
++			photosTop.observe(base->pixels(), base->info.bytesPerRow, nullptr, 0);
++		}
++	}
++#endif
+ 	if(fGpuOnly && !gpuFrame) {
+ 		static unsigned missed=0;
+ 		if(missed++<4)IOLog("PONG GPU ONLY: no completed GPU frame; CPU composition disabled\n");
+@@ -4278,6 +4379,12 @@
+ 	drawn = mach_absolute_time();
+ #if XNU_PONG_ADRENO_PLATFORM
+ 	thorPresentStage(ThorPresentPhase::Finish);
++	const bool photosReport = photosFrame &&
++	    photosRole == __atomic_load_n(&gThorPhotosRole, __ATOMIC_ACQUIRE);
++	if (photosReport && photosExact) {
++		photosTop.observe(base->pixels(), base->info.bytesPerRow, fBase, fRowBytes);
++		photosTop.seedAfter = __atomic_load_n(&base->shared()->seed, __ATOMIC_RELAXED);
++	}
+ 	const int presenterCPUEnd = samplePresenterCPU ? cpu_number() : -1;
+ 	fLastWriteback = drawn;
+ 	if (fThorObserveFrames && desktop && surfaces[0]) {
+@@ -4483,6 +4590,17 @@
+ 	}
+ 	readers.release();
+ 	thorPresentStage(ThorPresentPhase::Finish);
++	if (photosReport && photosRole == __atomic_load_n(&gThorPhotosRole, __ATOMIC_ACQUIRE)) {
++		IOLog("THOR PHOTO COPY V207: at_us=%llu foreground_ms=%u pid=%u frame=%u swap=%u "
++		    "mask=%#x set=%#x sid=%u format=%#x stride=%u src=%d,%d,%d,%d dst=%d,%d,%d,%d "
++		    "samples=%u source_changed=%u destination_mismatch=%u seed_changed=%u\n",
++		    micros(drawn), static_cast<uint32_t>(photosRole >> 32), static_cast<uint32_t>(photosRole),
++		    photosFrame, swapID, photosMask, set, baseSurface, photosFormat,
++		    photosStride, source[0], source[1], source[2], source[3],
++		    destination[0], destination[1], destination[2], destination[3],
++		    photosExact ? ThorPhotosTopSample::Rows * ThorPhotosTopSample::Cols : 0,
++		    photosTop.changed, photosTop.mismatch, photosTop.seedBefore != photosTop.seedAfter ? 1u : 0u);
++	}
+ 	if (cadenceReceipt) {
+ 		const ThorFrameReceipt record{swapID, sampledTouch, enqueued, ready, shown, drawn,
+ 		    frameFingerprint, nearWhite, nearBlack, samples, sampleUs, presenterCPUStart, presenterCPUEnd};
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -1481,10 +1481,14 @@
+ 		if (pid > 0) {
+ 			task_procname(task, name, sizeof(name));
+ 			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			const bool foreground = proc_get_effective_task_policy(task, TASK_POLICY_ROLE) ==
++			    TASK_FOREGROUND_APPLICATION;
++			extern void thor_photos_role_observed(uint32_t, bool, uint64_t) __attribute__((weak_import));
++			if (thor_photos_role_observed && strcmp(name, "Photos") == 0) {
++				thor_photos_role_observed((uint32_t)pid, foreground, ns / 1000);
++			}
+ 			printf("THOR APP ROLE V205: at_us=%llu pid=%d foreground=%u name=%s\n",
+-			    (unsigned long long)(ns / 1000), pid,
+-			    proc_get_effective_task_policy(task, TASK_POLICY_ROLE) ==
+-			    TASK_FOREGROUND_APPLICATION ? 1u : 0u, name);
++			    (unsigned long long)(ns / 1000), pid, foreground ? 1u : 0u, name);
+ 		}
+ 	}
+ #endif

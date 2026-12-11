@@ -1,0 +1,48 @@
+--- thor-out/v196-gpu120-candidate/device/drivers/PongAdreno/PongAdrenoScanout.cpp	2026-11-19 23:50:48
++++ thor-out/v191-ttl-retry-candidate/device/drivers/PongAdreno/PongAdrenoScanout.cpp	2026-11-20 00:57:22
+@@ -20,6 +20,14 @@
+ bool waiting=false,workerReady=false,poisoned=false,idleNotify=false;
+ uint64_t sequence=0,completed=0,sourceUse=0;
+ uint32_t nextSource=1;
++/* The framebuffer is initialized before the real console descriptor is
++ * always visible on Thor.  Keep the successful call's arguments so a later
++ * frame can retry the gate instead of permanently falling back to CPU copy
++ * after one transient PE_current_console() mismatch. */
++uint64_t initAddress=0;
++size_t initBytes=0;
++uint32_t initStride=0,initWidth=0,initHeight=0;
++bool initArgs=false;
+ struct Source {IOMemoryDescriptor *owner=nullptr,*memory=nullptr;IOMemoryMap *map=nullptr;
+     size_t offset=0,bytes=0;uint32_t generation=0;uint64_t used=0;} sources[3];
+ bool releaseSource(Source &source) {
+@@ -42,6 +50,9 @@
+ }
+ extern "C" void pong_scanout_initialize(uint64_t address,size_t bytes,uint32_t stride,uint32_t width,uint32_t height)
+ {
++    if(!scanout_gate){
++        initAddress=address;initBytes=bytes;initStride=stride;initWidth=width;initHeight=height;initArgs=true;
++    }
+     unsigned enabled=0;
+     if(scanout_gate || !PE_parse_boot_argn("pong_gpu_scanout",&enabled,sizeof(enabled)) || enabled!=1)return;
+     if(!address || (address&4095) || !width || !height || stride<uint64_t(width)*4 ||
+@@ -148,6 +159,8 @@
+     if(waiting){IOLockUnlock(scanout_gate);return kIOReturnBusy;}
+     uint64_t ms=static_cast<const PongScanoutWaitInfo *>(in)->timeout_ms;
+     const uint64_t until=deadline(unsigned(ms>1000?1000:ms));waiting=true;workerReady=true;
++    // Wake a producer that observed the brief present/complete-to-next-Wait
++    // handoff window while this worker was re-entering its receive state.
+     IOLockWakeup(scanout_gate,&pending,false);
+     while(client==owner && !poisoned && !idleNotify && (!pending.offered || pending.delivered)) {
+         const wait_result_t result = IOLockSleepDeadline(scanout_gate,&pending,until,THREAD_ABORTSAFE);
+@@ -180,6 +193,11 @@
+ // previous screen and pinned pages, never race CPU scanout against the GPU.
+ extern "C" int pong_scanout_frame(IOMemoryDescriptor *source,size_t offset,uint32_t stride,uint32_t width,uint32_t height)
+ {
++    /* Initialization can race the firmware's publication of PE_Video.  A
++     * failed first attempt used to leave scanout_gate null forever. Retry
++     * with the exact framebuffer geometry on the first subsequent frame. */
++    if(!scanout_gate && initArgs)
++        pong_scanout_initialize(initAddress,initBytes,initStride,initWidth,initHeight);
+     if(!scanout_gate || !source || stride<uint64_t(width)*4 || width!=mode.width || height!=mode.height || (offset&4095))return 0;
+     IOLockLock(scanout_gate);
+     if(poisoned){IOLockUnlock(scanout_gate);return 2;}

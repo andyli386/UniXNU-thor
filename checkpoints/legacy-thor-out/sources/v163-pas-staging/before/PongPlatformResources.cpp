@@ -1,0 +1,224 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Shared Pong APPSS resources. Audio must not depend on the Wi-Fi driver
+ * being selected. GPU retains its separate active TCS3 ownership. */
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
+#include "PongLowDma.h"
+#include "PongPlatformResources.h"
+#include "QcomSmem.h"
+
+namespace {
+IOLock *powerLock, *smmuLeaseLock, *scmCallLock;
+IOMemoryMap *rscMap;
+volatile uint8_t *rsc;
+
+void initLock(IOLock **slot) {
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return;
+    IOLock *lock = IOLockAlloc(), *empty = nullptr;
+    if (lock && !__atomic_compare_exchange_n(slot, &empty, lock, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) IOLockFree(lock);
+}
+uint64_t now() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+uint32_t rd(unsigned off) {
+    uint32_t value = *reinterpret_cast<volatile uint32_t *>(rsc + off);
+    __asm__ volatile("dmb oshld" ::: "memory");
+    return value;
+}
+void wr(unsigned off, uint32_t value) {
+    *reinterpret_cast<volatile uint32_t *>(rsc + off) = value;
+    __asm__ volatile("dsb oshst" ::: "memory");
+}
+bool mapped() {
+    if (rsc) return true;
+    auto memory = IODeviceMemory::withRange(0x17a20000, 0x10000);
+    if (!memory) return false;
+    rscMap = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+    memory->release();
+    if (rscMap) rsc = reinterpret_cast<volatile uint8_t *>(rscMap->getVirtualAddress());
+    return rsc != nullptr;
+}
+bool fail(const char *message) {
+    IOLog("Pong resources: %s\n", message);
+    return false;
+}
+bool rawVote(uint32_t addr, uint32_t value) {
+    constexpr unsigned b = 0xd00 + 4 * 0x2a0, other = 0xd00 + 3 * 0x2a0;
+    unsigned caps = rd(0xc), count = (caps >> 12) & 63, ncpt = (caps >> 27) & 31;
+    if (((rd(0) >> 16) & 255) >= 3 || count < 8 || ncpt < 1 || !rd(b + 0x18))
+        return fail("active TCS4 unavailable");
+    if (!rd(other + 0x18)) {
+        unsigned mask = rd(other + 0x1c);
+        for (unsigned i = 0; i < ncpt && i < 16; i++)
+            if ((mask & (1u << i)) && rd(other + 0x34 + 20 * i) == addr)
+                return fail("conflicting RPMh transaction");
+    }
+    wr(0xd00, rd(0xd00) & ~(1u << 4));
+    wr(b + 0x14, rd(b + 0x14) & ~((1u << 24) | (1u << 16)));
+    wr(b + 0x1c, 0); wr(0xd08, 1u << 4);
+    uint64_t end = now() + 10;
+    while (rd(0xd04) & (1u << 4)) {
+        if (now() >= end) return fail("TCS4 completion did not clear");
+        IOSleep(1);
+    }
+    wr(b + 0x30, 0x10108); wr(b + 0x34, addr); wr(b + 0x38, value);
+    wr(b + 0x10, 1); wr(b + 0x1c, 1); wr(b + 0x14, 1u << 16);
+    wr(b + 0x14, (1u << 16) | (1u << 24));
+    bool progressed = false, done = false;
+    end = now() + 100;
+    do {
+        unsigned st = rd(b + 0x3c), idle = rd(b + 0x18);
+        if ((st & 0x10100) != 0x10100 || !idle) progressed = true;
+        if ((st & 0x10100) == 0x10100 && idle && (progressed || (rd(0xd04) & (1u << 4)))) {
+            done = true; break;
+        }
+        IODelay(10);
+    } while (now() < end);
+    if (!done) return fail("RPMh response timeout; transaction retained");
+    wr(b + 0x1c, 0); wr(0xd08, 1u << 4); wr(b + 0x14, rd(b + 0x14) & ~(1u << 24));
+    return true;
+}
+}
+
+/* Snapshot existing MSS state after IOKit mapping is ready. This does not
+ * negotiate SMP2P, ring an IPCC doorbell, or start the remote processor. */
+extern "C" void pong_thor_mss_probe(void)
+{
+    constexpr uint64_t address = 0x80900000;
+    constexpr uint32_t size = 0x200000;
+    auto memory = IODeviceMemory::withRange(address, size);
+    if (!memory) {
+        IOLog("THOR MODEM V159: observation-only state=descriptor-failed\n");
+        return;
+    }
+    auto map = memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+    memory->release();
+    if (!map || !map->getVirtualAddress() || map->getLength() != size) {
+        if (map) {
+            map->release();
+        }
+        IOLog("THOR MODEM V159: observation-only state=map-failed\n");
+        return;
+    }
+    QcomSmem smem{reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()), size};
+    uint32_t ready = 0;
+    const int status = qcom_smem_mss_ready(&smem, &ready);
+    map->release();
+    if (status == QcomSmemOk) {
+        IOLog("THOR MODEM V159: observation-only state=bit-observed item=435 ready_bit=%u\n", ready);
+        return;
+    }
+    const char *state = "invalid-layout";
+    switch (status) {
+    case QcomSmemNoTable: state = "no-toc"; break;
+    case QcomSmemNoPartition: state = "no-apps-mss-partition"; break;
+    case QcomSmemMissing: state = "item-missing"; break;
+    case QcomSmemUnpublished: state = "inbound-not-published"; break;
+    case QcomSmemNoSignal: state = "slave-kernel-missing"; break;
+    case QcomSmemUnstable: state = "unstable-snapshot"; break;
+    }
+    IOLog("THOR MODEM V159: observation-only state=%s item=435 status=%d\n", state, status);
+}
+
+extern "C" int pong_ufs_factory_nv(unsigned, uint64_t, void *, uint32_t, uint64_t *)
+    __attribute__((weak_import));
+
+/* Verify the addresses a modem consumer would use without mapping or
+ * sharing them. Probe one block at either end of every factory NV slot.
+ * The same partition-sized query and read ABI feeds Pong's RAM shadow. */
+extern "C" void pong_thor_rmtfs_preflight(void)
+{
+    uint64_t metadata = 0, rmtfs = 0;
+    const bool metadataReady = PongLowDma::modemMetadataAddress(metadata);
+    const bool rmtfsReady = PongLowDma::rmtfsAddress(rmtfs);
+    if (!metadataReady || !rmtfsReady) {
+        IOLog("THOR RMTFS V162: state=dma-unavailable metadata=%u rmtfs=%u\n",
+            unsigned(metadataReady), unsigned(rmtfsReady));
+        return;
+    }
+    IOLog("THOR RMTFS V162: state=dma-admitted metadata=0x%llx rmtfs=0x%llx\n",
+        static_cast<unsigned long long>(metadata), static_cast<unsigned long long>(rmtfs));
+    if (!pong_ufs_factory_nv) {
+        IOLog("THOR RMTFS V162: state=ufs-unavailable\n");
+        return;
+    }
+    constexpr uint64_t MiB = 1024 * 1024;
+    constexpr uint64_t expected[] = {8 * MiB, 8 * MiB, 8 * MiB, MiB};
+    constexpr uint32_t blockBytes = 4096;
+    auto *scratch = static_cast<uint8_t *>(IOMallocData(blockBytes));
+    if (!scratch) {
+        IOLog("THOR RMTFS V162: state=allocation-failed\n");
+        return;
+    }
+
+    unsigned complete = 0;
+    for (unsigned slot = 0; slot < sizeof(expected) / sizeof(expected[0]); ++slot) {
+        uint64_t bytes = 0;
+        const int geometry = pong_ufs_factory_nv(slot, 0, nullptr, 0, &bytes);
+        if (geometry || bytes != expected[slot]) {
+            IOLog("THOR RMTFS V162: state=geometry-failed slot=%u status=%d bytes=%llu\n",
+                slot, geometry, static_cast<unsigned long long>(bytes));
+            break;
+        }
+
+        const uint64_t offsets[] = {0, bytes - blockBytes};
+        bool readable = true;
+        for (const uint64_t offset : offsets) {
+            uint64_t observed = 0;
+            const int status = pong_ufs_factory_nv(slot, offset, scratch, blockBytes, &observed);
+            bzero(scratch, blockBytes);
+            if (status || observed != bytes) {
+                IOLog("THOR RMTFS V162: state=read-failed slot=%u offset=%llu status=%d bytes=%llu\n",
+                    slot, static_cast<unsigned long long>(offset), status,
+                    static_cast<unsigned long long>(observed));
+                readable = false;
+                break;
+            }
+        }
+        if (!readable) {
+            break;
+        }
+        ++complete;
+        IOLog("THOR RMTFS V162: state=slot-verified slot=%u bytes=%llu sample_bytes=%u\n",
+            slot, static_cast<unsigned long long>(bytes), 2 * blockBytes);
+    }
+    IOFreeData(scratch, blockBytes);
+    if (complete == sizeof(expected) / sizeof(expected[0])) {
+        IOLog("THOR RMTFS V162: state=read-only-preflight-pass slots=%u\n", complete);
+    }
+}
+
+extern "C" void pong_rpmh_init(void) {
+    initLock(&powerLock); initLock(&smmuLeaseLock);
+}
+extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value) {
+    pong_rpmh_init();
+    if (!powerLock) return false;
+    IOLockLock(powerLock);
+    bool ok = mapped() && rawVote(address, value);
+    IOLockUnlock(powerLock);
+    return ok;
+}
+extern "C" bool pong_smmu_lease_lock(void) {
+    pong_rpmh_init();
+    if (!smmuLeaseLock) return false;
+    IOLockLock(smmuLeaseLock);
+    return true;
+}
+extern "C" void pong_smmu_lease_unlock(void) {
+    if (smmuLeaseLock) IOLockUnlock(smmuLeaseLock);
+}
+
+/* A suspended/interrupted secure transaction owns its session across
+ * resumes. Serialize the complete GPU/ADSP call, never individual SMCs. */
+extern "C" bool pong_scm_call_lock(void) {
+    initLock(&scmCallLock);if(!scmCallLock)return false;
+    IOLockLock(scmCallLock);return true;
+}
+extern "C" void pong_scm_call_unlock(void) {
+    if(scmCallLock)IOLockUnlock(scmCallLock);
+}

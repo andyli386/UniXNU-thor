@@ -1,0 +1,200 @@
+--- a/Platforms/Nothing/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/Platforms/Nothing/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -198,6 +198,9 @@
+ }
+ 
+ STATIC UINTN mAudioDmaOffset = MAX_UINTN;
++#define MODEM_METADATA_PAGES  16
++#define RMTFS_DMA_PAGES       640
++STATIC UINTN mModemMetadataOffset = MAX_UINTN, mRmtfsDmaOffset = MAX_UINTN;
+ #define PONG_RAM_MAX 64
+ #define PONG_RAM_WIRE_SIZE (32 + PONG_RAM_MAX * 16)
+ STATIC UINTN mRamWireOffset = MAX_UINTN, mRamAllowedOffset = MAX_UINTN, mRamAllowedCount;
+@@ -216,6 +219,7 @@
+   UINTN  TrustCandidate;
+   UINTN  MemoryCandidate;
+   UINTN  AudioCandidate, RamCandidate, AllowedCandidate, AllowedCount;
++  UINTN  ModemMetadataCandidate, RmtfsDmaCandidate;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -225,6 +229,7 @@
+   TrustCandidate = MAX_UINTN;
+   MemoryCandidate = MAX_UINTN;
+   AudioCandidate = MAX_UINTN;
++  ModemMetadataCandidate = RmtfsDmaCandidate = MAX_UINTN;
+   RamCandidate = AllowedCandidate = MAX_UINTN; AllowedCount = 0;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+@@ -264,6 +269,17 @@
+       if ((AudioCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+       AudioCandidate = *Offset;
+     }
++    UINTN *DmaCandidate = NULL;
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "pong-modem-metadata") == 0) {
++      DmaCandidate = &ModemMetadataCandidate;
++    } else if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "pong-rmtfs-dma") == 0) {
++      DmaCandidate = &RmtfsDmaCandidate;
++    }
++    if (DmaCandidate != NULL) {
++      if ((*DmaCandidate != MAX_UINTN) || (Length != 16) ||
++          (U64 (Data + *Offset) != 0) || (U64 (Data + *Offset + 8) != 0)) { return FALSE; }
++      *DmaCandidate = *Offset;
++    }
+     if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "TrustCache") == 0) {
+       if ((TrustCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+       TrustCandidate = *Offset;
+@@ -291,6 +307,12 @@
+   if (AudioCandidate != MAX_UINTN) {
+     if ((Path != 1) || (mAudioDmaOffset != MAX_UINTN)) { return FALSE; }
+     mAudioDmaOffset = AudioCandidate;
++  }
++  if (ModemMetadataCandidate != MAX_UINTN || RmtfsDmaCandidate != MAX_UINTN) {
++    if ((Path != 1) || (ModemMetadataCandidate == MAX_UINTN) || (RmtfsDmaCandidate == MAX_UINTN) ||
++        (mModemMetadataOffset != MAX_UINTN) || (mRmtfsDmaOffset != MAX_UINTN)) { return FALSE; }
++    mModemMetadataOffset = ModemMetadataCandidate;
++    mRmtfsDmaOffset = RmtfsDmaCandidate;
+   }
+   if (RamCandidate != MAX_UINTN || AllowedCandidate != MAX_UINTN) {
+     if (Path != 1 || RamCandidate == MAX_UINTN || AllowedCandidate == MAX_UINTN) { return FALSE; }
+@@ -601,6 +623,68 @@
+ }
+ 
+ STATIC
++VOID
++ReleaseModemDma (EFI_PHYSICAL_ADDRESS *Address, UINTN Pages)
++{
++  if (*Address != 0) {
++    gBS->FreePages (*Address, Pages);
++    *Address = 0;
++  }
++}
++
++STATIC
++EFI_PHYSICAL_ADDRESS
++ReserveModemDma (UINTN Pages)
++{
++  EFI_PHYSICAL_ADDRESS Address = MAX_UINT32;
++  UINT64 Bytes = EFI_PAGES_TO_SIZE (Pages);
++  EFI_STATUS Status;
++
++  Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, Pages, &Address);
++  if (EFI_ERROR (Status)) { return 0; }
++  if ((Address == 0) || ((Address & EFI_PAGE_MASK) != 0) ||
++      (Address > ((UINT64)MAX_UINT32 + 1) - Bytes)) {
++    gBS->FreePages (Address, Pages);
++    return 0;
++  }
++  return Address;
++}
++
++STATIC
++BOOLEAN
++DmaOverlap (UINT64 Start, UINT64 Size, UINT64 Other, UINT64 OtherSize)
++{
++  // Compare distances to avoid end-address overflow.
++  return (Start >= Other) ? (Start - Other < OtherSize) : (Other - Start < Size);
++}
++
++STATIC
++BOOLEAN
++ModemDmaDisjoint (
++  EFI_PHYSICAL_ADDRESS Metadata,
++  EFI_PHYSICAL_ADDRESS Rmtfs,
++  EFI_PHYSICAL_ADDRESS Audio,
++  CONST PONG_RAM_BANK  *Owned,
++  UINTN                OwnedCount
++  )
++{
++  UINT64 MetadataBytes = EFI_PAGES_TO_SIZE (MODEM_METADATA_PAGES);
++  UINT64 RmtfsBytes = EFI_PAGES_TO_SIZE (RMTFS_DMA_PAGES);
++  UINTN  Index;
++
++  if ((Metadata == 0) || (Rmtfs == 0) ||
++      DmaOverlap (Metadata, MetadataBytes, Rmtfs, RmtfsBytes) ||
++      ((Audio != 0) &&
++       (DmaOverlap (Metadata, MetadataBytes, Audio, SIZE_64KB) ||
++        DmaOverlap (Rmtfs, RmtfsBytes, Audio, SIZE_64KB)))) { return FALSE; }
++  for (Index = 0; Index < OwnedCount; Index++) {
++    if (DmaOverlap (Metadata, MetadataBytes, Owned[Index].Start, Owned[Index].Size) ||
++        DmaOverlap (Rmtfs, RmtfsBytes, Owned[Index].Start, Owned[Index].Size)) { return FALSE; }
++  }
++  return TRUE;
++}
++
++STATIC
+ EFI_STATUS
+ EFIAPI
+ Boot (
+@@ -624,6 +708,8 @@
+   KERNEL                          Kernel;
+   EFI_PHYSICAL_ADDRESS            Address;
+   EFI_PHYSICAL_ADDRESS            AudioAddress = 0;
++  EFI_PHYSICAL_ADDRESS            ModemMetadataAddress = 0;
++  EFI_PHYSICAL_ADDRESS            RmtfsDmaAddress = 0;
+   UINT64                          ArgsAddress;
+   UINT64                          TreeAddress;
+   UINT64                          Used;
+@@ -703,6 +789,7 @@
+   RamdiskOffset = MAX_UINTN;
+   TrustCacheOffset = MAX_UINTN;
+   mAudioDmaOffset = MAX_UINTN;
++  mModemMetadataOffset = mRmtfsDmaOffset = MAX_UINTN;
+   mRamWireOffset = mRamAllowedOffset = MAX_UINTN;
+   mRamAllowedCount = 0;
+   WindowSize = 0;
+@@ -750,6 +837,17 @@
+     else {
+       ZeroMem ((VOID *)(UINTN)AudioAddress, 65536);
+       FlushRange (AudioAddress, 65536);
++    }
++  }
++  if (mModemMetadataOffset != MAX_UINTN) {
++    // Reserve the larger separately owned window first, before XNU claims
++    // extra conventional RAM. Both leases are needed by the modem worker.
++    RmtfsDmaAddress = ReserveModemDma (RMTFS_DMA_PAGES);
++    if (RmtfsDmaAddress != 0) {
++      ModemMetadataAddress = ReserveModemDma (MODEM_METADATA_PAGES);
++    }
++    if (ModemMetadataAddress == 0) {
++      ReleaseModemDma (&RmtfsDmaAddress, RMTFS_DMA_PAGES);
+     }
+   }
+   ArgsAddress = ALIGN_VALUE (Address + Kernel.End - Kernel.Base, SIZE_16KB);
+@@ -829,6 +927,27 @@
+     // Claiming free descriptors can split the map. Leave room before ExitBootServices.
+     Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+     if (EFI_ERROR (Status)) { goto Fail; }
++  }
++  if (mModemMetadataOffset != MAX_UINTN) {
++    if (OwnedCount == 0) {
++      Owned[0] = (PONG_RAM_BANK){Address, WindowSize};
++      OwnedCount = 1;
++    }
++    if (ModemDmaDisjoint (ModemMetadataAddress, RmtfsDmaAddress, AudioAddress, Owned, OwnedCount)) {
++      ZeroMem ((VOID *)(UINTN)ModemMetadataAddress, EFI_PAGES_TO_SIZE (MODEM_METADATA_PAGES));
++      FlushRange (ModemMetadataAddress, EFI_PAGES_TO_SIZE (MODEM_METADATA_PAGES));
++      ZeroMem ((VOID *)(UINTN)RmtfsDmaAddress, EFI_PAGES_TO_SIZE (RMTFS_DMA_PAGES));
++      FlushRange (RmtfsDmaAddress, EFI_PAGES_TO_SIZE (RMTFS_DMA_PAGES));
++      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + mModemMetadataOffset), ModemMetadataAddress);
++      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + mModemMetadataOffset + 8), EFI_PAGES_TO_SIZE (MODEM_METADATA_PAGES));
++      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + mRmtfsDmaOffset), RmtfsDmaAddress);
++      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + mRmtfsDmaOffset + 8), EFI_PAGES_TO_SIZE (RMTFS_DMA_PAGES));
++    } else {
++      ReleaseModemDma (&ModemMetadataAddress, MODEM_METADATA_PAGES);
++      ReleaseModemDma (&RmtfsDmaAddress, RMTFS_DMA_PAGES);
++    }
++    Print (L"DARWINBOOT24: modem DMA metadata=%lx rmtfs=%lx\n",
++           ModemMetadataAddress, RmtfsDmaAddress);
+   }
+   Stage = L"READY TO ENTER";
+   DiagDrawVideo (Stage, 0, Video);
+@@ -897,6 +1016,8 @@
+   for (Index = 1; Index < OwnedCount; Index++) {
+     gBS->FreePages (Owned[Index].Start, EFI_SIZE_TO_PAGES (Owned[Index].Size));
+   }
++  ReleaseModemDma (&ModemMetadataAddress, MODEM_METADATA_PAGES);
++  ReleaseModemDma (&RmtfsDmaAddress, RMTFS_DMA_PAGES);
+   if (AudioAddress != 0) { gBS->FreePages (AudioAddress, 16); }
+   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);

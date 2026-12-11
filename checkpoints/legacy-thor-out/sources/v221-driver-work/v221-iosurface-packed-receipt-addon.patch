@@ -1,0 +1,114 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -562,22 +562,41 @@
+ 	return true;
+ }
+ 
++/* Packed CoreVideo formats whose element size differs from the fallback. */
++struct MiniPackedFormat {
++	uint32_t format;
++	uint32_t bytes;
++};
++static constexpr MiniPackedFormat gPackedFormats[] = {
++	{ 0x00000028, 1 }, /* 8-bit indexed gray */
++	{ 0x00000010, 2 }, /* 16BE555 */
++	{ FOURCC('5','5','5','1'), 2 }, { FOURCC('b','1','6','g'), 2 },
++	{ FOURCC('2','C','0','8'), 2 }, { FOURCC('L','0','1','0'), 2 }, { FOURCC('L','0','1','2'), 2 },
++	{ 0x00000018, 3 }, /* 24-bit RGB */
++	{ FOURCC('2','4','B','G'), 3 }, { FOURCC('b','4','8','r'), 6 },
++	{ FOURCC('2','C','0','f'), 8 }, { FOURCC('b','6','4','a'), 8 }, { FOURCC('l','6','4','r'), 8 },
++};
++static constexpr unsigned kPackedFormatCount = sizeof(gPackedFormats) / sizeof(gPackedFormats[0]);
++static uint8_t gPackedReports[kPackedFormatCount]; /* protected by gSurfaceLock */
++
++/* Called only on successful creation under gSurfaceLock. */
++static bool
++reservePackedReport(unsigned slot)
++{
++	if (slot >= kPackedFormatCount || gPackedReports[slot] >= 2) return false;
++	++gPackedReports[slot];
++	return true;
++}
++
+ /* Bytes per element when the client did not say. */
+ static uint32_t
+-defaultBytesPerElement(uint32_t format)
++defaultBytesPerElement(uint32_t format, unsigned *inferredSlot = NULL)
+ {
+ 	switch (format) {
+ 	case FOURCC('L', '0', '0', '8'):
+ 	case FOURCC('A', '0', '0', '8'):
+ 	case 0x00000008:
+-	case 0x00000028: /* 8-bit indexed gray */
+ 		return 1;
+-	case 0x00000010: /* 16BE555 */
+-	case FOURCC('5', '5', '5', '1'):
+-	case FOURCC('b', '1', '6', 'g'):
+-	case FOURCC('2', 'C', '0', '8'):
+-	case FOURCC('L', '0', '1', '0'):
+-	case FOURCC('L', '0', '1', '2'):
+ 	case FOURCC('L', '5', '6', '5'):
+ 	case FOURCC('B', '5', '6', '5'):
+ 	case FOURCC('L', '5', '5', '5'):
+@@ -587,19 +606,20 @@
+ 	case FOURCC('L', '0', '1', '6'):
+ 	case FOURCC('L', '0', '0', 'h'):
+ 		return 2;
+-	case 0x00000018: /* 24-bit RGB */
+-	case FOURCC('2', '4', 'B', 'G'):
+-		return 3;
+-	case FOURCC('b', '4', '8', 'r'):
+-		return 6;
+-	case FOURCC('2', 'C', '0', 'f'):
+-	case FOURCC('b', '6', '4', 'a'):
+-	case FOURCC('l', '6', '4', 'r'):
+ 	case FOURCC('R', 'G', 'h', 'A'):
+ 		return 8;
+ 	case FOURCC('R', 'G', 'f', 'A'):
+ 		return 16;
++	case FOURCC('B', 'G', 'R', 'A'):
++	case FOURCC('R', 'G', 'B', 'A'):
++		return 4;
+ 	default:
++		for (unsigned i = 0; i < kPackedFormatCount; ++i) {
++			if (gPackedFormats[i].format == format) {
++				if (inferredSlot != NULL) *inferredSlot = i;
++				return gPackedFormats[i].bytes;
++			}
++		}
+ 		return 4;
+ 	}
+ }
+@@ -687,6 +707,7 @@
+ 	struct minisurf_result * info;
+ 	uint32_t width, height, format, bpe, ew, eh, bpr, alloc, offset, planeCount = 0;
+ 	uint32_t hsub, vsub;
++	unsigned inferredSlot = kPackedFormatCount;
+ 	bool wide;
+ 	OSArray * planeInfo;
+ 	OSNumber * wrapped;
+@@ -811,7 +832,7 @@
+ 	}
+ 
+ 	if (bpe == 0) {
+-		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format);
++		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format, &inferredSlot);
+ 	}
+ 	if (bpe == 0 || bpe > 65535) {
+ 		s->release();
+@@ -964,7 +985,15 @@
+ 	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
+ 	sh->displayable = 1;
+ 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
++	const bool reportInferred = reservePackedReport(inferredSlot);
+ 	IOLockUnlock(gSurfaceLock);
++	if (reportInferred) {
++		char process[32] = {};
++		proc_selfname(process, sizeof(process));
++		IOLog("THOR IOSURFACE PACKED V221: pid=%d process=%s sid=%u format=%#x width=%u height=%u planes=%u bpe=%u row=%u row_inferred=%u offset=%u alloc=%u\n",
++		    proc_selfpid(), process, sid, format, width, height, planeCount, bpe, bpr,
++		    dictNumber(props, "IOSurfaceBytesPerRow", 0) == 0 ? 1u : 0u, offset, alloc);
++	}
+ 
+ 	*error = kIOReturnSuccess;
+ 	return s;

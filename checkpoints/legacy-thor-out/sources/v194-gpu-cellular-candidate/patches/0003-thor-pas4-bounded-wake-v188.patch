@@ -1,0 +1,45 @@
+--- a/device/drivers/PongPower/ThorPas4Kernel.inc
++++ b/device/drivers/PongPower/ThorPas4Kernel.inc
+@@ -79,15 +79,14 @@
+     uint64_t deadline;
+     clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+     IOLockLock(pasEvents);
+-    const bool ok = ThorPas4::waitForWake(pasQueues,queue,pasQueueError,[&](bool timedOut) {
+-        if (timedOut) {
+-            IOLockSleep(pasEvents, &pasQueues, THREAD_UNINT);
+-            return false;
+-        }
++    const bool ok = ThorPas4::waitForWake(pasQueues,queue,pasQueueError,[&](bool) {
+         if (IOLockSleepDeadline(pasEvents, &pasQueues, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
+             return false;
++        // Fail safely after the recovery budget. Keep the session and any
++        // late queue token owned; never resume or replay the command.
++        pasQueueError = true;
+         IOLockUnlock(pasEvents);
+-        IOLog("THOR PAS4 V187: waitq=%u stalled, retaining token for late wake\n",queue);
++        IOLog("THOR PAS4 V188: waitq=%u deadline expired, protocol stopped; token retained\n",queue);
+         IOLockLock(pasEvents);
+         return true;
+     });
+--- a/device/drivers/PongPower/ThorPas4Session.h
++++ b/device/drivers/PongPower/ThorPas4Session.h
+@@ -46,7 +46,8 @@
+ };
+ 
+ // Called with the event lock held. Sleep atomically releases and reacquires
+-// that lock. A diagnostic timeout never consumes the token or grants a wake.
++// that lock. Sleep can mark failed after its deadline; a timeout never
++// consumes a token or grants a wake.
+ template<class Sleep> static bool waitForWake(WakeQueues &queues, uint32_t id, const bool &failed, Sleep sleep)
+ {
+     bool timedOut = false;
+--- a/device/drivers/PongPower/README.md
++++ b/device/drivers/PongPower/README.md
+@@ -63,3 +63,7 @@
+ PongPower 在 AP 发布 SMP2P 428 后分别读取 AP 的 STOP 和基带的 READY。NativeUfs 完成 PAS4 元数据回读后可调用 `pong_thor_mss_after_metadata` 再次取样。日志内的负状态保留所缺的分区、共享项或命名端点。
+ 
+ Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经过 CE0、SN3、SN0 与 SH0。驱动从运行时 CMD DB 解析每项的地址、unit、width 和 VCD。此阶段只读取资源描述，实际带宽请求及其聚合、释放仍待接入。板级路径参照 [MiCode waipio.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/mayfly-s-oss/drivers/interconnect/qcom/waipio.c)。
++
++## Thor v188 candidate PAS4 wait bound
++
++`ThorPas4Kernel.inc` uses one absolute two-second deadline while waiting for a matching secure-firmware wake queue. If that deadline expires, it marks the queue failed and returns transaction error `-2004`. It does not issue RESUME, ACK, a fresh PAS_INIT_IMAGE, or AUTH_AND_RESET after this failure. Metadata, carveout ownership, and any later wake token remain retained for this boot. This prevents an unbounded second `THREAD_UNINT` sleep; it does not establish modem READY or prove the observed desktop freeze is fixed. Host tests and ARM64 compilation are recorded separately from device validation in the candidate release receipt.

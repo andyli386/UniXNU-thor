@@ -1,0 +1,348 @@
+diff --git a/PongPlatformResources.cpp b/PongPlatformResources.cpp
+index aa90717..b9c665c 100644
+--- a/PongPlatformResources.cpp
++++ b/PongPlatformResources.cpp
+@@ -4,6 +4,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <kern/clock.h>
++#include <pexpert/pexpert.h>
+ #include "PongLowDma.h"
+ #include "PongPlatformResources.h"
+ #include "QcomScm.h"
+@@ -15,6 +16,8 @@
+ 
+ namespace {
+ static void thorModemDdrSample();
++static void thorModemRequestLoadState(ThorAossPrerequisite);
++IOLock *aossLock;
+ IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
+ IOMemoryMap *rscMap;
+ volatile uint8_t *rsc;
+@@ -149,6 +152,7 @@ extern "C" void pong_thor_mss_after_metadata(void)
+ {
+     thorSampleMssPhase("metadata-staged");
+     thorModemDdrSample();
++    thorModemRequestLoadState(kThorMssMetadata);
+ }
+ 
+ extern "C" void pong_thor_mss_probe(void)
+@@ -350,18 +354,38 @@ IOMemoryMap *thorMapModemRange(uint64_t address, uint32_t bytes)
+     return mapping;
+ }
+ 
+-/* Revalidate the AP/MSS partition under hardware mutex 3. Ring the stock
+- * (MSS, SMP2P) send doorbell only for a newly published and verified item. */
+-static void thorModemDdrSample()
++// A profile requesting ADSP firmware boot reserves the mailbox for its ADSP
++// owner. Thor uses the standalone resource driver without this boot argument.
++static bool thorAossUsesAdspOwner()
++{
++    unsigned mode = 0;
++    return PE_parse_boot_argn("pong_adsp", &mode, sizeof(mode)) && mode >= 2;
++}
++
++bool thorAossLock()
++{
++    initLock(&aossLock);
++    IOLock *lock = __atomic_load_n(&aossLock, __ATOMIC_ACQUIRE);
++    if (!lock) return false;
++    IOLockLock(lock);
++    return true;
++}
++
++void thorAossUnlock()
++{
++    IOLockUnlock(__atomic_load_n(&aossLock, __ATOMIC_RELAXED));
++}
++
++// A single Thor mailbox transaction owns publication through peer consumption.
++// Both producers below are in the resource-only Thor archive.
++template <unsigned N>
++static const char *thorAossRequestLocked(const char (&packet)[N], bool &published)
+ {
+-    static unsigned attempted;
+-    if (__atomic_exchange_n(&attempted, 1u, __ATOMIC_ACQ_REL)) return;
+     auto aoss = thorMapModemRange(0x0c300000, kThorAossRamBytes);
+     auto ipcc = aoss ? thorMapModemRange(0x0ed18000, 0x1000) : nullptr;
+     if (!ipcc) {
+         if (aoss) aoss->release();
+-        IOLog("THOR MODEM DDR V185: query=transport-map-failed\n");
+-        return;
++        return "transport-map-failed";
+     }
+     auto *ram = reinterpret_cast<volatile uint32_t *>(aoss->getVirtualAddress());
+     auto *send = reinterpret_cast<volatile uint32_t *>(ipcc->getVirtualAddress() + QCOM_IPCC_SEND);
+@@ -378,6 +402,34 @@ static void thorModemDdrSample()
+         *send = qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);
+         __asm__ volatile("dsb oshst" ::: "memory");
+     };
++    uint64_t deadline = 0;
++    clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
++    auto wait = [deadline]() {
++        if (mach_absolute_time() >= deadline) return false;
++        IOSleep(1);
++        return mach_absolute_time() < deadline;
++    };
++    const char *result = thorAossSend(packet, read, write, kick, wait, published);
++    ipcc->release();
++    aoss->release();
++    return result;
++}
++
++template <unsigned N>
++static const char *thorAossRequest(const char (&packet)[N], bool &published)
++{
++    published = false;
++    if (thorAossUsesAdspOwner()) return "adsp-mailbox-owner";
++    if (!thorAossLock()) return "owner-allocation-failed";
++    const char *result = thorAossRequestLocked(packet, published);
++    thorAossUnlock();
++    return result;
++}
++
++static void thorModemDdrSample()
++{
++    static unsigned attempted;
++    if (__atomic_exchange_n(&attempted, 1u, __ATOMIC_ACQ_REL)) return;
+     auto memory = IODeviceMemory::withRange(kThorDdrPageBase, kThorDdrPageBytes);
+     auto stats = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+     if (memory) memory->release();
+@@ -390,16 +442,8 @@ static void thorModemDdrSample()
+     };
+     ThorDdrVotes before{}, after{};
+     const char *prior = mapped ? thorDdrVotes(readStats, before) : "stats-map-failed";
+-    uint64_t deadline = 0;
+-    clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+-    auto wait = [deadline]() {
+-        if (mach_absolute_time() >= deadline) return false;
+-        IOSleep(1);
+-        return mach_absolute_time() < deadline;
+-    };
+-    const char *query = thorDdrRequest(read, write, kick, wait);
+-    ipcc->release();
+-    aoss->release();
++    bool published = false;
++    const char *query = thorAossRequest(kThorDdrPacket, published);
+     const char *result = query ? "no-ack" : (mapped ? thorDdrVotes(readStats, after) : "stats-map-failed");
+     if (stats) stats->release();
+     if (result) {
+@@ -422,6 +466,41 @@ static void thorModemDdrSample()
+               after.rows[i + 4], after.rows[i + 5]);
+ }
+ 
++// A signed metadata readback and a usable AP/MSS control link precede this
++// boot's one modem load vote. AOP clearing the mailbox is a transport ACK;
++// the PAS owner will still need rails, segment loading, authentication and READY.
++static void thorModemRequestLoadState(ThorAossPrerequisite event)
++{
++    static unsigned prerequisites;
++    if (!thorModemMayRequest(prerequisites, event)) return;
++    int hostStatus = 0, remoteStatus = 0;
++    uint32_t stop = 0, ready = 0;
++    const char *failure = thorReadMss(hostStatus, stop, remoteStatus, ready);
++    if (!failure) {
++        if (hostStatus != QcomSmemOk) failure = "host-signal-unavailable";
++        else if (stop) failure = "host-stop-asserted";
++        else if (remoteStatus == QcomSmemOk)
++            failure = ready ? "remote-ready" : "existing-remote-ready-clear-owner-unknown";
++        else if (remoteStatus != QcomSmemMissing) failure = "remote-snapshot-unverified";
++    }
++    if (failure) {
++        IOLog("THOR MODEM LOAD V186: request=not-sent state=%s host=%d stop=%d remote=%d ready=%d\n",
++              failure, hostStatus, hostStatus == QcomSmemOk ? int(stop) : -1,
++              remoteStatus, remoteStatus == QcomSmemOk ? int(ready) : -1);
++        return;
++    }
++    bool published = false;
++    const uint64_t begin = mach_absolute_time();
++    const char *result = thorAossRequest(kThorModemOnPacket, published);
++    uint64_t elapsedNs = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsedNs);
++    IOLog("THOR MODEM LOAD V186: request=on bytes=%u published=%u ack=%u result=%s attempt=1 elapsed_us=%llu\n",
++          unsigned(sizeof(kThorModemOnPacket)), unsigned(published), unsigned(!result),
++          result ? result : "aop-consumed", (unsigned long long)(elapsedNs / 1000));
++}
++
++/* Revalidate the AP/MSS partition under hardware mutex 3. Ring the stock
++ * (MSS, SMP2P) send doorbell only for a newly published and verified item. */
+ void thorPublishMssStop()
+ {
+     auto *smemMap = thorMapModemRange(0x80900000, 0x200000);
+@@ -471,6 +550,10 @@ void thorModemAossOpenChannel()
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+         return;
+     }
++    if (thorAossUsesAdspOwner()) {
++        IOLog("THOR MODEM LOAD V186: request=not-sent state=adsp-mailbox-owner\n");
++        return;
++    }
+     constexpr uint64_t aossAddress = 0x0c300000;
+     constexpr uint64_t ipccAddress = 0x0ed18000;
+     constexpr uint32_t ipccBytes = 0x1000;
+@@ -504,15 +587,20 @@ void thorModemAossOpenChannel()
+             __asm__ volatile("dsb oshst" ::: "memory");
+         };
+         uint64_t deadline = 0;
+-        clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+-        const auto wait = [deadline]() {
++        const auto wait = [&deadline]() {
+             if (mach_absolute_time() >= deadline) {
+                 return false;
+             }
+             IOSleep(1);
+             return mach_absolute_time() < deadline;
+         };
+-        result = thorAossOpenChannel(read, write, kick, wait);
++        if (thorAossLock()) {
++            clock_interval_to_deadline(250, kMillisecondScale, &deadline);
++            result = thorAossOpenChannel(read, write, kick, wait);
++            thorAossUnlock();
++        } else {
++            result.state = "owner-allocation-failed";
++        }
+         if (result.freshAck) ackMs = now();
+         ipccMap->release();
+     }
+@@ -541,6 +629,10 @@ void thorModemAossOpenChannel()
+         // preserves inherited items and only publishes into an empty link.
+         thorPublishMssStop();
+     }
++    if (result.freshAck || !strcmp(result.state, "existing-open"))
++        thorModemRequestLoadState(kThorMssChannel);
++    else
++        IOLog("THOR MODEM LOAD V186: request=not-sent state=aoss-channel-unavailable\n");
+ }
+ 
+ void thorPas4Probe()
+diff --git a/ThorModemAossPacket.h b/ThorModemAossPacket.h
+new file mode 100644
+index 0000000..3c0c04e
+--- /dev/null
++++ b/ThorModemAossPacket.h
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "ThorModemAoss.h"
++
++template <typename Read>
++static bool thorAossMailboxOpen(Read read)
++{
++    ThorAossSnapshot a{}, b{};
++    for (unsigned i = 0; i < 15; ++i) a.words[i] = read(i);
++    for (unsigned i = 0; i < 15; ++i) b.words[i] = read(i);
++    const auto status = thorAossStatus(a, b);
++    return status.aopUp == 0xf && status.appsUp == 0xf && status.box == 0x128 && status.boxBytes == 0x2d8;
++}
++
++// Publish the complete padded packet before the length and the doorbell. A
++// timeout keeps its length intact so a second sender cannot steal ownership.
++template <unsigned Bytes, typename Read, typename Write, typename Kick, typename Wait>
++static const char *thorAossSend(const char (&packet)[Bytes], Read read, Write write,
++                                Kick kick, Wait wait, bool &published)
++{
++    static_assert(Bytes && !(Bytes % 4) && Bytes <= 0x2d8 - 4, "mailbox bounds");
++    published = false;
++    constexpr unsigned box = 0x128 / 4;
++    if (!thorAossMailboxOpen(read)) return "channel-unavailable";
++    if (read(box)) return "mailbox-busy";
++    for (unsigned offset = 0; offset < Bytes; offset += 4) {
++        uint32_t word = 0;
++        for (unsigned i = 0; i < 4; ++i)
++            word |= static_cast<uint32_t>(static_cast<uint8_t>(packet[offset + i])) << (i * 8);
++        write(box + 1 + offset / 4, word);
++    }
++    write(box, Bytes);
++    published = true;
++    const uint32_t readback = read(box);
++    if (readback != Bytes && readback != 0) return "publication-changed";
++    kick();
++    // A zero already present at readback cannot independently establish that
++    // the peer retired this publication. Do not retry an ambiguous request.
++    if (!readback) return "cleared-before-doorbell";
++    do {
++        if (!thorAossMailboxOpen(read)) return "channel-changed";
++        const uint32_t length = read(box);
++        if (!length) return nullptr;
++        if (length != Bytes) return "mailbox-changed";
++    } while (wait());
++    return "ack-timeout";
++}
++
++// Linux soc_sleep_stats uses a 36-byte aligned packet, while the Cape
++// remoteproc driver sends the full 64-byte zero-padded qmp_name=modem packet.
++static constexpr char kThorDdrPacket[36] = "{class: ddr, res: drvs_ddr_votes}";
++static constexpr char kThorModemOnPacket[64] = "{class: image, res: load_state, name: modem, val: on}";
++
++enum ThorAossPrerequisite : unsigned {
++    kThorMssMetadata = 1,
++    kThorMssChannel = 2,
++};
++
++// The verified firmware and channel/SMEM preflight complete on independent
++// workers. Only the transition that supplies the last prerequisite can send.
++static bool thorModemMayRequest(unsigned &state, ThorAossPrerequisite event)
++{
++    const unsigned previous = __atomic_fetch_or(&state, unsigned(event), __ATOMIC_ACQ_REL);
++    return previous != (kThorMssMetadata | kThorMssChannel) &&
++           (previous | unsigned(event)) == (kThorMssMetadata | kThorMssChannel);
++}
+diff --git a/ThorModemDdrStats.h b/ThorModemDdrStats.h
+index e82267e..0b5ada1 100644
+--- a/ThorModemDdrStats.h
++++ b/ThorModemDdrStats.h
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ 
+-#include "ThorModemAoss.h"
++#include "ThorModemAossPacket.h"
+ 
+ // Cape soc_sleep_stats config reads the relative DDR table pointer at 0x1c.
+ // Both stock mappings were observed in Recovery on physical page 0x0c3f0000.
+@@ -39,44 +39,3 @@ static const char *thorDdrVotes(Read read, ThorDdrVotes &out)
+     out = sample;
+     return nullptr;
+ }
+-
+-template <typename Read>
+-static bool thorDdrQmpOpen(Read read)
+-{
+-    ThorAossSnapshot a{}, b{};
+-    for (unsigned i = 0; i < 15; ++i) a.words[i] = read(i);
+-    for (unsigned i = 0; i < 15; ++i) b.words[i] = read(i);
+-    const auto status = thorAossStatus(a, b);
+-    return status.aopUp == 0xf && status.appsUp == 0xf && status.box == 0x128 && status.boxBytes == 0x2d8;
+-}
+-
+-// Sole AP payload sender on Thor in this profile, following the stock
+-// soc_sleep_stats rounded size and qmp_send publish/readback/doorbell order.
+-// A timeout leaves the AP mailbox intact until the peer consumes it.
+-template <typename Read, typename Write, typename Kick, typename Wait>
+-static const char *thorDdrRequest(Read read, Write write, Kick kick, Wait wait)
+-{
+-    constexpr char message[] = "{class: ddr, res: drvs_ddr_votes}";
+-    constexpr unsigned size = ((sizeof(message) - 1) + 3u) & ~3u;
+-    static_assert(size == 36, "Cape DDR query packet size");
+-    constexpr unsigned box = 0x128 / 4;
+-    if (!thorDdrQmpOpen(read)) return "channel-unavailable";
+-    if (read(box)) return "mailbox-busy";
+-    for (unsigned offset = 0; offset < size; offset += 4) {
+-        uint32_t word = 0;
+-        for (unsigned i = 0; i < 4 && offset + i < sizeof(message) - 1; ++i)
+-            word |= static_cast<uint32_t>(message[offset + i]) << (i * 8);
+-        write(box + 1 + offset / 4, word);
+-    }
+-    write(box, size);
+-    const uint32_t readback = read(box);
+-    if (readback != size && readback != 0) return "publication-changed";
+-    kick();
+-    do {
+-        if (!thorDdrQmpOpen(read)) return "channel-changed";
+-        const uint32_t length = read(box);
+-        if (!length) return nullptr;
+-        if (length != size) return "mailbox-changed";
+-    } while (wait());
+-    return "ack-timeout";
+-}

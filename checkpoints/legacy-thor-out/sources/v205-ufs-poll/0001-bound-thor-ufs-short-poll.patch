@@ -1,0 +1,78 @@
+--- a/device/drivers/NativeUfs/PongUfsTransport.cpp
++++ b/device/drivers/NativeUfs/PongUfsTransport.cpp
+@@ -51,6 +51,7 @@
+   uintptr_t hc = 0, smmu = 0, cb = 0;
+   IOBufferMemoryDescriptor *dma = nullptr;
+   uint8_t *virt = nullptr;
++  uint64_t shortPollTicks = 0;
+   uint64_t phys = 0, blocks = 0, factoryNvBlocks = 0, modemFirmwareBlocks = 0;
+   IOLock *lock = nullptr;
+   bool ready = false, poisoned = false;
+@@ -148,6 +149,10 @@
+ }
+ 
+ static bool hostBringUp() {
++  char board[16] = {};
++  if (PE_parse_boot_argn("arp0", board, sizeof(board)) && !strncmp(board, "thor", sizeof(board))) {
++    nanoseconds_to_absolutetime(8000, &gHost.shortPollTicks);
++  }
+   uint32_t requestWrites = 0;
+   gHost.writable = PE_parse_boot_argn("pong_ufs_readwrite", &requestWrites, sizeof(requestWrites)) &&
+       requestWrites == 1;
+--- a/device/drivers/NativeUfs/RootCommands.h
++++ b/device/drivers/NativeUfs/RootCommands.h
+@@ -2,7 +2,9 @@
+ // Shared production command path. Included inside the root transport namespace.
+ // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
+ struct HardwareTransferPort {
+-  uint64_t deadline;
++  uint64_t deadline, shortPollStarted = 0;
++  unsigned immediatePolls = 0;
++  bool usedDelay = false;
+   uint32_t doorbell () { return read32 (gHost.hc, 0x58); }
+   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
+   uint32_t completedOcs () {
+@@ -10,7 +12,19 @@
+     return *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;
+   }
+   bool expired () { return mach_absolute_time () >= deadline; }
+-  void delay () { IODelay (2); }
++  void delay () {
++    // The Thor CPU driver has no powergate latency, so IODelay(2) may block
++    // on a kernel timer. Recheck this one doorbell briefly without masking
++    // IRQs or preemption. A long command resumes the normal delayed loop.
++    if (!usedDelay && gHost.shortPollTicks && immediatePolls < 16 &&
++        mach_absolute_time () - shortPollStarted < gHost.shortPollTicks) {
++      ++immediatePolls;
++      __asm__ volatile("yield" ::: "memory");
++      return;
++    }
++    usedDelay = true;
++    IODelay (2);
++  }
+ };
+ 
+ static void putBe32 (uint8_t *at, uint32_t value)
+@@ -83,8 +97,22 @@
+   HardwareTransferPort port;
+   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, &port.deadline);
+   hostWrite (0x58, 1);
++  if (gHost.shortPollTicks) port.shortPollStarted = mach_absolute_time ();
+   UfsTransferPoll state;
+   UfsTransferEnd end = pollUfsTransfer (port, state);
++  // hostSubmit runs before publication or under the single-slot host lock.
++  // Rare totals allow comparison with a real boot without a per-poll trace.
++  if (gHost.shortPollTicks) {
++    static uint64_t commands, firstCheck, beforeDelay, delayed, failures;
++    ++commands;
++    if (end != UfsTransferEnd::Completed || state.ocs != 0) ++failures;
++    else if (state.polls == 1) ++firstCheck;
++    else if (port.usedDelay) ++delayed;
++    else ++beforeDelay;
++    if ((commands & 4095) == 0)
++      IOLog("THOR UFS POLL: commands=%llu on_first=%llu after_peek_without_delay=%llu used_delay=%llu failures=%llu\n",
++            commands, firstCheck, beforeDelay, delayed, failures);
++  }
+   gRootDiagnostic.polls = state.polls;
+   gRootDiagnostic.dbSeen = state.doorbellSeen;
+   gRootDiagnostic.isSeen = state.interruptSeen;

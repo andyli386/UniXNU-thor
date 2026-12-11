@@ -1,0 +1,11 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -604,7 +604,7 @@
+    }
+    NativeAdrenoAbiBoFree release = {.handle = handle};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoFree, &release, sizeof(release), NULL, 0);
+-   if (kr == kIOReturnBusy)
++   if (kr == kIOReturnBusy || kr == kIOReturnTimeout)
+       return VK_NOT_READY;
+    if (kr != KERN_SUCCESS)
+       return retire->failure = vk_device_set_lost(&dev->vk, "deferred BoFree failed: 0x%x", kr);

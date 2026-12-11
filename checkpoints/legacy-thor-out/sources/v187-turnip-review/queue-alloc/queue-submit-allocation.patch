@@ -1,0 +1,85 @@
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -440,12 +440,15 @@
+       (struct tu_cmd_buffer **) vk_submit->command_buffers;
+    uint32_t cmdbuf_count = vk_submit->command_buffer_count;
+ 
++   bool has_trace_points = false;
++   struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
++   void *submit = NULL;
++
+    VkResult result =
+       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+    if (result != VK_SUCCESS)
+-      return result;
+-
+-   bool has_trace_points = false;
++      goto out;
++
+    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+                  "vk must be first member of tu_cmd_buffer");
+    for (unsigned i = 0; i < vk_submit->command_buffer_count; i++) {
+@@ -453,11 +456,11 @@
+          has_trace_points = true;
+    }
+ 
+-   struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
+-
+-   void *submit = tu_submit_create(device);
+-   if (!submit)
+-      goto fail_create_submit;
++   submit = tu_submit_create(device);
++   if (!submit) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto out;
++   }
+ 
+    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+@@ -545,8 +548,6 @@
+       fd_rd_output_end(rd_output);
+    }
+ 
+-   util_dynarray_fini(&dump_cmds);
+-
+ #ifdef HAVE_PERFETTO
+    if (u_trace_should_process(&device->trace_context)) {
+       for (int i = 0; i < vk_submit->command_buffer_count; i++)
+@@ -560,10 +561,8 @@
+                       vk_submit->signals, vk_submit->signal_count,
+                       u_trace_submission_data);
+ 
+-   if (result != VK_SUCCESS) {
+-      pthread_mutex_unlock(&device->submit_mutex);
++   if (result != VK_SUCCESS)
+       goto out;
+-   }
+ 
+    tu_debug_bos_print_stats(device);
+ 
+@@ -590,15 +589,17 @@
+ 
+    device->submit_count++;
+ 
++out:
+    pthread_mutex_unlock(&device->submit_mutex);
+-   pthread_cond_broadcast(&queue->device->timeline_cond);
+-
+-   u_trace_context_process(&device->trace_context, false);
+-
+-out:
+-   tu_submit_finish(device, submit);
+-
+-fail_create_submit:
++   if (result == VK_SUCCESS) {
++      pthread_cond_broadcast(&queue->device->timeline_cond);
++      u_trace_context_process(&device->trace_context, false);
++   }
++
++   util_dynarray_fini(&dump_cmds);
++   if (submit)
++      tu_submit_finish(device, submit);
++
+    if (cmd_buffers != (struct tu_cmd_buffer **) vk_submit->command_buffers)
+       vk_free(&queue->device->vk.alloc, cmd_buffers);
+ 

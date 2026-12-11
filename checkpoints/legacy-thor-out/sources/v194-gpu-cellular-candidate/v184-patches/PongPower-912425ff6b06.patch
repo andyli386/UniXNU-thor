@@ -1,0 +1,212 @@
+diff --git a/PongPlatformResources.cpp b/PongPlatformResources.cpp
+index ce28cee..97cf763 100644
+--- a/PongPlatformResources.cpp
++++ b/PongPlatformResources.cpp
+@@ -127,6 +127,27 @@ static const char *thorReadMss(int &hostStatus, uint32_t &stop, int &status, uin
+     return nullptr;
+ }
+ 
++static void thorSampleMssPhase(const char *phase)
++{
++    const uint64_t sampleMs = now();
++    int hostStatus = 0, status = 0;
++    uint32_t stop = 0, ready = 0;
++    if (const char *failure = thorReadMss(hostStatus, stop, status, ready)) {
++        IOLog("THOR SMP2P V184: phase=%s sample_ms=%llu state=%s\n",
++              phase, (unsigned long long)sampleMs, failure);
++        return;
++    }
++    IOLog("THOR SMP2P V184: phase=%s sample_ms=%llu item428=%s status428=%d stop_bit=%d "
++          "item435=%s status435=%d ready_bit=%d\n", phase, (unsigned long long)sampleMs,
++          mss_smp2p_state(hostStatus), hostStatus, hostStatus == QcomSmemOk ? (int)stop : -1,
++          mss_smp2p_state(status), status, status == QcomSmemOk ? (int)ready : -1);
++}
++
++extern "C" void pong_thor_mss_after_metadata(void)
++{
++    thorSampleMssPhase("metadata-staged");
++}
++
+ extern "C" void pong_thor_mss_probe(void)
+ {
+     uint32_t ready = 0, stop = 0;
+@@ -236,12 +257,24 @@ void thorModemPowerPreflight()
+                 __asm__ volatile("dmb oshld" ::: "memory");
+                 ThorModemCmdDb records{};
+                 const auto status = thorModemCmdDbRead(snapshot, kThorCmdDbBytes, records);
++                ThorModemBcmPaths paths{};
++                const auto bcmStatus = thorModemReadBcmPaths(snapshot, kThorCmdDbBytes, paths);
+                 IOFreeData(snapshot, kThorCmdDbBytes);
+                 map->release();
+                 IOLog("THOR MODEM POWER V175: cmd-db-status=%u version=%u "
+                     "cx=0x%x cx-level-index=%d mss=0x%x mss-level-index=%d xo=0x%x aop=unprobed\n",
+                     status, records.version, records.cx.address, records.cx.corner,
+                     records.mss.address, records.mss.corner, records.xo.address);
++                IOLog("THOR MODEM ICC V184: cmd-db-status=%u resolved=0x%x "
++                      "rproc_ddr=%u crypto_ddr=%u mode=lookup\n", bcmStatus, paths.present,
++                      (unsigned)((paths.present & kThorRprocDdrMask) == kThorRprocDdrMask),
++                      (unsigned)(paths.present == kThorCryptoDdrMask));
++                for (unsigned i = 0; i < sizeof(paths.resources) / sizeof(paths.resources[0]); ++i) {
++                    if (!(paths.present & (1u << i))) continue;
++                    const auto &bcm = paths.resources[i];
++                    IOLog("THOR MODEM ICC V184: bcm=%s addr=0x%x unit=%u width=%u vcd=%u\n",
++                          kThorModemBcmNames[i], bcm.address, bcm.unit, bcm.width, bcm.vcd);
++                }
+                 return;
+             }
+         } else {
+@@ -336,6 +369,9 @@ void thorPublishMssStop()
+     if (smemMap) smemMap->release();
+     IOLog("THOR SMP2P V183: item=428 state=%s status=%d stop_bit=%d\n",
+           state, status, status == QcomSmemOk && stop != UINT32_MAX ? (int)stop : -1);
++    if (status == QcomSmemExists || (status == QcomSmemOk && stop == 0)) {
++        thorSampleMssPhase("after-publish");
++    }
+ }
+ 
+ /* Thor's stock FDT routes AOSS messages to IPCC (0,0). Poll the shared
+diff --git a/README.md b/README.md
+index 0a8bb73..06a44db 100644
+--- a/README.md
++++ b/README.md
+@@ -56,3 +56,10 @@ SID1801 的 DMA 映射，尚未完成 graph。services46 合并官方 power.md
+ ## 许可
+ 
+ `LICENSE` 为 BSD-2-Clause-Patent。每个源文件的 SPDX 声明为准。
++
++
++## Thor 蜂窝启动资源
++
++PongPower 在 AP 发布 SMP2P 428 后分别读取 AP 的 STOP 和基带的 READY。NativeUfs 完成 PAS4 元数据回读后可调用 `pong_thor_mss_after_metadata` 再次取样。日志内的负状态保留所缺的分区、共享项或命名端点。
++
++Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经过 CE0、SN3、SN0 与 SH0。驱动从运行时 CMD DB 解析每项的地址、unit、width 和 VCD。此阶段只读取资源描述，实际带宽请求及其聚合、释放仍待接入。板级路径参照 [MiCode waipio.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/mayfly-s-oss/drivers/interconnect/qcom/waipio.c)。
+diff --git a/ThorModemCmdDb.h b/ThorModemCmdDb.h
+index 355bc0d..9e34f8d 100644
+--- a/ThorModemCmdDb.h
++++ b/ThorModemCmdDb.h
+@@ -59,35 +59,52 @@ static int thorCmdCorner(const uint8_t *p, size_t bytes)
+     return corner;
+ }
+ 
+-static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, ThorModemCmdDb &out)
++struct ThorCmdTable { size_t start, end, aux; unsigned slave; };
++struct ThorCmdDirectory {
++    ThorCmdTable tables[8];
++    unsigned count;
++};
++static constexpr size_t kThorCmdEntryBytes = 24;
++
++static bool thorCmdDirectory(const uint8_t *db, size_t bytes, ThorCmdDirectory &directory)
+ {
+-    constexpr size_t payload = 144, rowBytes = 16, entryBytes = 24;
+-    const uint8_t names[][8] = {{'c','x','.','l','v','l'}, {'m','s','s','.','l','v','l'}, {'x','o','.','l','v','l'}};
++    constexpr size_t payload = 144, rowBytes = 16;
+     if (!db || bytes != kThorCmdDbBytes || !thorCmdLe32(db) || thorCmdLe32(db + 4) != 0x0c0330db) {
+-        return kThorCmdInvalid;
++        return false;
+     }
+-    struct Table { size_t start, end, aux; unsigned slave; } tables[8]{};
+-    unsigned count = 0;
+-    for (; count < sizeof(tables) / sizeof(tables[0]); ++count) {
+-        const uint8_t *row = db + 8 + rowBytes * count;
++    directory.count = 0;
++    for (auto &table : directory.tables) {
++        const uint8_t *row = db + 8 + rowBytes * directory.count;
+         const unsigned slave = thorCmdLe16(row);
+         if (!slave) {
+             break;
+         }
+         const size_t start = payload + thorCmdLe16(row + 2);
+-        const size_t size = entryBytes * thorCmdLe16(row + 6);
++        const size_t size = kThorCmdEntryBytes * thorCmdLe16(row + 6);
+         const size_t aux = payload + thorCmdLe16(row + 4);
+         if (start > bytes || size > bytes - start || aux > bytes) {
+-            return kThorCmdInvalid;
++            return false;
+         }
+-        tables[count] = {start, start + size, aux, slave};
++        table = {start, start + size, aux, slave};
++        ++directory.count;
+     }
++    return true;
++}
+ 
++static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, ThorModemCmdDb &out)
++{
++    const uint8_t names[][8] = {{'c','x','.','l','v','l'}, {'m','s','s','.','l','v','l'}, {'x','o','.','l','v','l'}};
++    ThorCmdDirectory directory{};
++    if (!thorCmdDirectory(db, bytes, directory)) {
++        return kThorCmdInvalid;
++    }
++    const auto &tables = directory.tables;
++    const unsigned count = directory.count;
+     ThorModemRail rails[3]{};
+     unsigned seen = 0;
+     for (unsigned index = 0; index < count; ++index) {
+         const auto &table = tables[index];
+-        for (size_t offset = table.start; offset < table.end; offset += entryBytes) {
++        for (size_t offset = table.start; offset < table.end; offset += kThorCmdEntryBytes) {
+             const uint8_t *entry = db + offset;
+             for (unsigned rail = 0; rail < sizeof(rails) / sizeof(rails[0]); ++rail) {
+                 if (memcmp(entry, names[rail], sizeof(names[rail]))) {
+@@ -127,3 +144,60 @@ static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, Th
+     out = {thorCmdLe32(db), rails[0], rails[1], rails[2]};
+     return kThorCmdOk;
+ }
++
++// HLOS voter paths in the Thor live FDT and Qualcomm waipio.c. Both paths end
++// at EBI. The four bridge/source BCMs are unique to crypto_ddr.
++static constexpr char kThorModemBcmNames[][8] = {"ACV", "MC0", "CE0", "SN3", "SN0", "SH0"};
++static constexpr unsigned kThorRprocDdrMask = 0x03, kThorCryptoDdrMask = 0x3f;
++struct ThorModemBcm {
++    uint32_t address, unit;
++    uint16_t width;
++    uint8_t vcd;
++};
++struct ThorModemBcmPaths {
++    ThorModemBcm resources[6];
++    unsigned present;
++};
++
++static ThorModemCmdStatus thorModemReadBcmPaths(const uint8_t *db, size_t bytes, ThorModemBcmPaths &out)
++{
++    ThorCmdDirectory directory{};
++    out = {};
++    if (!thorCmdDirectory(db, bytes, directory) || thorCmdLe32(db) != 1) {
++        return kThorCmdInvalid;
++    }
++    ThorModemBcmPaths found{};
++    for (unsigned t = 0; t < directory.count; ++t) {
++        const auto &table = directory.tables[t];
++        for (size_t pos = table.start; pos < table.end; pos += kThorCmdEntryBytes) {
++            const auto *entry = db + pos;
++            for (unsigned i = 0; i < sizeof(found.resources) / sizeof(found.resources[0]); ++i) {
++                if (memcmp(entry, kThorModemBcmNames[i], sizeof(kThorModemBcmNames[i]))) continue;
++                const unsigned bit = 1u << i;
++                if (found.present & bit) return kThorCmdDuplicate;
++                const uint32_t address = thorCmdLe32(entry + 16);
++                const size_t length = thorCmdLe16(entry + 20);
++                const size_t start = table.aux + thorCmdLe16(entry + 22);
++                // cmd-db BCM slave id 5, auxiliary layout from struct bcm_db.
++                if (table.slave != 5 || ((address >> 16) & 7) != 5 ||
++                    length < 8 || start > bytes || length > bytes - start) return kThorCmdInvalid;
++                for (unsigned k = 0; k < directory.count; ++k) {
++                    const auto &header = directory.tables[k];
++                    if (start < header.end && header.start < start + length) return kThorCmdInvalid;
++                }
++                for (const auto &other : found.resources) {
++                    if (other.address == address) return kThorCmdDuplicate;
++                }
++                const auto *aux = db + start;
++                const uint32_t unit = thorCmdLe32(aux);
++                const uint16_t width = thorCmdLe16(aux + 4);
++                // Match qcom_icc_bcm_init on stock, including zero divisors.
++                found.resources[i] = {address, unit ? unit : 1u,
++                                      static_cast<uint16_t>(width ? width : 1u), aux[6]};
++                found.present |= bit;
++            }
++        }
++    }
++    out = found;
++    return found.present == kThorCryptoDdrMask ? kThorCmdOk : kThorCmdMissing;
++}

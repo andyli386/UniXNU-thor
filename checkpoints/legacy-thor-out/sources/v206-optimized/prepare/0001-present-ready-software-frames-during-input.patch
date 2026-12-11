@@ -1,0 +1,49 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -2706,6 +2706,8 @@
+ 	bool            fGpuColorReceipt;
+ 	bool            fThorRetainedCadence;
+ 	bool            fThorSoftware120Cadence;
++	bool            fThorInteractivePresent;
++	uint32_t        fInteractiveReadyFrames;
+ 	uint32_t        fSoftwareBeatsAlreadyDue;
+ 	bool            fThorObserveFrames;
+ 	uint64_t        fThorLastCpuFrameReceipt;
+@@ -2945,6 +2947,9 @@
+ 	uint32_t softwareUI = 0;
+ 	fThorSoftware120Cadence = fThorNativeCpuCopy && fRefreshHz == 120 &&
+ 	    PE_parse_boot_argn("pong_ui_software", &softwareUI, sizeof(softwareUI)) && softwareUI == 1;
++	fThorInteractivePresent = fThorSoftware120Cadence &&
++	    !PE_parse_boot_argn("fb_beat", &beatOverride, sizeof(beatOverride));
++	fInteractiveReadyFrames = 0;
+ 	fSoftwareBeatsAlreadyDue = 0;
+ 	fReportedRetainedCadence = false;
+ 	fLastWriteback = fInteractionTraceUntil = 0;
+@@ -4051,6 +4056,16 @@
+ 		if (!fReportedRetainedCadence) {
+ 			fReportedRetainedCadence = true;
+ 			IOLog("PONG FB PACE: Thor retained framebuffer presents on readiness\n");
++		}
++	} else if (pace && fThorInteractivePresent && desktop && surfaces[0]) {
++		const uint64_t touch = pong_touch_last_event_time();
++		/* CoreAnimation has supplied a ready frame during input. The independent
++		 * software beat has no panel phase and holds its IOSurface readers.
++		 * Resume ordinary pacing from a fresh anchor when interaction ends. */
++		if (touch && touch <= ready && micros(ready - touch) <= 90000) {
++			pace = false;
++			fBeat = fReady = 0;
++			++fInteractiveReadyFrames;
+ 		}
+ 	}
+ #endif
+@@ -4417,6 +4432,10 @@
+ 		fStatWaiting = fStatBeatWait = 0;
+ 		reportFrameTimes();
+ #if XNU_PONG_ADRENO_PLATFORM
++		if (fInteractiveReadyFrames) {
++			IOLog("THOR PRESENT V206: recent-input frames on readiness=%u\n", fInteractiveReadyFrames);
++			fInteractiveReadyFrames = 0;
++		}
+ 		if (fSoftwareBeatsAlreadyDue) {
+ 			IOLog("THOR SOFTWARE PACE: ready at or after deadline=%u\n", fSoftwareBeatsAlreadyDue);
+ 			fSoftwareBeatsAlreadyDue = 0;

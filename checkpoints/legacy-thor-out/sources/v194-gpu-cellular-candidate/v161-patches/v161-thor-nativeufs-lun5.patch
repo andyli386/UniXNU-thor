@@ -1,0 +1,284 @@
+diff --git a/PongUfsTransport.cpp b/PongUfsTransport.cpp
+--- a/PongUfsTransport.cpp
++++ b/PongUfsTransport.cpp
+@@ -21,6 +21,7 @@
+ #include <libkern/OSKextLib.h>
+ #include <libkern/crypto/sha2.h>
+ #include <pexpert/pexpert.h>
++#include <sys/errno.h>
+ #include <sys/param.h>
+ #include <sys/types.h>
+ #include "../PongProbe.h"
+@@ -34,13 +35,18 @@
+ #include "RootDiagnostics.h"
+ #include "TransferPoll.h"
+ #include "SmmuTakeover.h"
++
++// Thor factory NV lives on an independent read-only UFS LUN.
++static constexpr unsigned kFactoryNvLun = 5;
++static constexpr uint64_t kFactoryNvLunBlocks = 8192;
++static constexpr uint32_t kFactoryNvBlockBytes = 4096;
+ static UfsRootDiagnostics gRootDiagnostic;
+ struct UfsHost {
+   OSSharedPtr<IOMemoryMap> hcMap, smmuMap;
+   uintptr_t hc = 0, smmu = 0, cb = 0;
+   IOBufferMemoryDescriptor *dma = nullptr;
+   uint8_t *virt = nullptr;
+-  uint64_t phys = 0, blocks = 0;
++  uint64_t phys = 0, blocks = 0, factoryNvBlocks = 0;
+   IOLock *lock = nullptr;
+   bool ready = false, poisoned = false;
+   bool writable = false;
+@@ -115,6 +121,8 @@
+ #include "RootQueue.h"
+ #include "RootCommands.h"
+ #include "RootLayout.h"
++#include "FactoryNvLayout.h"
++#include "FactoryNvAccess.h"
+ 
+ static bool transportFailure(const char *why) {
+   gHost.ready = false;
+@@ -620,3 +628,9 @@
+ }
+ 
+ extern "C" bool pong_ufs_ready(void) { return __atomic_load_n(&gWifiUfsReady,__ATOMIC_ACQUIRE)!=0; }
++
++// The RMTFS layer supplies a partition slot, never an arbitrary LUN or LBA.
++extern "C" int pong_ufs_factory_nv(unsigned slot, uint64_t offset, void *dst, uint32_t count, uint64_t *bytes)
++{
++  return factoryNvAccess(slot, offset, dst, count, bytes);
++}
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -197,6 +197,20 @@
+                   cdb[1] == 0x08 && cdb[6] == 0 && cdb[9] == 0 && lun == 0 &&
+                   ((unsigned(cdb[7]) << 8) | cdb[8]) != 0 &&
+                   dataBytes == (((unsigned(cdb[7]) << 8) | cdb[8]) * 4096U));
++  if (lun == kFactoryNvLun) {
++    static constexpr uint8_t tur[6] = {}, capacity[10] = {0x25};
++    allowed = (cdbLength == sizeof(tur) && !direction && !dataBytes &&
++               memcmp(cdb, tur, sizeof(tur)) == 0) ||
++              (cdbLength == sizeof(capacity) && direction == 2 && dataBytes == 8 &&
++               memcmp(cdb, capacity, sizeof(capacity)) == 0);
++    if (cdb[0] == 0x28 && cdbLength == 10 && direction == 2 &&
++        cdb[1] == 0 && cdb[6] == 0 && cdb[9] == 0 && gHost.factoryNvBlocks == kFactoryNvLunBlocks) {
++      const uint64_t lba = loadBe32(cdb + 2);
++      const uint32_t blocks = (uint32_t(cdb[7]) << 8) | cdb[8];
++      allowed = blocks && dataBytes == blocks * kFactoryNvBlockBytes && lba < gHost.factoryNvBlocks &&
++          blocks <= gHost.factoryNvBlocks - lba;
++    }
++  }
+   if (!allowed) return kIOReturnUnsupported;
+   if (!hostClearUcd ()) return kIOReturnNotReady;
+   uint8_t *ucd = gHost.virt + kUcdOffset;
+@@ -274,8 +288,9 @@
+ static IOReturn hostRead4kLocked (uint8_t lun, uint64_t lba, uint32_t blocks)
+ {
+   if (!gHost.ready || gHost.poisoned) return kIOReturnNotReady;
++  const uint64_t capacity = lun == kFactoryNvLun ? gHost.factoryNvBlocks : gHost.blocks;
+   if (!blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1) ||
+-      lba + blocks > gHost.blocks) {
++      lba + blocks > capacity) {
+     return kIOReturnBadArgument;
+   }
+   gRootDiagnostic.lba = lba;
+diff --git a/FactoryNvLayout.h b/FactoryNvLayout.h
+new file mode 100644
+--- /dev/null
++++ b/FactoryNvLayout.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Included after RootLayout.h. The Thor profile is from the physical LUN 5
++// primary and backup GPT read in Recovery, with both independent CRCs checked.
++static constexpr unsigned kFactoryNvEntryCount = 32;
++static constexpr unsigned kFactoryNvEntryBytes = 128;
++static constexpr unsigned kFactoryNvGptBytes = kFactoryNvEntryCount * kFactoryNvEntryBytes;
++static constexpr uint64_t kFactoryNvLastUsable = 8186;
++static constexpr uint64_t kFactoryNvFirstUsable = 6;
++
++struct FactoryNvPartition {
++  const char *name;
++  uint32_t first;
++  uint32_t blocks;
++};
++
++static constexpr FactoryNvPartition kFactoryNvPartitions[] = {
++  {"modemst1", 256, 2048},
++  {"modemst2", 2304, 2048},
++  {"fsg", 4352, 2048},
++  {"fsc", 6400, 256},
++};
++
++static constexpr unsigned kFactoryNvSlotCount = sizeof(kFactoryNvPartitions) / sizeof(kFactoryNvPartitions[0]);
++
++struct FactoryNvGptIdentity {
++  uint32_t entriesCrc;
++  uint8_t diskGuid[16];
++};
++
++static bool factoryNvHeader(const uint8_t *p, bool backup, FactoryNvGptIdentity &identity)
++{
++  static constexpr uint64_t alternate = kFactoryNvLunBlocks - 1;
++  if (le32(p) != 0x20494645U || le32(p + 4) != 0x54524150U ||
++      le32(p + 8) != 0x00010000U || le32(p + 12) != 92 ||
++      rootCrc32(p, 92, true) != le32(p + 16) || le32(p + 20) != 0 ||
++      le64(p + 24) != (backup ? alternate : 1) || le64(p + 32) != (backup ? 1 : alternate) ||
++      le64(p + 40) != kFactoryNvFirstUsable || le64(p + 48) != kFactoryNvLastUsable ||
++      le64(p + 72) != (backup ? kFactoryNvLastUsable + 1 : 2) ||
++      le32(p + 80) != kFactoryNvEntryCount || le32(p + 84) != kFactoryNvEntryBytes) return false;
++  identity.entriesCrc = le32(p + 88);
++  memcpy(identity.diskGuid, p + 56, sizeof(identity.diskGuid));
++  return true;
++}
++
++static bool factoryNvName(const uint8_t *entry, const char *name)
++{
++  for (unsigned i = 0; i < 36; ++i) {
++    if (entry[56 + 2 * i] != static_cast<uint8_t>(name[i]) || entry[57 + 2 * i] != 0) return false;
++    if (!name[i]) return true;
++  }
++  return false;
++}
++
++static bool factoryNvEntries(const uint8_t *table, uint32_t crc)
++{
++  if (rootCrc32(table, kFactoryNvGptBytes) != crc) return false;
++  unsigned found = 0;
++  for (unsigned index = 0; index < kFactoryNvEntryCount; ++index) {
++    const auto *entry = table + index * kFactoryNvEntryBytes;
++    if (!rootEntryUsed(entry)) continue; // Includes Qualcomm's type-zero last_parti marker.
++    const uint64_t first = le64(entry + 32), last = le64(entry + 40);
++    if (first < kFactoryNvFirstUsable || last < first || last > kFactoryNvLastUsable) return false;
++    for (unsigned prior = 0; prior < index; ++prior) {
++      const auto *other = table + prior * kFactoryNvEntryBytes;
++      if (rootEntryUsed(other) && first <= le64(other + 40) && le64(other + 32) <= last) return false;
++    }
++    for (unsigned slot = 0; slot < kFactoryNvSlotCount; ++slot) {
++      const auto &p = kFactoryNvPartitions[slot];
++      if (!factoryNvName(entry, p.name)) continue;
++      if (index != slot + 2 || first != p.first || last - first + 1 != p.blocks) return false;
++      found |= 1U << slot;
++      break;
++    }
++  }
++  return found == (1U << kFactoryNvSlotCount) - 1;
++}
+diff --git a/FactoryNvAccess.h b/FactoryNvAccess.h
+new file mode 100644
+--- /dev/null
++++ b/FactoryNvAccess.h
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Internal implementation. The exported C ABI is the same one consumed by
++// PongModemRmtfs.h. Controller ownership stays with the native UFS queue.
++static bool gFactoryNvVerified;
++static bool gFactoryNvReportedError;
++static uint8_t gFactoryNvPrimary[kFactoryNvGptBytes];
++
++static int factoryNvVerifyLocked()
++{
++  const uint8_t tur[6] = {}, capacity[10] = {0x25};
++  uint32_t scsi = 0;
++  if (hostScsi(kFactoryNvLun, tur, sizeof(tur), false, 0, 200000, &scsi) != kIOReturnSuccess ||
++      hostScsi(kFactoryNvLun, capacity, sizeof(capacity), true, 8, 200000, &scsi) != kIOReturnSuccess)
++    return ENXIO;
++
++  auto *dma = gHost.virt + kDataOffset;
++  if (loadBe32(dma) != kFactoryNvLunBlocks - 1 || loadBe32(dma + 4) != kFactoryNvBlockBytes)
++    return ENXIO;
++  gHost.factoryNvBlocks = kFactoryNvLunBlocks;
++  // The READ CAPACITY result gates every LUN 5 data transfer. Read only the
++  // four GPT blocks specified by the verified Thor LUN 5 geometry.
++  FactoryNvGptIdentity primary{}, backup{};
++  if (hostRead4kLocked(kFactoryNvLun, 1, 1) != kIOReturnSuccess || !factoryNvHeader(dma, false, primary) ||
++      hostRead4kLocked(kFactoryNvLun, kFactoryNvLunBlocks - 1, 1) != kIOReturnSuccess ||
++      !factoryNvHeader(dma, true, backup) || primary.entriesCrc != backup.entriesCrc ||
++      memcmp(primary.diskGuid, backup.diskGuid, sizeof(primary.diskGuid)) != 0 ||
++      hostRead4kLocked(kFactoryNvLun, 2, 1) != kIOReturnSuccess)
++    return EIO;
++  memcpy(gFactoryNvPrimary, dma, sizeof(gFactoryNvPrimary));
++  if (!factoryNvEntries(gFactoryNvPrimary, primary.entriesCrc) ||
++      hostRead4kLocked(kFactoryNvLun, kFactoryNvLastUsable + 1, 1) != kIOReturnSuccess ||
++      memcmp(gFactoryNvPrimary, dma, sizeof(gFactoryNvPrimary)) != 0)
++    return EIO;
++  return 0;
++}
++
++static int factoryNvPrepareLocked()
++{
++  if (!gHost.ready || gHost.poisoned) return ENXIO;
++  if (gFactoryNvVerified) return 0;
++  const int status = factoryNvVerifyLocked();
++  if (status) {
++    gHost.factoryNvBlocks = 0;
++    if (!gFactoryNvReportedError) {
++      gFactoryNvReportedError = true;
++      IOLog("THOR UFS NV V161: LUN5 GPT unavailable errno=%d\n", status);
++    }
++    return status;
++  }
++  gFactoryNvVerified = true;
++  IOLog("THOR UFS NV V161: LUN5 GPT verified, 4 read-only partitions\n");
++  return 0;
++}
++
++static int factoryNvAccess(unsigned slot, uint64_t offset, void *dst, uint32_t count, uint64_t *bytes)
++{
++  if (!bytes) return EINVAL;
++  *bytes = 0;
++  if (slot >= kFactoryNvSlotCount || count > kDataMax ||
++      (count ? !dst : (dst || offset))) return EINVAL;
++  const auto &partition = kFactoryNvPartitions[slot];
++  const uint64_t length = uint64_t(partition.blocks) * kFactoryNvBlockBytes;
++  if (offset > length || count > length - offset) return EINVAL;
++  if (!__atomic_load_n(&gWifiUfsReady, __ATOMIC_ACQUIRE)) return ENXIO;
++  IOLockLock(gHost.lock);
++  int status = factoryNvPrepareLocked();
++  auto *out = static_cast<uint8_t *>(dst);
++  uint32_t remaining = count;
++  while (!status && remaining) {
++    const uint32_t inside = offset % kFactoryNvBlockBytes;
++    const uint32_t payload = remaining < kDataMax - inside ? remaining : kDataMax - inside;
++    const uint32_t blocks = (inside + payload + kFactoryNvBlockBytes - 1) / kFactoryNvBlockBytes;
++    const uint64_t lba = partition.first + offset / kFactoryNvBlockBytes;
++    if (hostRead4kLocked(kFactoryNvLun, lba, blocks) != kIOReturnSuccess) {
++      status = EIO;
++      break;
++    }
++    memcpy(out, gHost.virt + kDataOffset + inside, payload);
++    offset += payload;
++    out += payload;
++    remaining -= payload;
++  }
++  IOLockUnlock(gHost.lock);
++  if (!status) *bytes = length;
++  return status;
++}
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # NativeUfs
+ 
+-SM8475 UFS 主控制器传输层与 SMMU takeover：只发只读存储命令，为 XNU 提供根卷传输。
++SM8475 UFS 主控制器传输层与 SMMU takeover：为 XNU 提供根卷传输。SHNGROOT 窗口写入由启动参数控制。
+ 
+ ## 适配硬件
+ 
+@@ -30,6 +30,13 @@
+ - `RootDiagnostics.h`：被动快照格式化，不做任何信任或发布判断。
+ - `SmmuTakeover.h`：从 UEFI 接过 SMMU 的上下文编程，PongPower、PongUsb、PongWifi 共用。
+ 
++### Thor 原厂 NV
++
++`pong_ufs_factory_nv` 为 RMTFS 提供 Thor LUN 5 的四个分区级只读接口，
++依序对应 `modemst1`、`modemst2`、`fsg` 和 `fsc`。首次请求前在现有 UFS
++控制器锁内校验容量和主备 GPT，两份分区表需一致并通过 CRC。读取按分区
++边界和 128 KiB 请求上限约束。数据服务和真机读取尚待验证。
++
+ ## 许可
+ 
+ `LICENSE` 为 BSD-2-Clause-Patent。每个源文件的 SPDX 声明为准。

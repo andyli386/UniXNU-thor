@@ -1,0 +1,52 @@
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoCpu.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoCpu.cpp
+@@ -105,17 +105,23 @@
+ /* Select the operation once per contiguous virtual range. All callers
+  * retain their validation and bounded on-core barriers. */
+ template <NativeAdrenoCacheOperation Operation>
++static inline void maintainCacheLine(uintptr_t address)
++{
++    if (Operation == NativeAdrenoClean) {
++        __asm__ volatile("dc cvac, %0" :: "r"(address) : "memory");
++    } else if (Operation == NativeAdrenoCleanInvalidate) {
++        __asm__ volatile("dc civac, %0" :: "r"(address) : "memory");
++    } else {
++        __asm__ volatile("dc ivac, %0" :: "r"(address) : "memory");
++    }
++}
++
++template <NativeAdrenoCacheOperation Operation>
+ static inline void maintainCacheLines(uintptr_t address, uintptr_t end, size_t line)
+ {
+ #pragma clang loop unroll_count(4)
+     for (; address < end; address += line) {
+-        if (Operation == NativeAdrenoClean) {
+-            __asm__ volatile("dc cvac, %0" :: "r"(address) : "memory");
+-        } else if (Operation == NativeAdrenoCleanInvalidate) {
+-            __asm__ volatile("dc civac, %0" :: "r"(address) : "memory");
+-        } else {
+-            __asm__ volatile("dc ivac, %0" :: "r"(address) : "memory");
+-        }
++        maintainCacheLine<Operation>(address);
+     }
+ }
+ 
+@@ -219,7 +225,17 @@
+         __asm__ volatile("dsb sy":::"memory");
+         const size_t remaining=end-position;
+         const size_t limit=position+(remaining<kPhysicalBatchBytes?remaining:kPhysicalBatchBytes);
+-        if(indexed) {
++        if(indexed && line==64 && op==NativeAdrenoCleanInvalidate) {
++            // The current CPU's CTR was sampled after pinning this batch.
++            // Keep the 64-byte stride constant for the full-page CMO loop.
++            for(;position<limit;position+=kPhysicalPageBytes) {
++                const uintptr_t alias=spans[position/kPhysicalPageBytes].aperture;
++                if(alias>UINTPTR_MAX-kPhysicalPageBytes)continue;
++#pragma clang loop unroll_count(8)
++                for(size_t offset=0;offset<kPhysicalPageBytes;offset+=64)
++                    maintainCacheLine<NativeAdrenoCleanInvalidate>(alias+offset);
++            }
++        } else if(indexed) {
+             // Each span is one wired page, with a complete direct-map alias
+             // prepared before publication. Preserve the page order and CMO.
+             for(;position<limit;position+=kPhysicalPageBytes) {

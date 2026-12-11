@@ -1,0 +1,433 @@
+--- /dev/null
++++ b/device/drivers/PongPower/ThorPdLocator.h
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++#include <string.h>
++
++namespace ThorPdLocator {
++constexpr uint32_t Port = 0x4002, Service = 0x40, Instance = 0x101;
++constexpr uint32_t Control = 0xfffffffeu;
++constexpr unsigned MaxWire = 256, FullListBytes = 252, RxCapacity = 128;
++enum class Transfer : uint8_t { None, Publish, Respond, Withdraw };
++struct Domain { const char *name; uint32_t instance; };
++// These are the service-registry directories in Thor's stock modem_a FAT.
++// A directory entry describes a provider, irrespective of its current UP state.
++constexpr Domain domains[] = {
++    {"msm/modem/root_pd",180}, {"msm/adsp/root_pd",74},
++    {"msm/adsp/audio_pd",74}, {"msm/adsp/charger_pd",74},
++    {"msm/cdsp/root_pd",76}, {"msm/slpi/root_pd",90}, {"msm/slpi/sensor_pd",90}
++};
++constexpr uint8_t All = (1u << 7) - 1;
++inline uint32_t get32(const uint8_t *p) {
++    return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
++}
++inline void put16(uint8_t *p, uint32_t n) { p[0]=uint8_t(n); p[1]=uint8_t(n>>8); }
++inline void put32(uint8_t *p, uint32_t n) { put16(p,n); put16(p+2,n>>16); }
++inline bool named(const uint8_t *s, unsigned len, const char *name) {
++    return s && len==strlen(name) && memcmp(s,name,len)==0;
++}
++inline uint8_t providers(const uint8_t *name, unsigned len) {
++    if (named(name,len,"tms/servreg")) return All;
++    if (named(name,len,"gps/gps_service")) return 1;
++    if (named(name,len,"avs/audio")) return 1u<<2;
++    return 0;
++}
++struct Wire {
++    uint8_t bytes[MaxWire]{};
++    unsigned size=0, totalDomains=0, listedDomains=0, qmiError=0;
++    void header(uint32_t type, uint32_t local, uint32_t src, uint32_t peer, uint32_t dst, unsigned body) {
++        put32(bytes,1); put32(bytes+4,type); put32(bytes+8,local); put32(bytes+12,src);
++        put32(bytes+16,0); put32(bytes+20,body); put32(bytes+24,peer); put32(bytes+28,dst);
++        size=32+((body+3)&~3u);
++    }
++    void announce(uint32_t local, uint32_t peer, bool publish) {
++        const unsigned type=publish ? 4u : 5u;
++        header(type,local,Control,peer,Control,20);
++        put32(bytes+32,type); put32(bytes+36,Service); put32(bytes+40,Instance);
++        put32(bytes+44,local); put32(bytes+48,Port);
++    }
++    template<class P> void write(P &p, unsigned at) const {
++        p.write(at+8,size); p.write(at+12,0);
++        for(unsigned i=0;i<((size+7)&~7u);i+=4)
++            p.write(at+16+i,i<size ? get32(bytes+i) : 0);
++    }
++};
++// Build a reply only for a complete request on this edge and private port.
++// All seven directory entries fit a single real credit >= MaxWire.
++template<class R>
++bool respond(const R &r, uint32_t local, uint32_t peer, Wire &w) {
++    if (!r.completed || r.used<40 || r.word(0)!=1 || r.word(4)!=1 || r.word(8)!=peer ||
++        !r.word(12) || r.word(12)>=Control || r.word(16) || r.word(24)!=local || r.word(28)!=Port)
++        return false;
++    const uint32_t n=r.word(20);
++    if (n<7 || n>RxCapacity-32 || 32+((n+3)&~3u)!=r.used) return false;
++    const uint8_t *q=r.bytes+32;
++    if (q[0]!=0 || (q[5]|(unsigned(q[6])<<8))!=n-7) return false;
++    const unsigned msg=q[3]|(unsigned(q[4])<<8);
++    const uint8_t *name=nullptr;
++    unsigned length=0;
++    uint32_t offset=0;
++    bool offsetSeen=false;
++    unsigned error=msg==0x21 ? 0u : 94u; // QMI_ERR_NOT_SUPPORTED_V01.
++    for(unsigned at=7; !error && at<n;) {
++        if(n-at<3) {error=1; break;}
++        unsigned tag=q[at], len=q[at+1]|(unsigned(q[at+2])<<8);
++        at+=3;
++        if(len>n-at) {error=1; break;}
++        if(tag==1) {
++            if(name || !len || len>64 || memchr(q+at,0,len)) {error=1; break;}
++            name=q+at; length=len;
++        } else if(tag==0x10) {
++            if(offsetSeen || len!=4) {error=1; break;}
++            offsetSeen=true; offset=get32(q+at);
++        } else if(tag<0x10) {error=1; break;}
++        at+=len;
++    }
++    if(!error && !name) error=1;
++    uint8_t *b=w.bytes+32;
++    b[0]=2; memcpy(b+1,q+1,4);
++    unsigned at=7;
++    b[at++]=2; put16(b+at,4); at+=2; put16(b+at,error?1:0); at+=2; put16(b+at,error); at+=2;
++    w.qmiError=error;w.totalDomains=0;w.listedDomains=0;
++    if(!error) {
++        const uint8_t mask=providers(name,length);
++        unsigned total=0;
++        for(unsigned i=0;i<7;++i) if(mask&(1u<<i)) ++total;
++        w.totalDomains=total;
++        b[at++]=0x10; put16(b+at,2); at+=2; put16(b+at,total); at+=2;
++        b[at++]=0x11; put16(b+at,2); at+=2; put16(b+at,1); at+=2;
++        if(mask) {
++            b[at++]=0x12;
++            const unsigned lenAt=at; at+=2;
++            const unsigned countAt=at++; unsigned count=0,index=0;
++            for(unsigned i=0;i<7;++i) {
++                if(!(mask&(1u<<i)) || index++<offset) continue;
++                const unsigned chars=unsigned(strlen(domains[i].name));
++                if(at+chars+10>MaxWire-32) return false;
++                b[at++]=uint8_t(chars); memcpy(b+at,domains[i].name,chars); at+=chars;
++                put32(b+at,domains[i].instance); at+=4;
++                b[at++]=0; put32(b+at,0); at+=4; ++count;
++            }
++            w.listedDomains=count;
++            b[countAt]=uint8_t(count); put16(b+lenAt,at-countAt);
++        }
++    }
++    put16(b+5,at-7);
++    w.header(1,local,Port,peer,r.word(12),at);
++    for(unsigned i=32+at;i<w.size;++i)w.bytes[i]=0;
++    return true;
++}
++}
++
++
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -3,6 +3,7 @@
+ #include "ThorMssVersion.h"
+ #include "ThorQrtrProbe.h"
+ #include "ThorUimStatus.h"
++#include "ThorPdLocator.h"
+ 
+ namespace ThorMssChannel {
+ enum Command : uint16_t { Open=2, Close=3, OpenAck=4, Intent=5, IntentReq=7, IntentReqAck=8, Done=6, Data=9, CloseAck=11, DataCont=12, DoneReuse=14 };
+@@ -11,11 +12,13 @@
+ constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8, MaxRefusals=4;
+ // Up to three further, peer-initiated announcements within the original receive deadline.
+ constexpr unsigned MaxServicePackets=3, PostReplyPackets=8;
+-constexpr unsigned ServiceSlots=MaxServicePackets+PostReplyPackets+1; // Last status reply can follow the last permitted advertisement.
++constexpr unsigned LocatorSlots=4;
++constexpr unsigned ServiceSlots=MaxServicePackets+PostReplyPackets+1+LocatorSlots; // Last status reply can follow the last permitted advertisement.
+ constexpr unsigned BaseRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+10+2*ThorQrtrProbe::MaxFragments;
+ constexpr unsigned ServiceRecords=BaseRecords+MaxServicePackets*(4+ThorQrtrProbe::MaxFragments);
+ constexpr unsigned QueryRecords=ServiceRecords+2; // One QMI request and one peer completion.
+-constexpr unsigned MaxRecords=QueryRecords+2+(PostReplyPackets+1)*(4+ThorQrtrProbe::MaxFragments);
++constexpr unsigned MaxRecords=QueryRecords+2+(PostReplyPackets+1)*(4+ThorQrtrProbe::MaxFragments)+
++    LocatorSlots*(6+ThorQrtrProbe::MaxFragments)+4;
+ struct DeferredOpen {
+     uint16_t cid{}, priority{};
+     unsigned length{};
+@@ -29,6 +32,16 @@
+     uint32_t value{};
+     bool followup{}, qmi{};
+     uint8_t serviceIntent{};
++    ThorPdLocator::Transfer locator{};
++};
++struct Locator {
++    using Transfer=ThorPdLocator::Transfer;
++    bool enabled{}, published{}, forceClose{};
++    unsigned end{}, slot{}, deleteSlot{}, deleteEnd{}, deleteDone{}, acknowledged{};
++    unsigned requestMask{}, answeredMask{}, pending{}, responses{};
++    Transfer flight{};
++    uint32_t capacity[MaxIntents]{};
++    ThorPdLocator::Wire reply{};
+ };
+ struct Session {
+     ThorQrtrProbe::Receiver one{}, followup{}, services[ServiceSlots]{};
+@@ -36,6 +49,7 @@
+     bool serviceWindow{}, postReplySelected{};
+     ThorSsctlFields::Query fields{};
+     ThorUimStatus::Query uim{};
++    Locator locator{};
+     unsigned directoryMs{};
+     uint32_t localNode{ThorQrtrProbe::Broadcast};
+     uint32_t peerIntent{}, peerCapacity{}, creditFrame{}, replyEnd{};
+@@ -102,8 +116,17 @@
+     unsigned cmd() const { return word & 0xffff; }
+     uint16_t cid() const { return uint16_t(word>>16); }
+ };
++inline unsigned locatorCredit(const Session &s,unsigned bytes,unsigned excluded=MaxIntents) {
++    unsigned best=MaxIntents;
++    for(unsigned i=0;i<s.retiredCount;++i) {
++        if(i==excluded || s.retiredIds[i]==s.peerIntent || s.locator.capacity[i]<bytes) continue;
++        if(best==MaxIntents || s.locator.capacity[i]<s.locator.capacity[best]) best=i;
++    }
++    return best;
++}
+ inline unsigned receiveLimit(const Session &s) {
+     if (s.uim.end && !s.uim.response) return ThorUimStatus::Capacity;
++    if(s.locator.published && !s.locator.deleteEnd) return ThorPdLocator::RxCapacity;
+     return s.fields.end && !s.fields.responseIntent ? ThorSsctlFields::ResponseCapacity : ThorQrtrProbe::Capacity;
+ }
+ static_assert(ThorUimStatus::Capacity+8<=sizeof(Packet::body),"fragment staging");
+@@ -177,12 +200,12 @@
+     // receive slot. Every slot owns a distinct, non-reusable local intent.
+     if (next && s.serviceWindow) {
+         const unsigned response=s.postReplySelected ? s.fields.responseIntent : 0;
+-        const unsigned last=response ? response+PostReplyPackets+unsigned(s.uim.enabled) :
++        const unsigned last=response ? response+PostReplyPackets+unsigned(s.uim.enabled)+(s.locator.published ? LocatorSlots : 0) :
+                             ThorQrtrProbe::FollowupIntent+MaxServicePackets;
+         // A verified QMI data response is a valid predecessor for the next
+         // control buffer. Unrelated data still terminates this directory pass.
+         for (auto &slot : s.services) {
+-            if (localIntent>=last || (localIntent!=response && localIntent!=s.uim.response && !current->peerServer(s.localNode,one.word(8)))) break;
++            if (localIntent>=last || (localIntent!=response && localIntent!=s.uim.response && !(s.locator.requestMask&(1u<<localIntent)) && !current->peerServer(s.localNode,one.word(8)))) break;
+             current=&slot;
+             ++localIntent;
+         }
+@@ -208,7 +231,26 @@
+     const unsigned requestBytes=canUim ? ThorUimStatus::RequestBytes : primaryBytes;
+     const bool listen=one.selected && !one.stop && (!receiver.completed || replyWindow || pendingDone) &&
+                       !s.closeEnd && !s.remoteClose;
+-    bool sendQuery=false, finishQuery=false;
++    using Transfer=ThorPdLocator::Transfer;
++    auto &pd=s.locator;
++    Transfer pdTx=Transfer::None,pdDone=Transfer::None;
++    unsigned pdSlot=MaxIntents,deleteSlot=MaxIntents;
++    if(pd.enabled && !s.closeEnd && !s.remoteClose && !receiver.grantPending &&
++       ThorUimStatus::rootUp(query) && query.done==DoneReuse) {
++        if(!pd.published && listen && !receiver.size && !canUim) {
++            pdSlot=locatorCredit(s,ThorPdLocator::FullListBytes);
++            deleteSlot=locatorCredit(s,52,pdSlot);
++            if(pdSlot!=MaxIntents && deleteSlot!=MaxIntents) pdTx=Transfer::Publish;
++        } else if(pd.pending && pd.flight==Transfer::None && !pd.deleteEnd) {
++            pdSlot=locatorCredit(s,pd.reply.size,pd.deleteSlot);
++            if(pdSlot!=MaxIntents) pdTx=Transfer::Respond;
++            else {pdTx=Transfer::Withdraw;pdSlot=pd.deleteSlot;s.one.stop=true;}
++        } else if(pd.published && !pd.deleteEnd && (!listen || pd.responses>=LocatorSlots)) {
++            pdTx=Transfer::Withdraw;pdSlot=pd.deleteSlot;
++        }
++    }
++    const unsigned pdBytes=pdTx==Transfer::Respond ? pd.reply.size : 52;
++    bool sendPd=false,sendQuery=false,finishQuery=false;
+     // A peer can pipeline its next service allocation behind the SSCTL record.
+     // Retain that request in the FIFO and service it on the next step.
+     bool pendingRequest=false;
+@@ -218,9 +260,20 @@
+                        packet.param>0 && packet.param<=(canUim ? ThorQrtrProbe::Capacity : ThorSsctlFields::ResponseCapacity);
+         if (pendingRequest && tail<s.txHead) return Result::Waiting;
+     }
+-    if (receiver.grantPending) {
++    // Publications, responses and withdrawal have their own real remote intent.
++    // A queued control packet takes precedence except while closing or when it
++    // requests another local buffer behind a response already ready to send.
++    bool pdCanWrite=pdTx!=Transfer::None && tail==s.txHead;
++    if(pdCanWrite && r.cursor[2]!=r.cursor[3]) {
++        packet=peek(p,r,s);
++        pdCanWrite=packet.length==8 && packet.cmd()==IntentReq && packet.cid()==s.remoteId;
++        if(pdCanWrite) pendingRequest=true;
++    }
++    if(pdCanWrite) {
++        sendPd=true;tx=Data;cid=LocalId;
++    } else if (receiver.grantPending) {
+         tx=IntentReqAck; cid=LocalId;
+-    } else if (!s.closeEnd && s.openEnd && ((s.established && !listen) || s.remoteClose)) {
++    } else if (!s.closeEnd && s.openEnd && ((s.established && !listen && (!pd.published || (pd.deleteEnd && (pd.deleteDone || pd.forceClose)))) || s.remoteClose)) {
+         tx=Close; cid=LocalId;
+     } else if (listen && replyWindow && !s.replyEnd && r.cursor[2]==r.cursor[3]) {
+         // Use one of the peer's advertised intents only after it read our RX_DONE.
+@@ -257,6 +310,14 @@
+             blockedIntent=!packet.validIntents(s);
+             break;
+         case Done: case DoneReuse:
++            if(id==s.remoteId && pd.deleteEnd && !pd.deleteDone && packet.param==s.retiredIds[pd.deleteSlot]) {
++                if(tail<pd.deleteEnd) return Result::Waiting;
++                pdDone=Transfer::Withdraw;break;
++            }
++            if(id==s.remoteId && pd.flight!=Transfer::None && packet.param==s.retiredIds[pd.slot]) {
++                if(tail<pd.end) return Result::Waiting;
++                pdDone=pd.flight;break;
++            }
+             finishQuery=pendingDone && s.replyDone==DoneReuse;
+             if (!s.replyEnd || (s.replyDone && !finishQuery) || id!=s.remoteId || packet.param!=s.peerIntent || s.remoteClose) {
+                 s.blockedCmd=uint16_t(packet.cmd()); return Result::Blocked;
+@@ -314,7 +375,7 @@
+     } else if (!s.openEnd && !s.remoteClose) {
+         tx=Open; cid=LocalId;
+     } else return Result::Waiting;
+-    const uint32_t txBytes=tx==Data ? (sendQuery ? 16u+((requestBytes+7u)&~7u) : 72u) : (tx==Open || tx==Intent) ? 16 : (tx ? 8 : 0);
++    const uint32_t txBytes=tx==Data ? (sendPd ? 16u+((pdBytes+7u)&~7u) : sendQuery ? 16u+((requestBytes+7u)&~7u) : 72u) : (tx==Open || tx==Intent) ? 16 : (tx ? 8 : 0);
+     const bool retire=consume && packet.cmd()==Intent;
+     const bool merge=retire && s.count && !s.log[s.count-1].tx && s.log[s.count-1].cmd==Intent;
+     const unsigned limit=s.postReplySelected && query.responseIntent ? MaxRecords :
+@@ -369,6 +430,7 @@
+         if (retire) {
+             for (unsigned i=0;i<packet.param;i++) {
+                 const uint32_t capacity=packet.body[2*i], intent=packet.body[2*i+1];
++                if(pd.enabled) pd.capacity[s.retiredCount]=capacity;
+                 s.retiredIds[s.retiredCount++]=intent;
+                 if (s.localNode!=ThorQrtrProbe::Broadcast && !s.replyEnd && capacity>=ThorQrtrProbe::HelloBytes &&
+                     (!s.peerCapacity || capacity<s.peerCapacity)) {
+@@ -384,7 +446,7 @@
+             s.log[s.count++]={false,uint16_t(packet.cmd()),packet.cid(),s.txHead,s.rxTail,defer?s.heldCount:0};
+             auto &event=s.log[s.count-1];
+             if (packet.cmd()==IntentReq || packet.cmd()==Done || packet.cmd()==DoneReuse) event.value=packet.param;
+-            event.qmi=finishQuery;
++            event.qmi=finishQuery;event.locator=pdDone;
+             event.followup=next && ((packet.cmd()==IntentReq && tx==Intent) ||
+                                     packet.cmd()==Data || packet.cmd()==DataCont);
+             if (event.followup && serviceSlot) {
+@@ -404,6 +466,13 @@
+                     if (serviceSlot) {
+                         ThorSsctlFields::match(query,receiver,localIntent,s.localNode);
+                         ThorUimStatus::match(uim,receiver,localIntent,s.localNode);
++                        if(pd.published && !pd.deleteEnd && __builtin_popcount(pd.requestMask)<LocatorSlots) {
++                            ThorPdLocator::Wire decoded{};
++                            if(ThorPdLocator::respond(receiver,s.localNode,one.word(8),decoded)) {
++                                pd.requestMask |= 1u<<localIntent;
++                                if(!pd.pending) {pd.pending=localIntent;pd.reply=decoded;}
++                            }
++                        }
+                     }
+                     if (uim.enabled && !uim.announced && ThorUimStatus::endpoint(receiver,s.localNode,one.word(8))) {
+                         uim.announced=localIntent;
+@@ -415,7 +484,11 @@
+         }
+         if (!defer) switch (packet.cmd()) {
+         case Done: case DoneReuse:
+-            if (pendingUimDone) uim.done=packet.cmd();
++            if(pdDone==Transfer::Withdraw) pd.deleteDone=packet.cmd();
++            else if(pdDone!=Transfer::None) {
++                if(packet.cmd()==Done) pd.capacity[pd.slot]=0;
++                pd.acknowledged=packet.cmd();pd.flight=Transfer::None;
++            } else if (pendingUimDone) uim.done=packet.cmd();
+             else if (finishQuery) query.done=packet.cmd();
+             else s.replyDone=packet.cmd();
+             break;
+@@ -432,13 +505,20 @@
+         if (tx==Open) param=7;
+         if (tx==Intent || (tx==IntentReqAck && receiver.grantPending)) param=1;
+         if (tx==Done) param=localIntent;
+-        if (tx==Data) param=s.peerIntent;
++        if (tx==Data) param=sendPd ? s.retiredIds[pdSlot] : s.peerIntent;
+         p.write(at+4,param);
+         if (tx==Intent) {
+             p.write(at+8,packet.param);
+             p.write(at+12,localIntent);
+         }
+-        if (sendQuery) {
++        if(sendPd) {
++            if(pdTx==Transfer::Respond) pd.reply.write(p,at);
++            else {
++                ThorPdLocator::Wire control{};
++                control.announce(s.localNode,one.word(8),pdTx==Transfer::Publish);
++                control.write(p,at);
++            }
++        } else if (sendQuery) {
+             if (canUim) ThorUimStatus::request(p,at,s.localNode,uim);
+             else if (query.pdState)
+                 ThorPdrState::writeRequest(p,at,s.localNode,server->word(44),server->word(48));
+@@ -469,7 +549,22 @@
+         if (tx==Done) event.value=param;
+         if (tx==Data) {
+             event.value=param;
+-            if (sendQuery) {
++            if(sendPd) {
++                event.locator=pdTx;event.intentCount=pdBytes;
++                if(pdTx==Transfer::Withdraw) pd.deleteEnd=s.txHead;
++                else {
++                    pd.flight=pdTx;pd.slot=pdSlot;pd.end=s.txHead;
++                    if(pdTx==Transfer::Publish) {pd.published=true;pd.deleteSlot=deleteSlot;}
++                    else {
++                        pd.answeredMask |= 1u<<pd.pending;pd.pending=0;++pd.responses;
++                        const unsigned remaining=pd.requestMask & ~pd.answeredMask;
++                        if(remaining) {
++                            pd.pending=unsigned(__builtin_ctz(remaining));
++                            ThorPdLocator::respond(s.services[pd.pending-3],s.localNode,one.word(8),pd.reply);
++                        }
++                    }
++                }
++            } else if (sendQuery) {
+                 event.qmi=true;event.intentCount=requestBytes;
+                 if (canUim) uim.end=s.txHead;
+                 else {
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -58,13 +58,18 @@
+         channel.fields.enabled|=channel.fields.pdState;
+         channel.postReplySelected=channel.fields.enabled;
+         channel.uim.enabled=channel.fields.pdState;
+-        uint64_t directoryStart=0;
++        channel.locator.enabled=channel.fields.pdState;
++        uint64_t directoryStart=0, withdrawDeadline=0;
+         bool postReplyWindow=false;
+         clock_interval_to_deadline(channel.fields.enabled ? 600 : 150,NSEC_PER_MSEC,&receiveDeadline);
+         clock_interval_to_deadline(channel.fields.enabled ? 750 : 250,NSEC_PER_MSEC,&port.deadline);
+         channelResult=Result::Timeout;
+         for (unsigned polls=0; polls<(directoryStart ? 2800u : postReplyWindow ? 1024u : channel.fields.enabled ? 512u : 128u) && port.inTime(); ++polls) {
+             if (channel.one.selected && mach_absolute_time()>=receiveDeadline) channel.one.stop=true;
++            if(channel.locator.deleteEnd && !channel.locator.deleteDone) {
++                if(!withdrawDeadline) clock_interval_to_deadline(30,NSEC_PER_MSEC,&withdrawDeadline);
++                channel.locator.forceClose=mach_absolute_time()>=withdrawDeadline;
++            }
+             const auto result=step(channel,session,port);
+             if (result!=Result::Waiting) {channelResult=result;break;}
+             if (channel.postReplySelected && !postReplyWindow && channel.fields.responseIntent && !channel.one.stop) {
+@@ -107,6 +112,12 @@
+                 IOLog("THOR IPCRTR V222: frame=%u op=%s cmd=%u cid=%u value=%u chunk=%u left=%u tx_head=%u rx_tail=%u\n",
+                       i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.value,event.intentCount,event.intentPackets,
+                       event.txHead,event.rxTail);
++                continue;
++            }
++            if(event.locator!=ThorPdLocator::Transfer::None) {
++                IOLog("THOR LOCATOR: frame=%u op=%s cmd=%u cid=%u action=%u credit=%u bytes=%u tx_head=%u rx_tail=%u\n",
++                      i+1,event.tx?"tx":"rx",event.cmd,event.cid,unsigned(event.locator),
++                      event.value,event.intentCount,event.txHead,event.rxTail);
+                 continue;
+             }
+             if (event.serviceIntent) {
+@@ -221,6 +232,23 @@
+                   channel.directoryMs,u.announced,u.peerNode,u.peerPort,u.end,u.done,u.response,
+                   u.result,u.error,unsigned(u.statusValid),u.slots,u.present,u.absent,u.fault);
+         }
++        if(channel.locator.enabled) {
++            const auto &l=channel.locator;
++            for(unsigned i=0;i<ThorMssChannel::ServiceSlots;++i) {
++                const unsigned id=ThorQrtrProbe::FollowupIntent+1+i;
++                if(!(l.requestMask&(1u<<id))) continue;
++                const auto &request=channel.services[i];
++                ThorPdLocator::Wire wire{};
++                if(!ThorPdLocator::respond(request,channel.localNode,channel.one.word(8),wire)) continue;
++                const auto *q=request.bytes+32;
++                IOLog("THOR LOCATOR QUERY: intent=%u node=%u port=%u txn=%u msg=%u total=%u listed=%u error=%u bytes=%u answered=%u\n",
++                      id,request.word(8),request.word(12),unsigned(q[1])+(unsigned(q[2])<<8),
++                      unsigned(q[3])+(unsigned(q[4])<<8),wire.totalDomains,wire.listedDomains,wire.qmiError,
++                      wire.size,unsigned(bool(l.answeredMask&(1u<<id))));
++            }
++            IOLog("THOR LOCATOR: published=%u requests=%#x replies=%u withdrawal_end=%u withdrawal_done=%u\n",
++                  l.published,l.requestMask,l.responses,l.deleteEnd,l.deleteDone);
++        }
+         if (channel.sawBlockedRequest)
+             IOLog("THOR IPCRTR V215: request_head cid=%u size=%u available=%u\n",
+                   channel.blockedRequestCid,channel.blockedRequestSize,channel.blockedRequestAvail);

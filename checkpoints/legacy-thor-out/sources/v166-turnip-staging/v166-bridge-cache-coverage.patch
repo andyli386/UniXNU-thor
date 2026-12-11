@@ -1,0 +1,97 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -567,6 +567,7 @@
+ // range once; no address identity or decision is carried into another phase
+ // or command, and distinct/partially overlapping ranges retain their calls.
+ #include "PongSurfaceHandoff.h"
++#include "HostCacheCoverage.h"
+ using HostRanges=std::vector<std::pair<uint64_t,uint64_t>>;
+ struct SyncFailure {
+  int32_t status=0;
+@@ -596,34 +597,19 @@
+   ranges[merged++]=*it;
+  }
+  ranges.resize(merged);
+- // Several exact kernel replies can together cover the merged surface
+- // range. Keep the whole fallback when any part lacks confirmed coverage.
+- HostRanges confirmed=kernelSynced;
+- std::sort(confirmed.begin(),confirmed.end());
+- size_t count=0;
+- for(const auto &range:confirmed) {
+-  if(!range.first || !range.second || range.second>UINT64_MAX-range.first)continue;
+-  if(count) {
+-   auto &previous=confirmed[count-1];
+-   const uint64_t end=previous.first+previous.second;
+-   if(range.first<=end){previous.second=std::max(end,range.first+range.second)-previous.first;continue;}
+-  }
+-  confirmed[count++]=range;
+- }
+- confirmed.resize(count);
+- for(const auto &range:ranges) {
+-  // Only omit the user VA flush when this exact phase successfully
+-  // maintained retained physical imports covering the entire range.
+-  // NotFound/unsupported, copied backings and uncovered ranges retain the
+-  // conservative path. Kernel physical maintenance includes CPU aliases.
+-  bool covered=false;
+-  for(const auto &synced:confirmed)
+-   if(range.first>=synced.first && range.second<=synced.second &&
+-      range.first-synced.first<=synced.second-range.second){covered=true;break;}
+-  if(covered)continue;
+-  const uint64_t began=nowUs();
+-  sys_dcache_flush(reinterpret_cast<void *>(range.first),range.second);
+-  gSurfaceFlushBytes+=range.second;gTimeSurfaceFlush.add(began);
++ // A complete kernel reply covers that phase's retained physical pages.
++ // Fall back only on the uncovered portions of this same VA range. Kernel
++ // coverage is page-aligned, so splitting never leaves a boundary line out.
++ HostRanges confirmed = kernelSynced;
++ std::sort(confirmed.begin(), confirmed.end());
++ for (const auto &range : ranges) {
++  forEachUnconfirmedHostRange(range.first, range.second, confirmed,
++                              [](uintptr_t base, size_t bytes) {
++   const uint64_t began = nowUs();
++   sys_dcache_flush(reinterpret_cast<void *>(base), bytes);
++   gSurfaceFlushBytes += bytes;
++   gTimeSurfaceFlush.add(began);
++  });
+  }
+ }
+ // Publish only the active command's retained host imports. The kernel
+--- /dev/null
++++ b/HostCacheCoverage.h
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++// The caller supplies kernel-confirmed ranges sorted by address. Keep the
++// coverage local to this cache phase and use it only at the same CPU VA.
++template<class Ranges, class Flush>
++void forEachUnconfirmedHostRange(uintptr_t base, size_t bytes,
++                                 const Ranges &confirmed, Flush flush)
++{
++    constexpr uint64_t abi_page_mask = 4095;
++    if (!base || !bytes || bytes > UINTPTR_MAX - base)
++        return;
++
++    const uintptr_t end = base + bytes;
++    uintptr_t cursor = base;
++    for (const auto &range : confirmed) {
++        if (range.first >= end)
++            break;
++        if (!range.first || !range.second ||
++            ((range.first | range.second) & abi_page_mask) ||
++            range.second > UINTPTR_MAX - range.first)
++            continue;
++
++        const uintptr_t covered_end = range.first + range.second;
++        if (covered_end <= cursor)
++            continue;
++        if (range.first > cursor)
++            flush(cursor, range.first - cursor);
++        if (covered_end >= end)
++            return;
++        cursor = covered_end;
++    }
++    flush(cursor, end - cursor);
++}

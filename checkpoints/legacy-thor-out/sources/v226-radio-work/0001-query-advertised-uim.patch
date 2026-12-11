@@ -1,0 +1,326 @@
+--- a/device/drivers/PongPower/ThorQrtrProbe.h
++++ b/device/drivers/PongPower/ThorQrtrProbe.h
+@@ -8,7 +8,7 @@
+ struct Receiver {
+     bool selected{}, stop{}, grantPending{}, completed{};
+     unsigned size{}, grantEnd{}, used{}, remaining{}, fragments{};
+-    uint8_t bytes[160]{}; // SSCTL response allowance; control-only grants remain capped at 64.
++    uint8_t bytes[504]{}; // Larger grants are confined to a pending UIM transaction.
+     uint32_t word(unsigned off) const {
+         return uint32_t(bytes[off]) | (uint32_t(bytes[off+1])<<8) |
+                (uint32_t(bytes[off+2])<<16) | (uint32_t(bytes[off+3])<<24);
+--- /dev/null
++++ b/device/drivers/PongPower/ThorUimStatus.h
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "ThorSsctlFields.h"
++
++namespace ThorUimStatus {
++constexpr unsigned Service=11, Version=1, Transaction=3, Message=0x2f, LocalPort=0x4001;
++constexpr unsigned RequestBytes=40, Capacity=504;
++struct Query {
++    bool enabled{}, statusValid{};
++    unsigned announced{}, peerNode{}, peerPort{}, end{}, done{}, response{};
++    unsigned result{}, error{}, slots{}, present{}, absent{}, fault{};
++};
++inline bool rootUp(const ThorSsctlFields::Query &q) {
++    return q.pdState && q.stateValid && q.responseIntent && !q.result && q.state==0x1fffffffu;
++}
++inline bool endpoint(const ThorQrtrProbe::Receiver &r,uint32_t local,uint32_t peer) {
++    return r.peerServer(local,peer) && r.word(36)==Service && (r.word(40)&255u)==Version;
++}
++template<class Port> void request(Port &p,uint32_t at,uint32_t local,const Query &q) {
++    const uint32_t payload[]={RequestBytes,0,1,1,local,LocalPort,0,7,q.peerNode,q.peerPort,
++                              (Message<<24)|(Transaction<<8),0};
++    for(unsigned i=0;i<sizeof(payload)/sizeof(*payload);++i)p.write(at+8+4*i,payload[i]);
++}
++// Standard UIM card-status TLV. Walk every nested application including its
++// length-prefixed AID. Retain only counts of physical card states.
++inline bool cards(const uint8_t *p,unsigned bytes,Query &q) {
++    if(bytes<9)return false;
++    const unsigned count=p[8];
++    unsigned at=9,present=0,absent=0,fault=0;
++    for(unsigned i=0;i<count;++i) {
++        if(bytes-at<6)return false;
++        switch(p[at]) {
++        case 0:++absent;break;
++        case 1:++present;break;
++        case 2:++fault;break;
++        default:return false;
++        }
++        const unsigned apps=p[at+5];
++        at+=6;
++        for(unsigned j=0;j<apps;++j) {
++            if(bytes-at<14)return false;
++            const unsigned aid=p[at+6];
++            if(aid>bytes-at-14)return false;
++            at+=14+aid;
++        }
++    }
++    if(at!=bytes)return false;
++    q.statusValid=true;q.slots=count;q.present=present;q.absent=absent;q.fault=fault;
++    return true;
++}
++inline bool match(Query &q,const ThorQrtrProbe::Receiver &r,unsigned id,uint32_t local) {
++    if(!q.end || q.response || !r.completed || r.used<48 || r.used>Capacity ||
++       r.word(0)!=1 || r.word(4)!=1 || r.word(8)!=q.peerNode || r.word(12)!=q.peerPort ||
++       r.word(16) || r.word(24)!=local || r.word(28)!=LocalPort)return false;
++    const auto body=r.word(20);
++    if(body<14 || body>Capacity-32 || r.used!=32+((body+3)&~3u))return false;
++    const auto *data=r.bytes+32;
++    using ThorSsctlFields::le16;
++    if(data[0]!=2 || le16(data+1)!=Transaction || le16(data+3)!=Message || le16(data+5)!=body-7)return false;
++    Query parsed=q;
++    bool haveResult=false;
++    for(unsigned at=7;at<body;) {
++        if(body-at<3)return false;
++        const unsigned type=data[at],len=le16(data+at+1);
++        at+=3;
++        if(len>body-at)return false;
++        if(type==2) {
++            if(haveResult || len!=4)return false;
++            parsed.result=le16(data+at);parsed.error=le16(data+at+2);
++            if(parsed.result>1 || (parsed.result==0)!=(parsed.error==0))return false;
++            haveResult=true;
++        } else if(type==0x10 && (parsed.statusValid || !cards(data+at,len,parsed)))return false;
++        at+=len;
++    }
++    if(!haveResult || (parsed.result && parsed.statusValid))return false;
++    parsed.response=id;q=parsed;return true;
++}
++}
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -2,7 +2,7 @@
+ #pragma once
+ #include "ThorMssVersion.h"
+ #include "ThorQrtrProbe.h"
+-#include "ThorSsctlFields.h"
++#include "ThorUimStatus.h"
+ 
+ namespace ThorMssChannel {
+ enum Command : uint16_t { Open=2, Close=3, OpenAck=4, Intent=5, IntentReq=7, IntentReqAck=8, Done=6, Data=9, CloseAck=11, DataCont=12, DoneReuse=14 };
+@@ -11,11 +11,11 @@
+ constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8, MaxRefusals=4;
+ // Up to three further, peer-initiated announcements within the original receive deadline.
+ constexpr unsigned MaxServicePackets=3, PostReplyPackets=8;
+-constexpr unsigned ServiceSlots=MaxServicePackets+PostReplyPackets;
++constexpr unsigned ServiceSlots=MaxServicePackets+PostReplyPackets+1; // Last status reply can follow the last permitted advertisement.
+ constexpr unsigned BaseRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+10+2*ThorQrtrProbe::MaxFragments;
+ constexpr unsigned ServiceRecords=BaseRecords+MaxServicePackets*(4+ThorQrtrProbe::MaxFragments);
+ constexpr unsigned QueryRecords=ServiceRecords+2; // One QMI request and one peer completion.
+-constexpr unsigned MaxRecords=QueryRecords+PostReplyPackets*(4+ThorQrtrProbe::MaxFragments);
++constexpr unsigned MaxRecords=QueryRecords+2+(PostReplyPackets+1)*(4+ThorQrtrProbe::MaxFragments);
+ struct DeferredOpen {
+     uint16_t cid{}, priority{};
+     unsigned length{};
+@@ -35,6 +35,8 @@
+     uint32_t grantTail[ServiceSlots]{};
+     bool serviceWindow{}, postReplySelected{};
+     ThorSsctlFields::Query fields{};
++    ThorUimStatus::Query uim{};
++    unsigned directoryMs{};
+     uint32_t localNode{ThorQrtrProbe::Broadcast};
+     uint32_t peerIntent{}, peerCapacity{}, creditFrame{}, replyEnd{};
+     unsigned replyDone{};
+@@ -100,6 +102,12 @@
+     unsigned cmd() const { return word & 0xffff; }
+     uint16_t cid() const { return uint16_t(word>>16); }
+ };
++inline unsigned receiveLimit(const Session &s) {
++    if (s.uim.end && !s.uim.response) return ThorUimStatus::Capacity;
++    return s.fields.end && !s.fields.responseIntent ? ThorSsctlFields::ResponseCapacity : ThorQrtrProbe::Capacity;
++}
++static_assert(ThorUimStatus::Capacity+8<=sizeof(Packet::body),"fragment staging");
++static_assert(ThorUimStatus::Capacity<=sizeof(ThorQrtrProbe::Receiver::bytes),"receive staging");
+ template<class Port> Packet peek(Port &p,const QcomMssGlinkSample &r,const Session &s) {
+     Packet packet{};
+     const uint32_t avail=r.cursor[3]-r.cursor[2];
+@@ -117,7 +125,7 @@
+         if (avail<16) { packet.length=0; return packet; }
+         const uint32_t n=p.read(at+8);
+         // For an impossible length read only the header, and reject it in step.
+-        payload=8+(n<=(s.fields.end && !s.fields.responseIntent ? ThorSsctlFields::ResponseCapacity : ThorQrtrProbe::Capacity) ? ((n+7u)&~7u) : 0);
++        payload=8+(n<=receiveLimit(s) ? ((n+7u)&~7u) : 0);
+     }
+     if (avail<8+payload) { packet.length=0; return packet; }
+     packet.length+=payload;
+@@ -169,12 +177,12 @@
+     // receive slot. Every slot owns a distinct, non-reusable local intent.
+     if (next && s.serviceWindow) {
+         const unsigned response=s.postReplySelected ? s.fields.responseIntent : 0;
+-        const unsigned last=response ? response+PostReplyPackets :
++        const unsigned last=response ? response+PostReplyPackets+unsigned(s.uim.enabled) :
+                             ThorQrtrProbe::FollowupIntent+MaxServicePackets;
+         // A verified QMI data response is a valid predecessor for the next
+         // control buffer. Unrelated data still terminates this directory pass.
+         for (auto &slot : s.services) {
+-            if (localIntent>=last || (localIntent!=response && !current->peerServer(s.localNode,one.word(8)))) break;
++            if (localIntent>=last || (localIntent!=response && localIntent!=s.uim.response && !current->peerServer(s.localNode,one.word(8)))) break;
+             current=&slot;
+             ++localIntent;
+         }
+@@ -184,24 +192,30 @@
+     const auto *server=localIntent==3 ? &s.followup :
+                        localIntent>3 ? &s.services[localIntent-4] : nullptr;
+     auto &query=s.fields;
+-    const bool pendingDone=query.end && !query.done;
+-    const auto requestBytes=query.pdState ? ThorPdrState::PacketBytes : ThorSsctlFields::PacketBytes;
++    auto &uim=s.uim;
++    const bool pendingUimDone=uim.end && !uim.done;
++    const bool pendingDone=(query.end && !query.done) || pendingUimDone;
++    const auto primaryBytes=query.pdState ? ThorPdrState::PacketBytes : ThorSsctlFields::PacketBytes;
+     const bool matchingServer=server && (query.pdState ?
+         server->peerServer(s.localNode,one.word(8)) && server->word(36)==ThorPdrState::Service &&
+             server->word(40)==ThorPdrState::Instance :
+         ThorSsctlFields::endpoint(*server,s.localNode,one.word(8)));
+     const bool canQuery=query.enabled && !query.end && server && !receiver.size &&
+-                        s.replyDone==DoneReuse && s.peerCapacity>=requestBytes && matchingServer;
++                        s.replyDone==DoneReuse && s.peerCapacity>=primaryBytes && matchingServer;
++    const bool canUim=uim.enabled && uim.announced && !uim.end && !receiver.size &&
++                      ThorUimStatus::rootUp(query) && query.done==DoneReuse &&
++                      s.peerCapacity>=ThorUimStatus::RequestBytes;
++    const unsigned requestBytes=canUim ? ThorUimStatus::RequestBytes : primaryBytes;
+     const bool listen=one.selected && !one.stop && (!receiver.completed || replyWindow || pendingDone) &&
+                       !s.closeEnd && !s.remoteClose;
+     bool sendQuery=false, finishQuery=false;
+     // A peer can pipeline its next service allocation behind the SSCTL record.
+     // Retain that request in the FIFO and service it on the next step.
+     bool pendingRequest=false;
+-    if (listen && canQuery && r.cursor[2]!=r.cursor[3]) {
++    if (listen && (canQuery || canUim) && r.cursor[2]!=r.cursor[3]) {
+         packet=peek(p,r,s);
+         pendingRequest=packet.length==8 && packet.cmd()==IntentReq && packet.cid()==s.remoteId &&
+-                       packet.param>0 && packet.param<=ThorSsctlFields::ResponseCapacity;
++                       packet.param>0 && packet.param<=(canUim ? ThorQrtrProbe::Capacity : ThorSsctlFields::ResponseCapacity);
+         if (pendingRequest && tail<s.txHead) return Result::Waiting;
+     }
+     if (receiver.grantPending) {
+@@ -212,7 +226,7 @@
+         // Use one of the peer's advertised intents only after it read our RX_DONE.
+         if (tail!=s.txHead) return Result::Waiting;
+         tx=Data; cid=LocalId;
+-    } else if (listen && canQuery && (r.cursor[2]==r.cursor[3] || pendingRequest) && tail==s.txHead) {
++    } else if (listen && (canQuery || canUim) && (r.cursor[2]==r.cursor[3] || pendingRequest) && tail==s.txHead) {
+         sendQuery=true;tx=Data;cid=LocalId;
+     } else if (r.cursor[2]!=r.cursor[3]) {
+         packet=peek(p,r,s);
+@@ -247,7 +261,7 @@
+             if (!s.replyEnd || (s.replyDone && !finishQuery) || id!=s.remoteId || packet.param!=s.peerIntent || s.remoteClose) {
+                 s.blockedCmd=uint16_t(packet.cmd()); return Result::Blocked;
+             }
+-            if (tail<(finishQuery?query.end:s.replyEnd)) return Result::Waiting;
++            if (tail<(pendingUimDone ? uim.end : finishQuery ? query.end : s.replyEnd)) return Result::Waiting;
+             break;
+         case Data: case DataCont:
+             if (!one.selected || !receiver.grantEnd || receiver.completed || s.remoteClose || id!=s.remoteId ||
+@@ -259,7 +273,7 @@
+             break;
+         case IntentReq:
+             if (listen && s.established && id==s.remoteId && packet.param && !receiver.size &&
+-                packet.param<=(query.end && !query.responseIntent ? ThorSsctlFields::ResponseCapacity : ThorQrtrProbe::Capacity)) {
++                packet.param<=receiveLimit(s)) {
+                 // The previous packet was returned without reuse. Observe peer
+                 // consumption of our RX_DONE before publishing another buffer.
+                 if (serviceSlot && tail<s.txHead) return Result::Waiting;
+@@ -386,13 +400,23 @@
+                 receiver.remaining=event.intentPackets;
+                 ++receiver.fragments;
+                 receiver.completed=!receiver.remaining;
+-                if (serviceSlot && receiver.completed)
+-                    ThorSsctlFields::match(query,receiver,localIntent,s.localNode);
++                if (receiver.completed) {
++                    if (serviceSlot) {
++                        ThorSsctlFields::match(query,receiver,localIntent,s.localNode);
++                        ThorUimStatus::match(uim,receiver,localIntent,s.localNode);
++                    }
++                    if (uim.enabled && !uim.announced && ThorUimStatus::endpoint(receiver,s.localNode,one.word(8))) {
++                        uim.announced=localIntent;
++                        uim.peerNode=receiver.word(44);
++                        uim.peerPort=receiver.word(48);
++                    }
++                }
+             }
+         }
+         if (!defer) switch (packet.cmd()) {
+         case Done: case DoneReuse:
+-            if (finishQuery) query.done=packet.cmd();
++            if (pendingUimDone) uim.done=packet.cmd();
++            else if (finishQuery) query.done=packet.cmd();
+             else s.replyDone=packet.cmd();
+             break;
+         case Open:s.remoteId=packet.cid();break;
+@@ -415,7 +439,8 @@
+             p.write(at+12,localIntent);
+         }
+         if (sendQuery) {
+-            if (query.pdState)
++            if (canUim) ThorUimStatus::request(p,at,s.localNode,uim);
++            else if (query.pdState)
+                 ThorPdrState::writeRequest(p,at,s.localNode,server->word(44),server->word(48));
+             else ThorSsctlFields::writeRequest(p,at,s.localNode,server->word(44),server->word(48));
+         } else if (tx==Data) {
+@@ -446,8 +471,11 @@
+             event.value=param;
+             if (sendQuery) {
+                 event.qmi=true;event.intentCount=requestBytes;
+-                query.sourceIntent=localIntent-1;query.peerNode=server->word(44);
+-                query.peerPort=server->word(48);query.sendTail=tail;query.end=s.txHead;
++                if (canUim) uim.end=s.txHead;
++                else {
++                    query.sourceIntent=localIntent-1;query.peerNode=server->word(44);
++                    query.peerPort=server->word(48);query.sendTail=tail;query.end=s.txHead;
++                }
+             } else {event.intentCount=ThorQrtrProbe::HelloBytes;s.replyEnd=s.txHead;}
+         }
+         switch(tx) {
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -57,20 +57,30 @@
+         channel.fields.pdState=channel.serviceWindow && pasGlinkFlag("thor-qrtr-pd-state");
+         channel.fields.enabled|=channel.fields.pdState;
+         channel.postReplySelected=channel.fields.enabled;
++        channel.uim.enabled=channel.fields.pdState;
++        uint64_t directoryStart=0;
+         bool postReplyWindow=false;
+         clock_interval_to_deadline(channel.fields.enabled ? 600 : 150,NSEC_PER_MSEC,&receiveDeadline);
+         clock_interval_to_deadline(channel.fields.enabled ? 750 : 250,NSEC_PER_MSEC,&port.deadline);
+         channelResult=Result::Timeout;
+-        for (unsigned polls=0; polls<(postReplyWindow ? 1024u : channel.fields.enabled ? 512u : 128u) && port.inTime(); ++polls) {
++        for (unsigned polls=0; polls<(directoryStart ? 2800u : postReplyWindow ? 1024u : channel.fields.enabled ? 512u : 128u) && port.inTime(); ++polls) {
+             if (channel.one.selected && mach_absolute_time()>=receiveDeadline) channel.one.stop=true;
+             const auto result=step(channel,session,port);
+             if (result!=Result::Waiting) {channelResult=result;break;}
+             if (channel.postReplySelected && !postReplyWindow && channel.fields.responseIntent && !channel.one.stop) {
+                 postReplyWindow=true;
+-                clock_interval_to_deadline(1200,NSEC_PER_MSEC,&receiveDeadline);
+-                clock_interval_to_deadline(1350,NSEC_PER_MSEC,&port.deadline);
++                const bool waitForUim=channel.uim.enabled && ThorUimStatus::rootUp(channel.fields);
++                if (waitForUim) directoryStart=mach_absolute_time();
++                const unsigned ms=waitForUim ? 5000u : 1200u;
++                clock_interval_to_deadline(ms,NSEC_PER_MSEC,&receiveDeadline);
++                clock_interval_to_deadline(ms+150,NSEC_PER_MSEC,&port.deadline);
+             }
+             IOSleep(2);
++        }
++        if (directoryStart) {
++            uint64_t elapsed=0;
++            absolutetime_to_nanoseconds(mach_absolute_time()-directoryStart,&elapsed);
++            channel.directoryMs=unsigned(elapsed/NSEC_PER_MSEC);
+         }
+     }
+     void reportChannel() const {
+@@ -205,6 +215,12 @@
+             }
+             IOLog("THOR QRTR V223: response=%u grants=%u announcements=%u\n",response,grants,announcements);
+         }
++        if (channel.uim.enabled) {
++            const auto &u=channel.uim;
++            IOLog("THOR UIM V226: directory_ms=%u announced=%u node=%u port=%u tx_end=%u done=%u response=%u result=%u error=%u status=%u slots=%u present=%u absent=%u fault=%u\n",
++                  channel.directoryMs,u.announced,u.peerNode,u.peerPort,u.end,u.done,u.response,
++                  u.result,u.error,unsigned(u.statusValid),u.slots,u.present,u.absent,u.fault);
++        }
+         if (channel.sawBlockedRequest)
+             IOLog("THOR IPCRTR V215: request_head cid=%u size=%u available=%u\n",
+                   channel.blockedRequestCid,channel.blockedRequestSize,channel.blockedRequestAvail);

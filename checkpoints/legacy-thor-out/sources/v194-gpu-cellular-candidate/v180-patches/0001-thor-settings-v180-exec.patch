@@ -1,0 +1,81 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6404,21 +6404,21 @@
+ }
+ #endif
+ 
+-#ifdef THOR_ABOUT_V179_STAGE_PATH
+-static unsigned thor_about_v179_ready;
++#ifdef THOR_SETTINGS_V180_STAGE_PATH
++static unsigned thor_settings_v180_ready;
+ 
+ static void
+-thor_stage_about_v179(proc_t p)
+-{
+-	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_ABOUT_V179_STAGE_PATH,
+-	    thor_about_v179_payload, sizeof(thor_about_v179_payload), false);
++thor_stage_settings_v180(proc_t p)
++{
++	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_SETTINGS_V180_STAGE_PATH,
++	    thor_settings_v180_payload, sizeof(thor_settings_v180_payload), false);
+ 	if (error) {
+-		printf("THOR ABOUT V179: stage failed error=%d\n", error);
++		printf("THOR SETTINGS V180: stage failed error=%d\n", error);
+ 		return;
+ 	}
+-	__atomic_store_n(&thor_about_v179_ready, 1, __ATOMIC_RELEASE);
+-	printf("THOR ABOUT V179: staged %s bytes=%zu\n", THOR_ABOUT_V179_STAGE_PATH,
+-	    sizeof(thor_about_v179_payload));
++	__atomic_store_n(&thor_settings_v180_ready, 1, __ATOMIC_RELEASE);
++	printf("THOR SETTINGS V180: staged %s bytes=%zu\n", THOR_SETTINGS_V180_STAGE_PATH,
++	    sizeof(thor_settings_v180_payload));
+ }
+ #endif
+ 
+@@ -6575,23 +6575,23 @@
+ 		}
+ 	}
+ #endif
+-#ifdef THOR_ABOUT_V179_STAGE_PATH
+-	static const char about_process[] = "Preferences";
+-	static const char about_library[] = THOR_ABOUT_V179_STAGE_PATH;
+-	const size_t about_env_size = used + 1 + sizeof(about_library);
+-	if (any && about_env_size <= size &&
+-	    imgp->ip_argspace >= about_env_size + 2 * sizeof(uint64_t) &&
+-	    imgp->ip_strspace >= about_env_size + 2 * sizeof(uint64_t) &&
+-	    __atomic_load_n(&thor_about_v179_ready, __ATOMIC_ACQUIRE) &&
+-	    imgp->ip_ndp->ni_cnd.cn_namelen == sizeof(about_process) - 1 &&
+-	    !memcmp(name, about_process, sizeof(about_process) - 1)) {
++#ifdef THOR_SETTINGS_V180_STAGE_PATH
++	static const char settings_process[] = "Preferences";
++	static const char settings_library[] = THOR_SETTINGS_V180_STAGE_PATH;
++	const size_t settings_env_size = used + 1 + sizeof(settings_library);
++	if (any && settings_env_size <= size &&
++	    imgp->ip_argspace >= settings_env_size + 2 * sizeof(uint64_t) &&
++	    imgp->ip_strspace >= settings_env_size + 2 * sizeof(uint64_t) &&
++	    __atomic_load_n(&thor_settings_v180_ready, __ATOMIC_ACQUIRE) &&
++	    imgp->ip_ndp->ni_cnd.cn_namelen == sizeof(settings_process) - 1 &&
++	    !memcmp(name, settings_process, sizeof(settings_process) - 1)) {
+ 		char path[128];
+ 		int path_length = sizeof(path);
+ 		if (imgp->ip_vp && vn_getpath(imgp->ip_vp, path, &path_length) == 0 &&
+ 		    !strcmp(path, "/Applications/Preferences.app/Preferences")) {
+ 			env[used++] = ':';
+-			memcpy(env + used, about_library, sizeof(about_library));
+-			printf("THOR ABOUT V179: Preferences diagnostic armed\n");
++			memcpy(env + used, settings_library, sizeof(settings_library));
++			printf("THOR SETTINGS V180: Preferences diagnostic armed\n");
+ 		}
+ 	}
+ #endif
+@@ -8578,8 +8578,8 @@
+ 	    PE_parse_boot_argn("pong_stage_ui_v77", &stage_ui_runtime, sizeof(stage_ui_runtime)) &&
+ 	    stage_ui_runtime == 1) {
+ 		thor_stage_ui_runtime(p, installer_ready);
+-#ifdef THOR_ABOUT_V179_STAGE_PATH
+-		thor_stage_about_v179(p);
++#ifdef THOR_SETTINGS_V180_STAGE_PATH
++		thor_stage_settings_v180(p);
+ #endif
+ #ifdef THOR_CONSOLE_V172_STAGE_PATH
+ 		thor_stage_console_v172(p);

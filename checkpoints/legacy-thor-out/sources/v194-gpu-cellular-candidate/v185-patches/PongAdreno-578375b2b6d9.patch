@@ -1,0 +1,84 @@
+diff --git a/submit/NativeAdrenoSubmit.cpp b/submit/NativeAdrenoSubmit.cpp
+index c64f88d..4f3bdaf 100644
+--- a/submit/NativeAdrenoSubmit.cpp
++++ b/submit/NativeAdrenoSubmit.cpp
+@@ -16,7 +16,7 @@ extern "C" void thor_switcher_gpu_fence_record(uint32_t, uint32_t, const uint64_
+ #endif
+ extern "C" volatile uint64_t native_adreno_explicit_sync_stats[3];
+ extern "C" volatile uint64_t native_adreno_cache_batches[3];
+-extern "C" volatile uint64_t native_adreno_host_batch_stats[4];
++extern "C" volatile uint64_t native_adreno_host_batch_stats[5];
+ extern "C" volatile uint64_t native_adreno_vm_phase_us[2][8],native_adreno_cache_stats[5],native_adreno_reassert_ticks;
+ 
+ /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
+@@ -442,9 +442,10 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
+         IOLog("PONG GPU SWEEP V167: fence_reads=%llu active_slots=%llu\n",
+             static_cast<unsigned long long>(retire_sweep_reads_),
+             static_cast<unsigned long long>(retire_sweep_slots_));
+-        IOLog("[gpu host batches] calls=%llu ranges=%llu entries=%llu total_us=%llu\n",
++        IOLog("[gpu host batches] calls=%llu ranges=%llu entries=%llu total_us=%llu scan_slots=%llu\n",
+             (unsigned long long)native_adreno_host_batch_stats[0],(unsigned long long)native_adreno_host_batch_stats[1],
+-            (unsigned long long)native_adreno_host_batch_stats[2],(unsigned long long)native_adreno_host_batch_stats[3]);
++            (unsigned long long)native_adreno_host_batch_stats[2],(unsigned long long)native_adreno_host_batch_stats[3],
++            (unsigned long long)native_adreno_host_batch_stats[4]);
+         for(unsigned row=0;row<2;++row)
+             IOLog("[vm %s] n=%llu observe_us=%llu handoff_us=%llu tables_us=%llu bookkeeping_us=%llu preflight_us=%llu max_us=%llu\n",row?"unmap":"map",
+                 (unsigned long long)native_adreno_vm_phase_us[row][0],(unsigned long long)native_adreno_vm_phase_us[row][1],
+diff --git a/submit/NativeAdrenoUserClient.cpp b/submit/NativeAdrenoUserClient.cpp
+index f7d4270..645892f 100644
+--- a/submit/NativeAdrenoUserClient.cpp
++++ b/submit/NativeAdrenoUserClient.cpp
+@@ -19,7 +19,7 @@ extern "C" int proc_selfpid(void);
+ extern "C" void proc_selfname(char *,int);
+ #endif
+ extern "C" {volatile uint64_t native_adreno_explicit_sync_stats[3];}
+-extern "C" {volatile uint64_t native_adreno_host_batch_stats[4];}
++extern "C" {volatile uint64_t native_adreno_host_batch_stats[5];}
+ static unsigned gImportNext;
+ static void noteImportState(uint64_t handle,uint64_t state)
+ {
+@@ -72,13 +72,14 @@ void NativeAdrenoUserClient::clear(Entry &entry)
+ }
+ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
+ {
+-    for(size_t i=free_hint_;i<entry_count_;++i) {
++    for(size_t i=free_hint_;i<NativeAdrenoClientMaxObjects;++i) {
+         const size_t chunk=i/EntryChunk;
+         if(!entries_[chunk]) {
+             entries_[chunk]=IONewData(Entry,EntryChunk);
+             if(!entries_[chunk])return nullptr;
+             memset(entries_[chunk],0,sizeof(Entry)*EntryChunk);
+             for(size_t n=0;n<EntryChunk;++n)entries_[chunk][n].slot=uint32_t(chunk*EntryChunk+n);
++            entry_count_=(chunk+1)*EntryChunk;
+         }
+         Entry *entry=entryAt(i);
+         if(!entry->used) {free_hint_=i;return entry;}
+@@ -109,7 +110,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
+     if(!entries_)return kIOReturnNoMemory;
+     memset(entries_,0,sizeof(Entry *)*EntryChunks);
+     if(!index_.allocate()) {IODeleteData(entries_,Entry *,EntryChunks);entries_=nullptr;return kIOReturnNoMemory;}
+-    entry_count_=NativeAdrenoClientMaxObjects;free_hint_=live_=0;
++    entry_count_=free_hint_=live_=0;
+     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
+     next_handle_=1;open_=true;
+     queues_[0]={0,true};
+@@ -597,6 +598,7 @@ IOReturn NativeAdrenoUserClient::syncHostBatch(const NativeAdrenoAbiSyncHostBatc
+     native_adreno_explicit_sync_stats[2]+=result.elapsed_us;
+     native_adreno_host_batch_stats[0]++;native_adreno_host_batch_stats[1]+=r->count;
+     native_adreno_host_batch_stats[2]+=entries;native_adreno_host_batch_stats[3]+=result.elapsed_us;
++    native_adreno_host_batch_stats[4]+=entry_count_;
+     *reply=result;return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
+diff --git a/submit/NativeAdrenoUserClient.h b/submit/NativeAdrenoUserClient.h
+index cc00f65..c487ee4 100644
+--- a/submit/NativeAdrenoUserClient.h
++++ b/submit/NativeAdrenoUserClient.h
+@@ -48,6 +48,7 @@ class NativeAdrenoUserClient final {
+         return entries_ && index<entry_count_ && entries_[index/EntryChunk] ?
+             &entries_[index/EntryChunk][index%EntryChunk] : nullptr;
+     }
++    // Slots in initialized chunks. Chunks are retained until close().
+     size_t entry_count_=0;
+     NativeAdrenoHandleIndex<NativeAdrenoClientMaxObjects> index_;
+     size_t free_hint_=0,live_=0;

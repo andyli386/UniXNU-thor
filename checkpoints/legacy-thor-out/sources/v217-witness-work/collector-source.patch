@@ -1,0 +1,43 @@
+--- a/edge_main.h
++++ b/edge_main.h
+@@ -17,7 +17,7 @@
+         return 0;
+     }
+     tag=strstr(line,"Pong Touch: edge ");
+-    if (!tag || !swipe_field(tag," event_us=",&at) || !at || at>now || now-at>1000000 ||
++    if (!tag || !swipe_field(tag," event_us=",&at) || !at || at>now ||
+         !swipe_field(tag," type=",&type) || !swipe_field(tag," contact=",&id) || !id ||
+         !swipe_field(tag," finger=",&finger) || finger>=16 ||
+         !swipe_field(tag," x=",&x) || x>65535 || !swipe_field(tag," y=",&y) || y>65535 ||
+@@ -25,7 +25,7 @@
+     struct edge_down *d=&s->finger[finger];
+     if (type==1) {
+         *d=(struct edge_down){0};
+-        if ((bits&8) && y>=61440 && s->foreground.pid && s->foreground.at<=at)
++        if (now-at<=2000000 && (bits&8) && y>=61440 && s->foreground.pid && s->foreground.at<=at)
+             *d=(struct edge_down){at,id,x,y,s->foreground.pid};
+         return 0;
+     }
+@@ -33,7 +33,10 @@
+     struct edge_down down=*d;
+     *d=(struct edge_down){0};
+     int dy=(int)down.y-(int)y, dx=(int)x-(int)down.x;
+-    if (at-down.at>1000000 || dy<1024 || dy<abs(dx)) return 0;
++    /* Console packets may contain both endpoints after one idle poll. Freshness of
++     * the release controls whether sampling is still useful; the paired contact
++     * itself must independently fit the accepted one-second gesture interval. */
++    if (now-at>1000000 || at-down.at>1000000 || dy<1024 || dy<abs(dx)) return 0;
+     struct focus_target origin={.at=at,.pid=down.pid};
+     return focus_word(&origin);
+ }
+--- a/swipe_runtime.h
++++ b/swipe_runtime.h
+@@ -47,7 +47,7 @@
+ }
+ static void swipe_start_record(struct swipe_channel *c) {
+     char line[256];
+-    int n=snprintf(line,sizeof(line),"thor-swipe-v205 role=%s stage=startup raw_us=%llu monotonic_ms=%llu edge_probe=v216\n",
++    int n=snprintf(line,sizeof(line),"thor-swipe-v205 role=%s stage=startup raw_us=%llu monotonic_ms=%llu edge_probe=v217\n",
+         c->role,(unsigned long long)capture_event_us(),(unsigned long long)monotonic_ms());
+     if(n>0 && (size_t)n<sizeof(line)) (void)swipe_image_line(c,line);
+ }

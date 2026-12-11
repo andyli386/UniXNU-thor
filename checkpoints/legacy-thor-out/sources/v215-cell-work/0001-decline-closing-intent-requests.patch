@@ -1,0 +1,150 @@
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -3,10 +3,11 @@
+ #include "ThorMssVersion.h"
+ 
+ namespace ThorMssChannel {
+-enum Command : uint16_t { Open=2, Close=3, OpenAck=4, Intent=5, CloseAck=11 };
++enum Command : uint16_t { Open=2, Close=3, OpenAck=4, Intent=5, IntentReq=7, IntentReqAck=8, CloseAck=11 };
+ enum class Result { Waiting, Closed, EarlyClose, Blocked, Invalid, Epoch, NoVersion, Timeout };
+ constexpr uint16_t LocalId=1; // First and only channel on this cold, exclusively owned edge.
+-constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8;
++constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8, MaxRefusals=4;
++constexpr unsigned MaxRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals;
+ struct DeferredOpen {
+     uint16_t cid{}, priority{};
+     unsigned length{};
+@@ -17,6 +18,7 @@
+     uint16_t cmd, cid;
+     uint32_t txHead, rxTail;
+     unsigned held{}, intentPackets{}, intentCount{};
++    uint32_t value{};
+ };
+ struct Session {
+     uint32_t txHead{}, rxTail{}, prevTxTail{}, prevRxHead{}, openEnd{}, ackEnd{}, closeEnd{};
+@@ -32,7 +34,11 @@
+     bool sawBlockedIntent{};
+     uint16_t blockedIntentCid{};
+     uint32_t blockedIntentCount{}, blockedIntentAvail{};
+-    Record log[8+MaxDeferred+MaxIntentRuns]{};
++    unsigned refusals{};
++    bool sawBlockedRequest{};
++    uint16_t blockedRequestCid{};
++    uint32_t blockedRequestSize{}, blockedRequestAvail{};
++    Record log[MaxRecords]{};
+     unsigned count{};
+ };
+ inline bool begin(Session &s,const ThorMssVersion::Session &v,ThorMssVersion::State result) {
+@@ -104,8 +110,7 @@
+     if (!ThorMssVersion::sameLocal(r,v) || r.present!=7 || r.rx_offset!=v.rx_offset ||
+         r.size[2]!=v.size[2] || r.size[2]!=16384) return false;
+     const uint32_t tt=r.cursor[0], th=r.cursor[1], rt=r.cursor[2], rh=r.cursor[3];
+-    // The VERSION exchange starts at zero, and this trial publishes at most
+-    // four packets. Treat wrap or a cursor from a different epoch as terminal.
++    // The VERSION exchange starts at zero and the trial has a fixed TX budget. Treat wrap or a cursor from a different epoch as terminal.
+     return !((tt|th|rt|rh)&7) && th<r.size[1] && rh<r.size[2] && tt<=th && rt<=rh &&
+            th==s.txHead && rt==s.rxTail && tt>=s.prevTxTail && rh>=s.prevRxHead;
+ }
+@@ -127,7 +132,7 @@
+         return p.live() ? (s.established ? Result::Closed : Result::EarlyClose) : Result::Epoch;
+ 
+     uint16_t tx=0, cid=0;
+-    bool consume=false, defer=false, blockedOpen=false, blockedIntent=false;
++    bool consume=false, defer=false, blockedOpen=false, blockedIntent=false, blockedRequest=false;
+     Packet packet{};
+     // Revoke promptly even if unrelated messages have arrived since the ACK.
+     if (!s.closeEnd && s.openEnd && (s.established || s.remoteClose)) {
+@@ -160,6 +165,16 @@
+             // reach the closing controls. No data is sent or requested.
+             blockedIntent=!packet.validIntents(s);
+             break;
++        case IntentReq:
++            // A closing channel offers no receive buffers. Complete a pending
++            // same-channel allocation request using our own channel ID.
++            if (!s.established || !s.closeEnd || s.remoteClose || s.localCloseAck ||
++                id!=s.remoteId || !packet.param || s.refusals==MaxRefusals) {
++                blockedRequest=true;
++                break;
++            }
++            if (tail<s.closeEnd) return Result::Waiting;
++            tx=IntentReqAck; cid=LocalId; break;
+         case OpenAck:
+             if (id!=LocalId || !s.openEnd || s.localAck) return Result::Invalid;
+             if (tail<s.openEnd) return Result::Waiting;
+@@ -174,7 +189,7 @@
+         default:
+             s.blockedCmd=uint16_t(packet.cmd()); return Result::Blocked;
+         }
+-        consume=!blockedOpen && !blockedIntent;
++        consume=!blockedOpen && !blockedIntent && !blockedRequest;
+     } else if (s.remoteClose && !s.openEnd && tail==s.txHead) {
+         // The peer closed its half before we advertised a local channel.
+         return Result::EarlyClose;
+@@ -184,7 +199,7 @@
+     const uint32_t txBytes=tx==Open ? 16 : (tx ? 8 : 0);
+     const bool retire=consume && packet.cmd()==Intent;
+     const bool merge=retire && s.count && s.log[s.count-1].cmd==Intent;
+-    if (s.count+unsigned(consume && !merge)+unsigned(tx!=0)>8+MaxDeferred+MaxIntentRuns) return Result::Invalid;
++    if (s.count+unsigned(consume && !merge)+unsigned(tx!=0)>MaxRecords) return Result::Invalid;
+     if (tx && (r.size[1]-(s.txHead-tail)<txBytes+16 || s.txHead+txBytes>=r.size[1]))
+         return Result::Waiting;
+     QcomMssGlinkSample check{};
+@@ -192,9 +207,17 @@
+     if (rc==QcomSmemUnstable) return Result::Waiting;
+     if (rc || !geometry(check,v.ring,s)) return Result::Epoch;
+     if (!ThorMssVersion::sameSample(r,check)) return Result::Waiting;
+-    if ((consume || blockedOpen || blockedIntent) && !samePacket(packet,peek(p,check,s))) return Result::Epoch;
++    if ((consume || blockedOpen || blockedIntent || blockedRequest) && !samePacket(packet,peek(p,check,s))) return Result::Epoch;
+     if (!p.live()) return Result::Epoch;
+     if (!p.inTime()) return Result::Timeout;
++    if (blockedRequest) {
++        s.blockedCmd=IntentReq;
++        s.sawBlockedRequest=true;
++        s.blockedRequestCid=packet.cid();
++        s.blockedRequestSize=packet.param;
++        s.blockedRequestAvail=r.cursor[3]-r.cursor[2];
++        return Result::Blocked;
++    }
+     if (blockedIntent) {
+         s.blockedCmd=Intent;
+         s.sawBlockedIntent=true;
+@@ -233,6 +256,7 @@
+             event.intentCount+=packet.param;
+         } else {
+             s.log[s.count++]={false,uint16_t(packet.cmd()),packet.cid(),s.txHead,s.rxTail,defer?s.heldCount:0};
++            if (packet.cmd()==IntentReq) s.log[s.count-1].value=packet.param;
+         }
+         if (!defer) switch (packet.cmd()) {
+         case Open:s.remoteId=packet.cid();break;
+@@ -257,6 +281,7 @@
+         case Open:s.openEnd=s.txHead;break;
+         case OpenAck:s.ackEnd=s.txHead;break;
+         case Close:s.closeEnd=s.txHead;break;
++        case IntentReqAck:++s.refusals;break;
+         }
+         p.kick();
+     }
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -70,6 +70,11 @@
+                       i+1,event.cid,event.intentPackets,event.intentCount,event.txHead,event.rxTail);
+                 continue;
+             }
++            if (event.cmd==ThorMssChannel::IntentReq || event.cmd==ThorMssChannel::IntentReqAck) {
++                IOLog("THOR IPCRTR V215: frame=%u op=%s cmd=%u cid=%u value=%u tx_head=%u rx_tail=%u\n",
++                      i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.value,event.txHead,event.rxTail);
++                continue;
++            }
+             if (event.held) {
+                 const auto &held=channel.deferred[event.held-1];
+                 IOLog("THOR IPCRTR V213: frame=%u op=hold cmd=2 cid=%u len=%u priority=%u name=%s tx_head=%u rx_tail=%u\n",
+@@ -79,6 +84,9 @@
+             IOLog("THOR IPCRTR V212: frame=%u op=%s cmd=%u cid=%u tx_head=%u rx_tail=%u\n",
+                   i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.txHead,event.rxTail);
+         }
++        if (channel.sawBlockedRequest)
++            IOLog("THOR IPCRTR V215: request_head cid=%u size=%u available=%u\n",
++                  channel.blockedRequestCid,channel.blockedRequestSize,channel.blockedRequestAvail);
+         if (channel.sawBlockedIntent)
+             IOLog("THOR IPCRTR V214: intent_head cid=%u count=%u available=%u\n",
+                   channel.blockedIntentCid,channel.blockedIntentCount,channel.blockedIntentAvail);

@@ -1,0 +1,20 @@
+--- a/drivers/PongMetal/PongMetalScanout.h
++++ b/drivers/PongMetal/PongMetalScanout.h
+@@ -90,7 +90,16 @@
+     auto map=(Map)dlsym(iokit,"IOConnectMapMemory64");
+     auto close=(kern_return_t(*)(unsigned))dlsym(iokit,"IOServiceClose");
+     if(!open || !call || !map || !close)return;
+-    unsigned connection=0;auto status=open(service,mach_task_self(),0x4148,&connection);
++    unsigned connection=0;auto status=(kern_return_t)0xe00002d8;
++    // The framebuffer publishes the handoff gate during display start, while
++    // Metal discovery can run first. Retry only the driver's explicit
++    // not-ready result for a bounded interval; all other errors stay fail-open
++    // to the existing CPU display path.
++    for(unsigned attempt=0;attempt<100;attempt++) {
++        status=open(service,mach_task_self(),0x4148,&connection);
++        if(!status || unsigned(status)!=0xe00002d8)break;
++        usleep(10000);
++    }
+     if(status){report("scanout connection unavailable; CPU display remains available",status);return;}
+     PongScanoutModeInfo mode{};size_t size=sizeof(mode);
+     status=call(connection,PongScanoutMode,nullptr,0,&mode,&size);

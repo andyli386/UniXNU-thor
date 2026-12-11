@@ -1,0 +1,105 @@
+--- a/device/drivers/PongPower/ThorPasProbe.h
++++ b/device/drivers/PongPower/ThorPasProbe.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
++#include <stdint.h>
+ 
+ namespace ThorPasProbe {
+ // Successful local characterization of the six resource paths is distinct
+@@ -26,3 +27,32 @@
+     return cleared ? End::Stopped : End::StopBitUnconfirmed;
+ }
+ }
++
++namespace ThorPasProbe {
++enum class StopResult { Confirmed, ReturnedRefusal, Unknown };
++
++// Cape sets free_after_auth_reset, which selects 100 ms x 50 shutdown
++// retries in its downstream remoteproc driver. This probe uses that policy
++// only for the completed shutdown response reproduced on this board.
++template<class Submit, class Delay>
++bool stopOwned(Submit submit, Delay delay)
++{
++    constexpr unsigned retryLimit = 50;
++    for (unsigned attempt = 1; attempt <= 1 + retryLimit; ++attempt) {
++        const auto state = submit(attempt);
++        if (state == StopResult::Confirmed) return true;
++        if (state != StopResult::ReturnedRefusal || attempt == 1 + retryLimit) return false;
++        delay(100);
++    }
++    return false;
++}
++
++inline StopResult classifyShutdown(bool direct, int64_t raw, uint64_t service)
++{
++    if (raw == 0 && service == 0) return StopResult::Confirmed;
++    constexpr int32_t observed = -3145800; // observed PAS SHUTDOWN x0 low 32 = 0xffcfffb8.
++    if (direct && !service && (raw == observed || raw == int64_t(uint32_t(observed))))
++        return StopResult::ReturnedRefusal;
++    return StopResult::Unknown;
++}
++}
+--- a/device/drivers/PongPower/ThorPas4Kernel.inc
++++ b/device/drivers/PongPower/ThorPas4Kernel.inc
+@@ -95,17 +95,27 @@
+     return ok;
+ }
+ 
+-static bool pasCommand(uint32_t cmd, Args args)
++static Result pasCommandResult(uint32_t cmd, Args args, bool &direct)
+ {
+     // Retain the v187 stage marker for release provenance; the V188 suffix is
+     // reserved for the new bounded-wait and admission states below.
+     IOLog("THOR PAS4 V187: state=submit cmd=%u\n",cmd);
+-    const auto r = ThorPas4::transact(args, pasInvoke, pasWait, pasSignal, [] { IOSleep(30); });
++    const auto r = ThorPas4::transact(args, [&](Args current) {
++        direct = current.function == args.function;
++        return pasInvoke(current);
++    }, pasWait, pasSignal, [] { IOSleep(30); });
+     IOLog("THOR PAS4 V187: cmd=%u smc=%lld service=%lld accepted=%u\n",cmd,(long long)r.status,
+           (long long)r.value,unsigned(!r.status && !r.value));
+-    if (r.status < -2000)
++    if (r.status <= -2001 && r.status >= -2006)
+         IOLog("THOR PAS4 V188: state=protocol-stopped ctx=%#llx a6=%#llx\n",
+               (unsigned long long)r.token,(unsigned long long)r.a6);
++    return r;
++}
++
++static bool pasCommand(uint32_t cmd, Args args)
++{
++    bool direct = false;
++    const auto r = pasCommandResult(cmd,args,direct);
+     return !r.status && !r.value;
+ }
+ 
+@@ -237,8 +247,18 @@
+         pasLogMss("probe-stop",host,stop,remote,word);
+     }
+     bool shutdown() {
+-        return pasCommand(QCOM_SCM_PAS_SHUTDOWN,{qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_SHUTDOWN),
+-                         qcom_scm_args(1,QCOM_SCM_VAL,0,0),4,0,0});
++        const Args args{qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_SHUTDOWN),
++                        qcom_scm_args(1,QCOM_SCM_VAL,0,0),4,0,0};
++        return ThorPasProbe::stopOwned([&](unsigned attempt) {
++            bool direct = false;
++            const auto r = pasCommandResult(QCOM_SCM_PAS_SHUTDOWN,args,direct);
++            const auto classification = ThorPasProbe::classifyShutdown(direct,r.status,r.value);
++            IOLog("THOR PAS4 STOP V207: attempt=%u direct=%u x0=%#llx x1=%#llx result=%s\n",
++                  attempt,unsigned(direct),(unsigned long long)r.status,(unsigned long long)r.value,
++                  classification == ThorPasProbe::StopResult::Confirmed ? "confirmed" :
++                  classification == ThorPasProbe::StopResult::ReturnedRefusal ? "returned-refusal" : "unknown");
++            return classification;
++        }, [](unsigned ms) { IOSleep(ms); });
+     }
+     bool loadOff() {
+         constexpr char off[64] = "{class: image, res: load_state, name: modem, val: off}";
+@@ -274,7 +294,7 @@
+     if (ipcc && pasCheckColdMss("probe-pre-auth")) {
+         PasProbeOps ops{smem,mutex,ipcc,offset};
+         auto outcome = ThorPasProbe::run(ops);
+-        IOLog("THOR PAS4 PROBE: final=%s rails=boot-retained carveout=boot-retained retry=none\n",
++        IOLog("THOR PAS4 PROBE: final=%s rails=boot-retained carveout=boot-retained auth-retry=none shutdown-policy=cape-bounded\n",
+               outcome == ThorPasProbe::End::Stopped ? "shutdown-accepted-load-off" :
+               outcome == ThorPasProbe::End::AuthUnknown ? "auth-not-confirmed" :
+               outcome == ThorPasProbe::End::ShutdownUnknown ? "shutdown-not-confirmed" :

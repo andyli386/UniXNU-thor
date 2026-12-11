@@ -1,0 +1,188 @@
+--- a/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.c
++++ b/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.c
+@@ -401,10 +401,51 @@
+     }
+     r->complete=1;return ArmSmmu4KSuccess;
+ }
++/* Publish only the changed leaf tables. The native GPU table pool is a
++ * single contiguous, cacheable allocation. Its publisher can clean adjacent
++ * pool pages in the same bounded 64 KiB batch used by ordinary owned memory.
++ * Legacy callbacks still receive exactly one table page at a time. */
++static ArmSmmu4KStatus publish_leaf_tables(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
++    const ArmSmmu4KRange *changes,size_t count,const ArmSmmu4KLiveVisibility *visibility,
++    size_t max_pages,ArmSmmu4KLiveResult *r)
++{
++    LeafCursor cursor=EMPTY_LEAF_CURSOR;
++    size_t first_page=0,pages=0,last_page=SIZE_MAX;
++    for(size_t i=0;i<count;++i) {
++        const uint64_t last=(changes[i].iova+(changes[i].bytes-1))>>21;
++        for(uint64_t table=changes[i].iova>>21;table<=last;++table) {
++            if(cursor.virtual_table==table)continue;
++            ArmSmmu4KStatus status=resolve_leaf(a,shape,table<<21,&cursor,r);
++            if(status)return status;
++            const size_t page=cursor.table_page;
++            if(last_page==page)continue;
++            if(pages && page!=first_page+pages) {
++                if(visibility->publish_table_page(visibility->cookie,a->mapping+first_page*512,pages*PAGE))
++                    return ArmSmmu4KIoError;
++                r->published_pages+=pages;
++                pages=0;
++            }
++            if(!pages)first_page=page;
++            last_page=page;
++            if(++pages==max_pages) {
++                if(visibility->publish_table_page(visibility->cookie,a->mapping+first_page*512,pages*PAGE))
++                    return ArmSmmu4KIoError;
++                r->published_pages+=pages;
++                pages=0;
++            }
++        }
++    }
++    if(pages) {
++        if(visibility->publish_table_page(visibility->cookie,a->mapping+first_page*512,pages*PAGE))
++            return ArmSmmu4KIoError;
++        r->published_pages+=pages;
++    }
++    return ArmSmmu4KSuccess;
++}
+ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,
+     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
+     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
+-    const ArmSmmu4KLiveRegion *peer,const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,
++    const ArmSmmu4KLiveRegion *peer,const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,size_t publish_pages,
+     ArmSmmu4KLiveResult *r)
+ {
+     if(!r)return ArmSmmu4KArgument;
+@@ -503,18 +544,16 @@
+         status=leaf_index(a,&shape,va,&write_cursor,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+         a->mapping[index]=map?descriptor(&changes[i],va):0;++r->descriptor_writes;
+     }
+-    /* Sorted changes reach leaf pages in order, so each changed page is published once. */
+-    LeafCursor publish_cursor=EMPTY_LEAF_CURSOR;
+-    size_t last_page=SIZE_MAX;
+-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+-        size_t index;
+-        status=leaf_index(a,&shape,changes[i].iova+offset,&publish_cursor,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+-        size_t page=index/512;
+-        if(page!=last_page) {
+-            if(visibility->publish_table_page(visibility->cookie,a->mapping+page*512,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
+-            ++r->published_pages;last_page=page;
+-        }
+-    }
++    /* The validated changes are disjoint and sorted. When their page count
++     * fills the full virtual span there are no holes. Publishing visits the
++     * leaf tables only, so scatter in the mapped data pages is immaterial. */
++    const uint64_t first_va=changes[0].iova;
++    const ArmSmmu4KRange *last_change=&changes[change_count-1];
++    const uint64_t last_va=last_change->iova+(last_change->bytes-1);
++    const int dense_pages=(last_va-first_va)/PAGE+1==changed;
++    const ArmSmmu4KRange dense={first_va,0,changed*PAGE,0,0,0};
++    status=publish_leaf_tables(a,&shape,dense_pages?&dense:changes,dense_pages?1:change_count,visibility,publish_pages,r);
++    if(status!=ArmSmmu4KSuccess)goto poisoned;
+     /* A map of leaves that were invalid needs no TLB invalidation: the TLBs hold no translation of an invalid descriptor (as Linux's
+      * io-pgtable maps without one). The unmap invalidates the ASID before it reports the translation removed. */
+     if(observed) {
+@@ -555,11 +594,11 @@
+     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
+     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
+     const ArmSmmu4KRange *change,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
+-{return update(a,state,io,bank,context,visibility,before,count,0,change,1,map,0,budget,r);}
++{return update(a,state,io,bank,context,visibility,before,count,0,change,1,map,0,budget,1,r);}
+ static ArmSmmu4KStatus update_context(const ArmSmmu4KIo *io,unsigned bank,
+     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
+     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
+-    const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,ArmSmmu4KLiveResult *r)
++    const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,size_t publish_pages,ArmSmmu4KLiveResult *r)
+ {
+     if(!r)return ArmSmmu4KArgument;
+     *r=(ArmSmmu4KLiveResult){0};r->must_retain_resources=1;
+@@ -568,20 +607,29 @@
+     if(!target || !target->state)return ArmSmmu4KArgument;
+     ArmSmmu4KStatus status=context_metadata(context,lower,upper,target->state->generation==0);if(status)return status;
+     return update(target->arena,target->state,io,bank,context,visibility,target->ranges,target->count,
+-        peer,changes,change_count,map,exclusive,budget,r);
++        peer,changes,change_count,map,exclusive,budget,publish_pages,r);
+ }
+ ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatch(const ArmSmmu4KIo *io,unsigned bank,
+     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
+     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
+     const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
+-{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,map,0,budget,r);}
++{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,map,0,budget,1,r);}
+ ArmSmmu4KStatus ArmSmmu4KLiveMapContextBatchExclusive(const ArmSmmu4KIo *io,unsigned bank,
+     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
+     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
+     const ArmSmmu4KRange *changes,size_t change_count,unsigned budget,ArmSmmu4KLiveResult *r)
+-{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,1,1,budget,r);}
++{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,1,1,budget,1,r);}
+ ArmSmmu4KStatus ArmSmmu4KLiveUpdateContext(const ArmSmmu4KIo *io,unsigned bank,
+     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
+     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
+     const ArmSmmu4KRange *change,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
+ {return ArmSmmu4KLiveUpdateContextBatch(io,bank,context,lower,upper,change_upper,visibility,change,1,map,budget,r);}
++
++ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatchRuns(const ArmSmmu4KIo *io,unsigned bank,
++    const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
++    const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
++    const ArmSmmu4KRange *changes,size_t count,unsigned map,unsigned exclusive,unsigned budget,ArmSmmu4KLiveResult *r)
++{
++    return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,count,map,exclusive,budget,
++        ArmSmmu4KMaxPublishPages,r);
++}
+--- a/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.h
++++ b/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.h
+@@ -116,6 +116,16 @@
+     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,
+     const ArmSmmu4KLiveVisibility *,const ArmSmmu4KRange *changes,size_t change_count,
+     unsigned poll_budget,ArmSmmu4KLiveResult *);
++/* Opt-in for a single contiguous CPU/physical table pool with uniform cache
++ * attributes. The callback accepts 1..16 adjacent pages and returns success
++ * only after every page is visible. The exclusivity proof for map=1 is the
++ * same as LiveMapContextBatchExclusive; other callers pass exclusive=0. */
++enum {ArmSmmu4KMaxPublishPages=16};
++ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatchRuns(const ArmSmmu4KIo *,unsigned bank,
++    const ArmSmmu4KContextConfig *,const ArmSmmu4KLiveRegion *lower,
++    const ArmSmmu4KLiveRegion *upper,unsigned change_upper,
++    const ArmSmmu4KLiveVisibility *,const ArmSmmu4KRange *changes,size_t count,
++    unsigned map,unsigned exclusive,unsigned poll_budget,ArmSmmu4KLiveResult *);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/drivers/PongAdreno/submit/NativeAdrenoSmmuMemory.cpp
++++ b/drivers/PongAdreno/submit/NativeAdrenoSmmuMemory.cpp
+@@ -3,7 +3,7 @@
+ static int publishTable(void *cookie,volatile uint64_t *page,size_t bytes)
+ {
+     auto *memory=static_cast<NativeAdrenoMemory *>(cookie);
+-    if(!memory || !page || bytes!=4096 || ((uintptr_t)page&4095) ||
++    if(!memory || !page || !bytes || (bytes&4095) || bytes>ArmSmmu4KMaxPublishPages*4096u || ((uintptr_t)page&4095) ||
+         (uintptr_t)page<(uintptr_t)memory->mapping())return 1;
+     uintptr_t offset=(uintptr_t)page-(uintptr_t)memory->mapping();
+     if(offset>memory->bytes() || bytes>memory->bytes()-offset)return 1;
+--- a/drivers/PongAdreno/submit/NativeAdrenoVm.cpp
++++ b/drivers/PongAdreno/submit/NativeAdrenoVm.cpp
+@@ -302,11 +302,8 @@
+         changes[i]={iova+span.offset,span.physical,span.bytes,permissions,writeback,shareability};
+     }
+     ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
+-    status=exclusive?
+-        ArmSmmu4KLiveMapContextBatchExclusive(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
+-            high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update):
+-        ArmSmmu4KLiveUpdateContextBatch(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
+-            high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,1,budget_,&update);
++    status=ArmSmmu4KLiveUpdateContextBatchRuns(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
++        high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,1,exclusive,budget_,&update);
+     if(status)return fail(status);
+     clock.lap(0,3);
+     insert(record);record->mapped_spans=spans;result_.completed_spans=spans;
+@@ -355,8 +352,8 @@
+     ArmSmmu4KLiveRegion high=upper?region(1,ranges_,spans):region(1);
+     ArmSmmu4KLiveResult update;
+     native_adreno_trace_stage=12;
+-    status=ArmSmmu4KLiveUpdateContextBatch(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
+-        high.arena?&high:nullptr,upper,&visibility_[upper],ranges_,spans,0,budget_,&update);
++    status=ArmSmmu4KLiveUpdateContextBatchRuns(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
++        high.arena?&high:nullptr,upper,&visibility_[upper],ranges_,spans,0,0,budget_,&update);
+     native_adreno_trace_stage=13;
+     if(status)return fail(status);
+     clock.lap(1,3);

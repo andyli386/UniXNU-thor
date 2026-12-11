@@ -1,0 +1,252 @@
+--- a/device/drivers/PongPower/PongPlatformResources.cpp
++++ b/device/drivers/PongPower/PongPlatformResources.cpp
+@@ -31,6 +31,7 @@
+ uint32_t pasFreshStop, pasMethodsAvailable;
+ ThorModemArc modemArc{};
+ ThorModemCmdDb modemArcInputs{};
++ThorModemRail wifiMx{}, wifiCx{}; // RC0's minimums from the live CMD DB
+ ThorWifiPcie::ReferenceHandoff wifiReference; // protected by powerLock
+ // The modem ICC paths share APSS BCM/TCS state with other consumers. Until
+ // an inherited per-resource baseline and owner handoff are read back, this
+@@ -384,6 +385,14 @@
+                     if (powerLock) {
+                         IOLockLock(powerLock);
+                         modemArcInputs = records;
++                        const ThorCmdRailSpec minimum[] = {{"mx.lvl", 256, false}, {"cx.lvl", 256, false}};
++                        ThorModemRail supplies[2]{};
++                        if (thorCmdReadRails(snapshot, kThorCmdDbBytes, minimum, supplies) == kThorCmdOk &&
++                            records.version == 1 && supplies[0].address == 0x30010 && supplies[1].address == 0x30000) {
++                            wifiMx = supplies[0]; wifiCx = supplies[1];
++                        } else {
++                            wifiMx = {}; wifiCx = {};
++                        }
+                         IOLockUnlock(powerLock);
+                     }
+                 }
+@@ -520,6 +529,13 @@
+         ThorWifiPcie::Result bus{}, refBus{};
+         if (firmwareReady) bus = ThorWifiPcie::exerciseHostBus(io, ack != 0);
+         ThorWifiPcie::Reference ref;
++        ThorWifiPcie::AuxClock aux;
++        const auto *mx = modemArc.find(0x30010);
++        const uint32_t mxAck = mx && mx->known ? mx->ack : 0;
++        const bool auxRailsReady = wifiMx.corner > 0 && wifiCx.corner > 0 &&
++            mxAck >= (unsigned)wifiMx.corner && mxAck <= (unsigned)wifiMx.highest &&
++            ack >= (unsigned)wifiCx.corner && ack <= (unsigned)wifiCx.highest;
++        const int mxFloor = wifiMx.corner, cxFloor = wifiCx.corner;
+         if (requestRef) {
+             if (firmwareReady && !bus.restored) {
+                 ref.state = "prior-bus-unrestored";
+@@ -529,7 +545,9 @@
+                 refBus.state = "not-started";
+             } else {
+                 refBus = ThorWifiPcie::exerciseHostBus(io, true, [&]() {
+-                    return ThorWifiPcie::exerciseReference(io, ref);
++                    return ThorWifiPcie::exerciseReference(io, ref, [&]() {
++                        return ThorWifiPcie::exerciseAux(io, aux, auxRailsReady);
++                    });
+                 });
+             }
+         }
+@@ -549,6 +567,10 @@
+                   ref.state, ack, xoAck, refBus.state, refBus.runningGates, ref.before, ref.active,
+                   ref.after, ref.owned, ref.restored, refBus.restored, ref.auxCmd, ref.auxCfg,
+                   ref.auxBranch, ref.coreReset, ref.pipeMux);
++            IOLog("THOR WLAN V224: aux=%s mx=%u/%d cx=%u/%d cfg=%#x initial_vote=%#x "
++                  "active_vote=%#x root=%#x cbcr=%#x final_vote=%#x owned=%u restored=%u\n",
++                  aux.state, mxAck, mxFloor, ack, cxFloor, aux.source, aux.before, aux.active,
++                  aux.root, aux.branch, aux.after, aux.owned, aux.restored);
+         }
+     } else if (firmwareReady) {
+         IOLog("THOR WLAN V222: pcie0=host-map-unavailable\n");
+--- a/device/drivers/PongPower/ThorModemArc.h
++++ b/device/drivers/PongPower/ThorModemArc.h
+@@ -14,8 +14,10 @@
+         uint32_t retainedFloor;
+         bool known;
+     };
+-    Vote votes[3] = {{0x30000, 0, 0, false}, {0x30060, 0, 0, false},
+-                     {0x300b0, 0, 0, false}};
++    Vote votes[4] = {{0x30000, 0, 0, false}, {0x30060, 0, 0, false},
++                     {0x300b0, 0, 0, false}, {0x30010, 0, 0, false}};
++    // The fourth entry observes shared MXA writes. Modem admission and its
++    // retained floors use only the three modem entries above.
+ 
+     Vote *find(uint32_t address) {
+         for (auto &v : votes) if (v.address == address) return &v;
+--- a/device/drivers/PongPower/ThorModemCmdDb.h
++++ b/device/drivers/PongPower/ThorModemCmdDb.h
+@@ -92,23 +92,29 @@
+     return true;
+ }
+ 
+-static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, ThorModemCmdDb &out)
+-{
+-    const uint8_t names[][8] = {{'c','x','.','l','v','l'}, {'m','s','s','.','l','v','l'}, {'x','o','.','l','v','l'}};
++struct ThorCmdRailSpec {
++    char name[8];
++    uint16_t level;
++    bool allowAbsentCorner;
++};
++template <size_t N>
++static ThorModemCmdStatus thorCmdReadRails(const uint8_t *db, size_t bytes,
++        const ThorCmdRailSpec (&specs)[N], ThorModemRail (&rails)[N])
++{
+     ThorCmdDirectory directory{};
+     if (!thorCmdDirectory(db, bytes, directory)) {
+         return kThorCmdInvalid;
+     }
+     const auto &tables = directory.tables;
+     const unsigned count = directory.count;
+-    ThorModemRail rails[3]{};
++    static_assert(N > 0 && N < 32, "rail mask size");
+     unsigned seen = 0;
+     for (unsigned index = 0; index < count; ++index) {
+         const auto &table = tables[index];
+         for (size_t offset = table.start; offset < table.end; offset += kThorCmdEntryBytes) {
+             const uint8_t *entry = db + offset;
+-            for (unsigned rail = 0; rail < sizeof(rails) / sizeof(rails[0]); ++rail) {
+-                if (memcmp(entry, names[rail], sizeof(names[rail]))) {
++            for (unsigned rail = 0; rail < N; ++rail) {
++                if (memcmp(entry, specs[rail].name, sizeof(specs[rail].name))) {
+                     continue;
+                 }
+                 if (seen & (1U << rail)) {
+@@ -127,10 +133,8 @@
+                     }
+                 }
+                 int highest = -1;
+-                // Cape's proxy domains request level 384. XO on is level
+-                // 128 (the stock RPMh clock encodes RPMH_ARC_STATE_ON as 3).
+-                const int corner = thorCmdCorner(db + start, size, rail == 2 ? 128 : 384, highest);
+-                if (rail < 2 && corner < 0) {
++                const int corner = thorCmdCorner(db + start, size, specs[rail].level, highest);
++                if (!specs[rail].allowAbsentCorner && corner < 0) {
+                     return kThorCmdCornerMissing;
+                 }
+                 rails[rail] = {address, corner, highest};
+@@ -138,15 +142,21 @@
+             }
+         }
+     }
+-    if (seen != 7) {
+-        return kThorCmdMissing;
+-    }
+-    if (rails[0].address == rails[1].address || rails[0].address == rails[2].address ||
+-        rails[1].address == rails[2].address) {
+-        return kThorCmdDuplicate;
+-    }
+-    out = {thorCmdLe32(db), rails[0], rails[1], rails[2]};
++    if (seen != (1U << N) - 1) return kThorCmdMissing;
++    for (unsigned i = 0; i < N; ++i)
++        for (unsigned j = 0; j < i; ++j)
++            if (rails[i].address == rails[j].address) return kThorCmdDuplicate;
+     return kThorCmdOk;
++}
++
++static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, ThorModemCmdDb &out)
++{
++    // Cape's proxy domains request level 384. XO on is level 128.
++    const ThorCmdRailSpec spec[] = {{"cx.lvl", 384, false}, {"mss.lvl", 384, false}, {"xo.lvl", 128, true}};
++    ThorModemRail rails[3]{};
++    const auto status = thorCmdReadRails(db, bytes, spec, rails);
++    if (status == kThorCmdOk) out = {thorCmdLe32(db), rails[0], rails[1], rails[2]};
++    return status;
+ }
+ 
+ // HLOS voter paths in the Thor live FDT and Qualcomm waipio.c. Both paths end
+--- a/device/drivers/PongPower/ThorWifiPcie.h
++++ b/device/drivers/PongPower/ThorWifiPcie.h
+@@ -135,8 +135,70 @@
+     bool owned = false, restored = false;
+ };
+ 
++// Thor's live RC0 requests 19.2 MHz. The GCC table provides this rate on
++// BI_TCXO, with no fractional divider. Both bypass (HID 0) and HID 1 are 1:1.
++// Only acquire the AP branch vote for an already configured source. Leave the
++// shared RCG configuration, its other votes and external consumers intact.
++constexpr unsigned auxCmd = 0x7b064, auxCfg = 0x7b068, auxCbcr = 0x7b034;
++constexpr uint32_t auxVote = 1U << 3;
++struct AuxClock {
++    const char *state = "not-run";
++    uint32_t source = UINT32_MAX, before = UINT32_MAX, active = UINT32_MAX;
++    uint32_t root = UINT32_MAX, branch = UINT32_MAX, after = UINT32_MAX;
++    bool owned = false, restored = false;
++};
++inline bool auxAtXoRate(uint32_t cmd, uint32_t cfg)
++{
++    // Reject UPDATE and dirty shadow registers while the active source is unknown.
++    return cmd != UINT32_MAX && !(cmd & 0xf1U) && cfg != UINT32_MAX &&
++           !(cfg & ((7U << 8) | (3U << 12))) && (cfg & 31U) <= 1;
++}
+ template<class IO>
+-bool exerciseReference(IO &io, Reference &r)
++bool exerciseAux(IO &io, AuxClock &aux, bool railsReady)
++{
++    if (!railsReady) { aux.state = "rails-unconfirmed"; return true; }
++    const uint32_t cmd = io.read(auxCmd);
++    aux.source = io.read(auxCfg);
++    if (!auxAtXoRate(cmd, aux.source)) { aux.state = "source-unconfirmed"; return true; }
++    aux.before = io.read(gateVote);
++    if (aux.before == UINT32_MAX || (aux.before & busMask) != busMask) {
++        aux.state = "bus-vote-unconfirmed";
++        return true;
++    }
++    aux.owned = !(aux.before & auxVote);
++    if (aux.owned) io.write(gateVote, aux.before | auxVote);
++    aux.state = "aux-timeout";
++    for (unsigned i = 0; i < 200; ++i) {
++        aux.active = io.read(gateVote);
++        aux.root = io.read(auxCmd);
++        aux.branch = io.read(auxCbcr);
++        const uint32_t cfg = io.read(auxCfg);
++        if (aux.active == UINT32_MAX || (aux.active & (busMask | auxVote)) != (busMask | auxVote)) {
++            aux.state = "aux-vote-unconfirmed";
++            break;
++        }
++        if (!auxAtXoRate(aux.root, cfg) || cfg != aux.source) {
++            aux.state = "source-changed";
++            break;
++        }
++        if (!(aux.branch & clockOff) && !(aux.root & clockOff)) {
++            aux.state = "aux-clocked";
++            break;
++        }
++        io.delay(1);
++    }
++    uint32_t gates = io.read(gateVote);
++    if (aux.owned && gates != UINT32_MAX && (gates & auxVote))
++        io.write(gateVote, gates & ~auxVote);
++    aux.after = io.read(gateVote);
++    aux.restored = aux.after != UINT32_MAX && !((aux.after ^ aux.before) & auxVote);
++    // BRANCH_HALT_VOTED can stay running for a foreign voter. The AP bit
++    // is our ownership boundary. On ambiguous release retain our parents.
++    return !aux.owned || aux.restored;
++}
++
++template<class IO, class WhileReferenced>
++bool exerciseReference(IO &io, Reference &r, WhileReferenced whileReferenced)
+ {
+     r.auxCmd = io.read(0x7b064);
+     r.auxCfg = io.read(0x7b068);
+@@ -159,6 +221,10 @@
+         }
+         if (!(r.active & clockOff)) {
+             r.state = "ref-clocked";
++            if (!whileReferenced()) {
++                r.after = io.read(refBranch);
++                return false;
++            }
+             break;
+         }
+         io.delay(1);
+@@ -181,4 +247,9 @@
+     }
+     return false;
+ }
++template<class IO>
++bool exerciseReference(IO &io, Reference &r)
++{
++    return exerciseReference(io, r, [] { return true; });
++}
+ } // namespace ThorWifiPcie

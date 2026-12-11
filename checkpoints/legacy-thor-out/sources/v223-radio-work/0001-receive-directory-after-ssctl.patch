@@ -1,0 +1,136 @@
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -10,10 +10,12 @@
+ constexpr uint16_t LocalId=1; // First and only channel on this cold, exclusively owned edge.
+ constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8, MaxRefusals=4;
+ // Up to three further, peer-initiated announcements within the original receive deadline.
+-constexpr unsigned MaxServicePackets=3;
++constexpr unsigned MaxServicePackets=3, PostReplyPackets=8;
++constexpr unsigned ServiceSlots=MaxServicePackets+PostReplyPackets;
+ constexpr unsigned BaseRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+10+2*ThorQrtrProbe::MaxFragments;
+ constexpr unsigned ServiceRecords=BaseRecords+MaxServicePackets*(4+ThorQrtrProbe::MaxFragments);
+-constexpr unsigned MaxRecords=ServiceRecords+2; // One QMI request and one peer completion.
++constexpr unsigned QueryRecords=ServiceRecords+2; // One QMI request and one peer completion.
++constexpr unsigned MaxRecords=QueryRecords+PostReplyPackets*(4+ThorQrtrProbe::MaxFragments);
+ struct DeferredOpen {
+     uint16_t cid{}, priority{};
+     unsigned length{};
+@@ -29,9 +31,9 @@
+     uint8_t serviceIntent{};
+ };
+ struct Session {
+-    ThorQrtrProbe::Receiver one{}, followup{}, services[MaxServicePackets]{};
+-    uint32_t grantTail[MaxServicePackets]{};
+-    bool serviceWindow{};
++    ThorQrtrProbe::Receiver one{}, followup{}, services[ServiceSlots]{};
++    uint32_t grantTail[ServiceSlots]{};
++    bool serviceWindow{}, postReplySelected{};
+     ThorSsctlFields::Query fields{};
+     uint32_t localNode{ThorQrtrProbe::Broadcast};
+     uint32_t peerIntent{}, peerCapacity{}, creditFrame{}, replyEnd{};
+@@ -166,8 +168,13 @@
+     // A previously verified on-peer announcement opens only the next bounded
+     // receive slot. Every slot owns a distinct, non-reusable local intent.
+     if (next && s.serviceWindow) {
++        const unsigned response=s.postReplySelected ? s.fields.responseIntent : 0;
++        const unsigned last=response ? response+PostReplyPackets :
++                            ThorQrtrProbe::FollowupIntent+MaxServicePackets;
++        // A verified QMI data response is a valid predecessor for the next
++        // control buffer. Unrelated data still terminates this directory pass.
+         for (auto &slot : s.services) {
+-            if (!current->peerServer(s.localNode,one.word(8))) break;
++            if (localIntent>=last || (localIntent!=response && !current->peerServer(s.localNode,one.word(8)))) break;
+             current=&slot;
+             ++localIntent;
+         }
+@@ -292,7 +299,9 @@
+     const uint32_t txBytes=tx==Data ? (sendQuery ? 64u : 72u) : (tx==Open || tx==Intent) ? 16 : (tx ? 8 : 0);
+     const bool retire=consume && packet.cmd()==Intent;
+     const bool merge=retire && s.count && !s.log[s.count-1].tx && s.log[s.count-1].cmd==Intent;
+-    if (s.count+unsigned(consume && !merge)+unsigned(tx!=0)>(query.enabled ? MaxRecords : s.serviceWindow ? ServiceRecords : BaseRecords)) return Result::Invalid;
++    const unsigned limit=s.postReplySelected && query.responseIntent ? MaxRecords :
++                         query.enabled ? QueryRecords : s.serviceWindow ? ServiceRecords : BaseRecords;
++    if (s.count+unsigned(consume && !merge)+unsigned(tx!=0)>limit) return Result::Invalid;
+     if (tx && (r.size[1]-(s.txHead-tail)<txBytes+16 || s.txHead+txBytes>=r.size[1]))
+         return Result::Waiting;
+     QcomMssGlinkSample check{};
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -38,11 +38,15 @@
+ struct PasVersionTrial {
+     bool enabled{};
+     const bool channelRequested=pasGlinkFlag("thor-glink-ipcrtr");
+-    ThorMssChannel::Session channel{};
++    // Only the successful cold, one-shot VERSION owner may publish this
++    // pointer. Keep directory payloads and their wire receipts off its stack.
++    ThorMssChannel::Session *ownedChannel{};
+     ThorMssChannel::Result channelResult=ThorMssChannel::Result::NoVersion;
+     void runChannel(PasVersionPort &port) {
+         using Result=ThorMssChannel::Result;
++        static ThorMssChannel::Session channel{};
+         if (!begin(channel,session,final)) return;
++        ownedChannel=&channel;
+         channel.one.selected=pasGlinkFlag("thor-qrtr-rx-one");
+         channel.localNode=pasGlinkValue("thor-qrtr-ap-node",ThorQrtrProbe::Broadcast);
+         channel.followup.selected=channel.one.selected && channel.localNode!=ThorQrtrProbe::Broadcast &&
+@@ -50,18 +54,30 @@
+         channel.serviceWindow=channel.followup.selected && pasGlinkFlag("thor-qrtr-service-window");
+         uint64_t receiveDeadline=0;
+         channel.fields.enabled=channel.serviceWindow && pasGlinkFlag("thor-qrtr-ssctl-fields");
++        channel.postReplySelected=channel.fields.enabled;
++        bool postReplyWindow=false;
+         clock_interval_to_deadline(channel.fields.enabled ? 600 : 150,NSEC_PER_MSEC,&receiveDeadline);
+         clock_interval_to_deadline(channel.fields.enabled ? 750 : 250,NSEC_PER_MSEC,&port.deadline);
+         channelResult=Result::Timeout;
+-        for (unsigned polls=0; polls<(channel.fields.enabled ? 512u : 128u) && port.inTime(); ++polls) {
++        for (unsigned polls=0; polls<(postReplyWindow ? 1024u : channel.fields.enabled ? 512u : 128u) && port.inTime(); ++polls) {
+             if (channel.one.selected && mach_absolute_time()>=receiveDeadline) channel.one.stop=true;
+             const auto result=step(channel,session,port);
+             if (result!=Result::Waiting) {channelResult=result;break;}
++            if (channel.postReplySelected && !postReplyWindow && channel.fields.responseIntent && !channel.one.stop) {
++                postReplyWindow=true;
++                clock_interval_to_deadline(1200,NSEC_PER_MSEC,&receiveDeadline);
++                clock_interval_to_deadline(1350,NSEC_PER_MSEC,&port.deadline);
++            }
+             IOSleep(2);
+         }
+     }
+     void reportChannel() const {
+         if (!channelRequested) return;
++        if (!ownedChannel) {
++            IOLog("THOR IPCRTR V212: final=version-unconfirmed established=0 rcid=0 local_ack=0 remote_close=0 close_ack=0 blocked_cmd=65535 tx_head=0 tx_tail=0 rx_tail=0 rx_head=0\n");
++            return;
++        }
++        const auto &channel=*ownedChannel;
+         using Result=ThorMssChannel::Result;
+         const char *name="timeout";
+         switch(channelResult) {
+@@ -154,7 +170,7 @@
+                   q.used>=36?q.word(32):0,control,server?q.word(36):0,server?q.word(40):0,
+                   server?q.word(44):0,server?q.word(48):0,unsigned(channel.replyDone && q.peerServer(channel.localNode,channel.one.word(8))));
+         }
+-        for (unsigned i=0;i<ThorMssChannel::MaxServicePackets && channel.services[i].size;++i) {
++        for (unsigned i=0;i<ThorMssChannel::ServiceSlots && channel.services[i].size;++i) {
+             const auto &q=channel.services[i];
+             const bool hdr=q.used>=32;
+             const unsigned control=q.control();
+@@ -170,6 +186,19 @@
+             const auto &q=channel.fields;
+             IOLog("THOR QMI V222: selected=1 source_intent=%u peer_node=%u peer_port=%u local_port=16384 txn=1 msg=31 queried=34 tx_end=%u send_tail=%u done=%u response_intent=%u body=%u tlvs=%u result=%u error=%u\n",
+                   q.sourceIntent,q.peerNode,q.peerPort,q.end,q.sendTail,q.done,q.responseIntent,q.bodyLength,q.tlvCount,q.result,q.error);
++        }
++        if (channel.postReplySelected) {
++            const unsigned response=channel.fields.responseIntent;
++            unsigned grants=0,announcements=0;
++            for (unsigned i=0;response && i<ThorMssChannel::ServiceSlots;++i) {
++                const auto &slot=channel.services[i];
++                const unsigned id=ThorQrtrProbe::FollowupIntent+1+i;
++                if (id>response && slot.size) {
++                    ++grants;
++                    if (slot.peerServer(channel.localNode,channel.one.word(8))) ++announcements;
++                }
++            }
++            IOLog("THOR QRTR V223: response=%u grants=%u announcements=%u\n",response,grants,announcements);
+         }
+         if (channel.sawBlockedRequest)
+             IOLog("THOR IPCRTR V215: request_head cid=%u size=%u available=%u\n",

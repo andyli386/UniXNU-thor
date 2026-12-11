@@ -1,0 +1,21 @@
+--- a/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
++++ b/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
+@@ -1563,8 +1563,16 @@
+     unsigned prewarm=1;
+     (void)PE_parse_boot_argn("pong_bo_prewarm",&prewarm,sizeof prewarm);
+     const bool thor=PE_parse_boot_argn("arp0",board,sizeof board) && !strcmp(board,"thor");
+-    if(thor && NativeAdrenoStartParallelCacheWorker() && gBoTiming) {
+-        IOLog("PONG GPU CACHE WORKER: ready for disjoint imports priority=kernel_high\n");
++    if(thor) {
++        unsigned parallel_cache=0;
++        const bool requested=PE_parse_boot_argn("pong_gpu_cache_parallel",&parallel_cache,sizeof parallel_cache) &&
++            parallel_cache==1;
++        // Use the existing synchronous cache walk unless parallel dispatch is
++        // explicitly requested. Once claimed, worker CMO must finish before
++        // the caller can release its stack record or the pinned memory.
++        const bool ready=requested && NativeAdrenoStartParallelCacheWorker();
++        IOLog("PONG GPU CACHE WORKER V173: mode=%s requested=%u\n",
++            ready?"parallel":"single",requested?1u:0u);
+     }
+     if(prewarm && thor) {
+         g.prewarm_call=thread_call_allocate_with_options(prepareRenderSpare,nullptr,

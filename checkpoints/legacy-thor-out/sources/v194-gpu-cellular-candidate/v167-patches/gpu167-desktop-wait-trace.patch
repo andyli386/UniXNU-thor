@@ -1,0 +1,91 @@
+--- a/submit/NativeAdrenoPublish.cpp
++++ b/submit/NativeAdrenoPublish.cpp
+@@ -761,10 +761,9 @@
+ #if PONG_GUEST_22H374
+ extern "C" uint32_t pong_adreno_irq_generation(void);
+ 
+-/* Earliest entry sampled since the switcher trace was armed. Zero-time
+- * collectors and actual blocking requests are separate. Per-fence slots
+- * use a try-lock so this diagnostic never blocks a waiter. A collision,
+- * or a request starting before the armed window, may leave an entry absent. */
++/* Earliest traced entry. Zero-time collectors and blocking requests
++ * are separate. A per-fence try-lock keeps this diagnostic from blocking
++ * a waiter. Collisions or untraced requests may leave an entry absent. */
+ struct WaitOrigin {
+     unsigned busy=0;
+     uint32_t pid=0, fence=0;
+@@ -833,9 +832,11 @@
+         NativeAdrenoRingClock traced_clock = g.clock;
+         NativeAdrenoWaitTrace trace{};
+         const uint64_t requested_ns = poll.timeout_ns;
+-        const bool tracing = poll.fence && poll.fence <= UINT32_MAX &&
+-            &thor_switcher_producer_active && thor_switcher_producer_active(mach_absolute_time()) &&
+-            thorSwitcherGpuCaller();
++        const bool validFence = poll.fence && poll.fence <= UINT32_MAX;
++        const bool desktopTiming = validFence && gBoTiming && !strcmp(connection->name_, "backboardd");
++        const bool switcherTiming = validFence && &thor_switcher_producer_active &&
++            thor_switcher_producer_active(mach_absolute_time()) && thorSwitcherGpuCaller();
++        const bool tracing = desktopTiming || switcherTiming;
+         uint32_t trace_pid = 0, irq_entry = 0, irq_after_wake = 0;
+         uint64_t first_gate_us = 0, final_gate_us = 0, last_wake_us = 0, return_us = 0;
+         WaitOrigin origins{};
+@@ -917,7 +918,7 @@
+             trace.qualified_us >= trace.cp_end_est_us &&
+             trace.qualified_us - trace.cp_end_est_us >= 8000;
+         static unsigned detail_count;
+-        if (tracing && (slow_observe || waited >= 8000) && BoTiming::take(detail_count, 48)) {
++        if (switcherTiming && (slow_observe || waited >= 8000) && BoTiming::take(detail_count, 48)) {
+             const uint32_t irq_exit = pong_adreno_irq_generation();
+             IOLog("PONG GPU WAIT V163: pid=%u fence=%llu request_ns=%llu status=0x%x "
+                 "first_poll_us=%llu first_block_us=%llu entry_us=%llu first_gate_us=%llu final_gate_us=%llu "
+@@ -936,6 +937,29 @@
+                 static_cast<unsigned long long>(trace.irq_candidate_us),
+                 static_cast<unsigned long long>(last_wake_us), irq_entry, irq_after_wake, irq_exit,
+                 __atomic_load_n(&gWaitOriginBusy, __ATOMIC_RELAXED));
++        }
++        // A successful WaitFence can be short even when its caller entered
++        // tens of milliseconds after submit. Give long retirements a
++        // separate budget so ordinary wait samples cannot hide them.
++        static unsigned desktopSlowRetireCount, desktopSlowWaitCount;
++        const bool slowRetirement = trace.submit_us && trace.acquire_end_us >= trace.submit_us &&
++            trace.acquire_end_us - trace.submit_us >= 33000;
++        if (desktopTiming && (slowRetirement ? BoTiming::take(desktopSlowRetireCount, 48) :
++            waited >= 16000 && BoTiming::take(desktopSlowWaitCount, 48))) {
++            IOLog("PONG GPU WAIT V167: pid=%u fence=%llu status=0x%x request_ns=%llu "
++                "submit_us=%llu first_poll_us=%llu first_block_us=%llu entry_us=%llu "
++                "first_gate_us=%llu final_gate_us=%llu first_read_us=%llu qualified_us=%llu "
++                "acquire_us=%llu/%llu return_us=%llu last_wake_us=%llu irq_gen=%u/%u/%u "
++                "gate_max_us=%llu dispatch_max_us=%llu sleep_max_us=%llu\n",
++                trace_pid, (unsigned long long)poll.fence, (unsigned)status, (unsigned long long)requested_ns,
++                (unsigned long long)trace.submit_us, (unsigned long long)origins.poll_us,
++                (unsigned long long)origins.block_us, (unsigned long long)began,
++                (unsigned long long)first_gate_us, (unsigned long long)final_gate_us,
++                (unsigned long long)trace.first_read_us, (unsigned long long)trace.qualified_us,
++                (unsigned long long)trace.acquire_begin_us, (unsigned long long)trace.acquire_end_us,
++                (unsigned long long)return_us, (unsigned long long)last_wake_us,
++                irq_entry, irq_after_wake, pong_adreno_irq_generation(),
++                (unsigned long long)gate_max, (unsigned long long)dispatch_max, (unsigned long long)sleep_max);
+         }
+ #endif
+         native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
+--- a/submit/NativeAdrenoSubmit.cpp
++++ b/submit/NativeAdrenoSubmit.cpp
+@@ -197,6 +197,7 @@
+     }
+ #endif
+     if (trace) {
++        trace->submit_us = job.submit_us;
+         trace->acquire_begin_us = acquire_began;
+         trace->acquire_end_us = now;
+     }
+--- a/submit/NativeAdrenoRing.h
++++ b/submit/NativeAdrenoRing.h
+@@ -35,7 +35,7 @@
+  * timestamps are in the board clock's monotonic microseconds. */
+ struct NativeAdrenoWaitTrace {
+     uint64_t first_read_us=0, qualified_us=0, acquire_begin_us=0, acquire_end_us=0;
+-    uint64_t cp_end_est_us=0, irq_candidate_us=0;
++    uint64_t cp_end_est_us=0, irq_candidate_us=0, submit_us=0;
+     uint32_t first_value=0, qualified_value=0;
+ };
+ struct NativeAdrenoRingClock {

@@ -1,0 +1,273 @@
+--- v241-unified/device/drivers/NativeUfs/ModemFirmwareAccess.h	2026-11-24 23:08:22
++++ v242-unified/device/drivers/NativeUfs/ModemFirmwareAccess.h	2026-11-27 10:44:09
+@@ -26,36 +26,108 @@
+   uint8_t transferScratch[4 * kModemFirmwareBlockBytes];
+ };
+ 
++// v242: what the last partition-table check of the modem firmware LUN failed on.  v239 and v241, the
++// first two boots from flash, each lost Wi-Fi, the modem and with them the battery to one failed
++// check two seconds into the boot, and nothing recorded which step had failed or what the device said.
++struct ModemFirmwareGptFault {
++  uint32_t step = 0;      // 0: none.  1 TEST UNIT READY, 2 READ CAPACITY, 3 geometry, 4 primary header read,
++                          // 5 primary header, 6 backup header read, 7 backup header, 8 the two differ,
++                          // 9 primary entries read, 10 primary entries, 11 backup entries read, 12 backup entries
++  uint32_t result = 0;    // IOReturn of the failing command
++  uint32_t scsi = 0, sense = 0, residual = 0, protocol = 0, ocs = 0;
++  uint64_t lba = 0;       // the block address of the last read
++  uint32_t signature = 0; // the first four bytes of the payload after the failing read
++  uint32_t detail = 0;    // step 3: the block size; 5 and 7: the failing header checks; 8: the backup's table CRC; 10: the entries' CRC
++  uint32_t first = 0;     // step 3: the last block the device reported; 8: the primary's table CRC
++};
++static ModemFirmwareGptFault gModemFirmwareGptFault;
++constexpr uint64_t kModemFirmwareGptWaitUs = 45000000;   // how long the radio driver waits for the table
++static uint64_t modemFirmwareNowUs(void)
++{
++  uint64_t ns = 0;
++  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++  return ns / 1000;
++}
++
++// The checks of modemFirmwareGptHeader, as bits, for the console.
++static uint32_t modemFirmwareGptHeaderFault(const uint8_t *p, bool backup)
++{
++  constexpr uint64_t lastBlock = kModemFirmwareLunBlocks - 1;
++  const uint32_t bytes = le32(p + 12);
++  uint32_t bits = 0;
++  if (memcmp(p, "EFI PART", 8)) bits |= 1u;
++  if (le32(p + 8) != 0x10000) bits |= 2u;
++  if (bytes < 92 || bytes > kModemFirmwareBlockBytes) bits |= 4u;
++  if (le32(p + 20)) bits |= 8u;
++  if (!(bits & 4u) && rootCrc32(p, bytes, true) != le32(p + 16)) bits |= 16u;
++  if (le64(p + 24) != (backup ? lastBlock : 1)) bits |= 32u;
++  if (le64(p + 32) != (backup ? 1 : lastBlock)) bits |= 64u;
++  if (le64(p + 40) != kModemFirmwareFirstUsable || le64(p + 48) != kModemFirmwareLastUsable) bits |= 128u;
++  if (!rootEntryUsed(p + 56)) bits |= 256u;
++  if (le64(p + 72) != (backup ? kModemFirmwareBackupEntries : kModemFirmwarePrimaryEntries)) bits |= 512u;
++  if (le32(p + 80) != kModemFirmwareEntryCount || le32(p + 84) != kModemFirmwareEntrySize) bits |= 1024u;
++  return bits;
++}
++
+ static int modemFirmwareGptVerifyLocked(ModemFirmwareProbe &probe)
+ {
+   const uint8_t tur[6] = {}, capacity[10] = {0x25};
+-  uint32_t scsi = 0;
+-  if (hostScsi(kModemFirmwareLun, tur, sizeof(tur), false, 0, 200000, &scsi) != kIOReturnSuccess ||
+-      hostScsi(kModemFirmwareLun, capacity, sizeof(capacity), true, 8, 200000, &scsi) != kIOReturnSuccess)
+-    return ENXIO;
+   const auto *dma = gHost.virt + kDataOffset;
+-  if (loadBe32(dma) != kModemFirmwareLunBlocks - 1 || loadBe32(dma + 4) != kModemFirmwareBlockBytes)
+-    return ENXIO;
++  gModemFirmwareGptFault = ModemFirmwareGptFault{};
++  const auto note = [&](uint32_t step, IOReturn rc) {
++    auto &f = gModemFirmwareGptFault;
++    f.step = step;
++    f.result = static_cast<uint32_t>(rc);
++    f.scsi = gRootDiagnostic.scsi;
++    f.sense = gRootDiagnostic.sense;
++    f.residual = gRootDiagnostic.residual;
++    f.protocol = gRootDiagnostic.protocol;
++    f.ocs = gRootDiagnostic.ocs;
++    f.lba = gRootDiagnostic.lba;
++    f.signature = loadBe32(dma);
++    return step <= 3 ? ENXIO : EIO;
++  };
++  uint32_t scsi = 0;
++  IOReturn rc = hostScsi(kModemFirmwareLun, tur, sizeof(tur), false, 0, 200000, &scsi);
++  if (rc != kIOReturnSuccess) return note(1, rc);
++  rc = hostScsi(kModemFirmwareLun, capacity, sizeof(capacity), true, 8, 200000, &scsi);
++  if (rc != kIOReturnSuccess) return note(2, rc);
++  if (loadBe32(dma) != kModemFirmwareLunBlocks - 1 || loadBe32(dma + 4) != kModemFirmwareBlockBytes) {
++    gModemFirmwareGptFault.first = loadBe32(dma);
++    gModemFirmwareGptFault.detail = loadBe32(dma + 4);
++    return note(3, kIOReturnSuccess);
++  }
+   gHost.modemFirmwareBlocks = kModemFirmwareLunBlocks;
+ 
+   ModemFirmwareGptIdentity primary{}, backup{};
+-  if (hostRead4kLocked(kModemFirmwareLun, 1, 1) != kIOReturnSuccess ||
+-      !modemFirmwareGptHeader(dma, false, primary) ||
+-      hostRead4kLocked(kModemFirmwareLun, kModemFirmwareLunBlocks - 1, 1) != kIOReturnSuccess ||
+-      !modemFirmwareGptHeader(dma, true, backup) ||
+-      primary.tableCrc != backup.tableCrc ||
+-      memcmp(primary.diskGuid, backup.diskGuid, sizeof(primary.diskGuid)) ||
+-      hostRead4kLocked(kModemFirmwareLun, kModemFirmwarePrimaryEntries,
+-                       kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
+-      !modemFirmwareGptEntries(dma, primary.tableCrc))
+-    return EIO;
++  if ((rc = hostRead4kLocked(kModemFirmwareLun, 1, 1)) != kIOReturnSuccess) return note(4, rc);
++  if (!modemFirmwareGptHeader(dma, false, primary)) {
++    gModemFirmwareGptFault.detail = modemFirmwareGptHeaderFault(dma, false);
++    return note(5, kIOReturnSuccess);
++  }
++  if ((rc = hostRead4kLocked(kModemFirmwareLun, kModemFirmwareLunBlocks - 1, 1)) != kIOReturnSuccess) return note(6, rc);
++  if (!modemFirmwareGptHeader(dma, true, backup)) {
++    gModemFirmwareGptFault.detail = modemFirmwareGptHeaderFault(dma, true);
++    return note(7, kIOReturnSuccess);
++  }
++  if (primary.tableCrc != backup.tableCrc || memcmp(primary.diskGuid, backup.diskGuid, sizeof(primary.diskGuid))) {
++    gModemFirmwareGptFault.detail = backup.tableCrc;
++    gModemFirmwareGptFault.first = primary.tableCrc;
++    return note(8, kIOReturnSuccess);
++  }
++  if ((rc = hostRead4kLocked(kModemFirmwareLun, kModemFirmwarePrimaryEntries,
++                             kModemFirmwareEntryBlocks)) != kIOReturnSuccess) return note(9, rc);
++  if (!modemFirmwareGptEntries(dma, primary.tableCrc)) {
++    gModemFirmwareGptFault.detail = rootCrc32(dma, kModemFirmwareEntryBytes);
++    gModemFirmwareGptFault.first = primary.tableCrc;
++    return note(10, kIOReturnSuccess);
++  }
+   static_assert(kModemFirmwareEntryBytes <= sizeof(probe.transferScratch));
+   static_assert(sizeof(probe.transferScratch) <= kDataMax);
+   memcpy(probe.transferScratch, dma, kModemFirmwareEntryBytes);
+-  if (hostRead4kLocked(kModemFirmwareLun, kModemFirmwareBackupEntries,
+-                       kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
+-      memcmp(probe.transferScratch, dma, kModemFirmwareEntryBytes))
+-    return EIO;
++  if ((rc = hostRead4kLocked(kModemFirmwareLun, kModemFirmwareBackupEntries,
++                             kModemFirmwareEntryBlocks)) != kIOReturnSuccess) return note(11, rc);
++  if (memcmp(probe.transferScratch, dma, kModemFirmwareEntryBytes)) return note(12, kIOReturnSuccess);
+   gHost.modemFirmwareGptVerified = true;
+   return 0;
+ }
+@@ -516,7 +588,22 @@
+   if (!probe) return ENOMEM;
+   probe->slot = THOR_MODEM_PREFLIGHT_SLOT;
+   int status = modemFirmwareAdmit(*probe);
++  // v242: the partition table of the firmware LUN was not verified on the first two boots from flash
++  // (v239, v241) and the radio stayed off for the whole boot.  Wait a while and ask again: the
++  // modem side's preflight retries the same check, and whichever succeeds first lets the other pass.
+   if (status) {
++    const uint64_t began = modemFirmwareNowUs();
++    unsigned tries = 1;
++    while (status && modemFirmwareNowUs() - began < kModemFirmwareGptWaitUs) {
++      IOSleep(20);
++      status = modemFirmwareAdmit(*probe);
++      ++tries;
++    }
++    if (!status)
++      IOLog("THOR WLAN V242: the partition table of the firmware LUN answered at attempt %u of the radio driver, %llu ms after its first\n",
++            tries, (unsigned long long)((modemFirmwareNowUs() - began) / 1000));
++  }
++  if (status) {
+     modemFirmwareFinish(probe);
+     return status;
+   }
+@@ -618,30 +705,32 @@
+ }
+ #endif
+ 
+-static void modemFirmwarePreflight()
+-{
+-  if (!__atomic_load_n(&gWifiUfsReady, __ATOMIC_ACQUIRE)) {
+-    IOLog("THOR MODEM FW V163: state=transport-not-ready\n");
+-    return;
+-  }
+-  auto *probe = static_cast<ModemFirmwareProbe *>(IOMallocData(sizeof(ModemFirmwareProbe)));
+-  if (!probe) {
+-    IOLog("THOR MODEM FW V163: state=allocation-failed\n");
+-    return;
+-  }
++// v242: the preflight of the modem firmware.  Up to v241 it checked the partition table once, two
++// seconds into the boot, and one failure left Wi-Fi, the modem and with them the battery off for the
++// rest of the boot (v239 and v241, the first two boots from flash: status 5, three times in the first
++// second).  Now a failed check is retried with growing pauses, on a thread call of its own, and every
++// failure records the step and the device's answer.  The rest of the preflight runs at the first
++// success, or after the last attempt as before.
++static const uint32_t kModemFirmwareRetryMs[] = {20, 50, 100, 200, 400, 800, 1600, 3200, 6400,
++                                                12800, 25600, 51200, 102400};
++static thread_call_t gModemFirmwareRetryCall;
++static unsigned gModemFirmwareRetryAttempt;
++static uint64_t gModemFirmwareRetryBeganUs;
+ 
+-  static uint32_t attempted;
+-  if (__atomic_exchange_n(&attempted, 1, __ATOMIC_ACQ_REL)) {
+-    IOFreeData(probe, sizeof(*probe));
+-    return;
+-  }
+-  probe->readBudget = 96;
+-  probe->deadline = 0;
+-  const int status = modemFirmwareAdmit(*probe);
++static void modemFirmwarePreflightDone(int status, ModemFirmwareProbe *probe)
++{
++  const unsigned attempt = gModemFirmwareRetryAttempt + 1;
++  const unsigned long long waited = (modemFirmwareNowUs() - gModemFirmwareRetryBeganUs) / 1000;
+   if (status) {
+-    IOLog("THOR MODEM FW V163: state=gpt-unavailable status=%d\n", status);
++    const auto &f = gModemFirmwareGptFault;
++    IOLog("THOR MODEM FW V242: state=gpt-unavailable status=%d after %u attempts in %llu ms: step=%u rc=%#x "
++          "scsi=%#x sense=%06x residual=%u protocol=%u ocs=%#x lba=%llu sig=%08x detail=%#x first=%#x\n",
++          status, attempt, waited, f.step, f.result, f.scsi, f.sense, f.residual, f.protocol, f.ocs,
++          (unsigned long long)f.lba, f.signature, f.detail, f.first);
+   } else {
+     IOLog("THOR MODEM FW V163: state=gpt-verified lun=4 slots=2 selected=none\n");
++    if (attempt > 1)
++      IOLog("THOR MODEM FW V242: the partition table answered at attempt %u, %llu ms after the first\n", attempt, waited);
+     for (unsigned slot = 0; slot != 2; ++slot) {
+       probe->slot = slot;
+       modemFirmwareResetReads(*probe);
+@@ -674,3 +763,65 @@
+   IOLog("THOR MODEM FW V174: slot=%c state=scheduled\n", 'a' + THOR_MODEM_PREFLIGHT_SLOT);
+ #endif
+ }
++
++static void modemFirmwarePreflightAttempt()
++{
++  auto *probe = static_cast<ModemFirmwareProbe *>(IOMallocData(sizeof(ModemFirmwareProbe)));
++  if (!probe) {
++    IOLog("THOR MODEM FW V163: state=allocation-failed\n");
++    return;
++  }
++  probe->readBudget = 96;
++  probe->deadline = 0;
++  int status = modemFirmwareAdmit(*probe);
++  if (status) {
++    // v242: after the third failure also ask the device once more for its active power mode, as the
++    // transport's bring-up does (the same START STOP UNIT the filter allows), then ask again at once.
++    static uint32_t failed;
++    if (++failed == 3) {
++      uint32_t scsi = 0;
++      const uint8_t ssu[6] = {0x1b, 0, 0, 0, 0x10, 0};
++      IOLockLock(gHost.lock);
++      const IOReturn wake = gHost.ready && !gHost.poisoned ? hostScsi(0xd0, ssu, sizeof(ssu), false, 0, 500000, &scsi) : kIOReturnNotReady;
++      IOLockUnlock(gHost.lock);
++      IOLog("THOR MODEM FW V242: after three failed checks the device was asked for its active power mode again: rc=%#x scsi=%#x\n",
++            static_cast<unsigned>(wake), scsi);
++      status = modemFirmwareAdmit(*probe);
++    }
++  }
++  const auto &f = gModemFirmwareGptFault;
++  if (status && gModemFirmwareRetryCall && gModemFirmwareRetryAttempt < sizeof(kModemFirmwareRetryMs) / sizeof(kModemFirmwareRetryMs[0])) {
++    IOLog("THOR MODEM FW V242: preflight attempt %u failed status=%d step=%u rc=%#x scsi=%#x sense=%06x "
++          "residual=%u protocol=%u ocs=%#x lba=%llu sig=%08x detail=%#x first=%#x; next in %u ms\n",
++          gModemFirmwareRetryAttempt + 1, status, f.step, f.result, f.scsi, f.sense, f.residual, f.protocol,
++          f.ocs, (unsigned long long)f.lba, f.signature, f.detail, f.first, kModemFirmwareRetryMs[gModemFirmwareRetryAttempt]);
++    modemFirmwareFinish(probe);
++    uint64_t deadline = 0;
++    clock_interval_to_deadline(kModemFirmwareRetryMs[gModemFirmwareRetryAttempt++], NSEC_PER_MSEC, &deadline);
++    thread_call_enter_delayed(gModemFirmwareRetryCall, deadline);
++    return;
++  }
++  modemFirmwarePreflightDone(status, probe);
++}
++
++static void modemFirmwarePreflightRetry(thread_call_param_t, thread_call_param_t)
++{
++  modemFirmwarePreflightAttempt();
++}
++
++static void modemFirmwarePreflight()
++{
++  if (!__atomic_load_n(&gWifiUfsReady, __ATOMIC_ACQUIRE)) {
++    IOLog("THOR MODEM FW V163: state=transport-not-ready\n");
++    return;
++  }
++  static uint32_t attempted;
++  if (__atomic_exchange_n(&attempted, 1, __ATOMIC_ACQ_REL)) {
++    return;
++  }
++  gModemFirmwareRetryAttempt = 0;
++  gModemFirmwareRetryBeganUs = modemFirmwareNowUs();
++  gModemFirmwareRetryCall = thread_call_allocate_with_options(modemFirmwarePreflightRetry, nullptr,
++      THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++  modemFirmwarePreflightAttempt();
++}

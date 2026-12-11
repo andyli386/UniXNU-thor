@@ -1,0 +1,30 @@
+--- a/submit/NativeAdrenoPublish.cpp
++++ b/submit/NativeAdrenoPublish.cpp
+@@ -820,7 +820,7 @@
+         /* int-147: a fence wait polls under the lock but pauses outside it. int-146 slept inside the lock (up to the caller's 1 ms slice per
+          * call), so every other thread's submit, map or allocation waited for the GPU to finish unrelated work: a frame could not be queued
+          * while the previous one ran. Each poll is the core's own zero-timeout wait (same checks, retirement and statistics); the pause is the
+-         * board's (until the next GPU interrupt, at most 100 us). */
++         * board's interrupt-driven wait with a bounded timer fallback. */
+         NativeAdrenoAbiWaitFence poll{};
+         memcpy(&poll,input,sizeof(poll));
+         const uint64_t requested_us=poll.timeout_ns/1000;
+@@ -898,6 +898,9 @@
+             if (tracing) return_us = dispatch_end;
+ #endif
+             if(status!=kIOReturnTimeout || waited>=timeout_us)break;
++            // CP may have completed since the locked read. Recheck the
++            // fence against the IRQ generation before going to sleep.
++            if(g.clock.idle_if_fence_pending && g.ring && poll.fence<=UINT32_MAX)continue;
+             native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
+             if(!g.clock.idle || g.clock.idle(g.clock.cookie))break;
+ #if PONG_GUEST_22H374
+@@ -1527,6 +1530,8 @@
+     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
+     unsigned memlog=0;
+     gBoTiming=PE_parse_boot_argn("memlog",&memlog,sizeof memlog) && memlog==1;
++    if(gBoTiming && clock->idle_if_fence_pending)
++        IOLog("PONG GPU WAIT V166: timeout-recheck=irq-generation\n");
+     g.unwire_call=thread_call_allocate_with_options(unwireSystemOnWorker,nullptr,
+         THREAD_CALL_PRIORITY_USER,THREAD_CALL_OPTIONS_ONCE);
+     g.service=service;g.published=true;

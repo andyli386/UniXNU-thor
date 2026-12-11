@@ -1,0 +1,195 @@
+"""Validate IPCRTR control events against the same boot's VERSION and PAS4 evidence."""
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+from uuid import UUID
+
+root=Path(__file__).resolve().parent
+v209=runpy.run_path(str(root.parent/'v209-cellular-version/verify-receipt.py'))
+prefix='THOR IPCRTR V212: '
+frame_keys='frame op cmd cid tx_head rx_tail'.split()
+final_keys='final established rcid local_ack remote_close close_ack blocked_cmd tx_head tx_tail rx_tail rx_head'.split()
+outcomes={'closed','peer-closed-early','blocked','invalid','epoch','version-unconfirmed','timeout'}
+def parse(s,keys):
+    fields={}
+    for part in s.split():
+        k,sep,v=part.partition('=')
+        if not sep or k not in keys or k in fields:raise ValueError('unknown or duplicate receipt field')
+        if k not in ('op','final','name'):
+            if not re.fullmatch(r'0|[1-9][0-9]{0,9}',v) or int(v)>0xffffffff:raise ValueError('invalid counter')
+            v=int(v)
+        fields[k]=v
+    if fields.keys()!=set(keys):raise ValueError('missing receipt fields')
+    return fields
+
+def analyze(lines,version):
+    frames=[];end=None;head=None;intent_head=None;request_head=None
+    for at,line in lines:
+        if line.startswith('THOR IPCRTR V215: '):
+            if end or head or intent_head or request_head:raise ValueError('request after terminal evidence')
+            row=line.removeprefix('THOR IPCRTR V215: ')
+            if row.startswith('request_head '):
+                request_head=dict(at_us=at,**parse(row.removeprefix('request_head '),'cid size available'.split()))
+                if request_head['cid']>65535:raise ValueError('invalid request CID')
+            else:
+                event=dict(at_us=at,**parse(row,frame_keys+['value']))
+                if (event['op'],event['cmd']) not in {('rx',7),('tx',8)}:raise ValueError('invalid request evidence')
+                frames.append(event)
+                if len(frames)>28:raise ValueError('too many frames')
+            continue
+        if request_head and 'THOR IPCRTR V' in line and not line.startswith(prefix+'final='):
+            raise ValueError('frame after blocked request')
+        if line.startswith('THOR IPCRTR V214: '):
+            if end or head or intent_head:raise ValueError('unexpected INTENT data after terminal evidence')
+            row=line.removeprefix('THOR IPCRTR V214: ')
+            if row.startswith('intent_head '):
+                intent_head=dict(at_us=at,**parse(row.removeprefix('intent_head '),'cid count available'.split()))
+                if intent_head['cid']>65535:raise ValueError('invalid blocked channel ID')
+            else:
+                event=dict(at_us=at,**parse(row,frame_keys+['packets','intents']))
+                if event['op']!='retire' or event['cmd']!=5:raise ValueError('unexpected INTENT report')
+                frames.append(event)
+                if len(frames)>28:raise ValueError('too many frames')
+            continue
+        if line.startswith('THOR IPCRTR V213: '):
+            if intent_head:raise ValueError('frame after blocked INTENT')
+            if end:raise ValueError('foreign channel evidence after terminal state')
+            row=line.removeprefix('THOR IPCRTR V213: ')
+            if row.startswith('held_head '):
+                if head:raise ValueError('duplicate blocked OPEN header')
+                head=dict(at_us=at,**parse(row.removeprefix('held_head '),'cid len priority available'.split()))
+                if any(head[k]>65535 for k in ('cid','len','priority')):raise ValueError('oversized field')
+            else:
+                if head:raise ValueError('frame after blocked OPEN')
+                event=dict(at_us=at,**parse(row,frame_keys+['name','len','priority']))
+                if event['op']!='hold' or event['cmd']!=2:raise ValueError('unexpected deferred control')
+                frames.append(event)
+                if len(frames)>28:raise ValueError('too many frames')
+            continue
+        if not line.startswith(prefix):continue
+        if end:raise ValueError('multiple or out-of-order terminal receipts')
+        row=line[len(prefix):]
+        if row.startswith('frame='):
+            frames.append(dict(at_us=at,**parse(row,frame_keys)))
+            if head or intent_head or len(frames)>28 or sum(f['op'] not in ('hold','retire') and f['cmd'] not in (7,8) for f in frames)>8:raise ValueError('unexpected controls')
+        elif row.startswith('final='):end=dict(at_us=at,**parse(row,final_keys))
+        else:raise ValueError('unexpected IPCRTR receipt')
+    def report(status,established=False,closed=False):
+        return dict(status=status,established=established,clean_close=closed,
+                    qrtr_services='unobserved',sim_and_registration='untested',
+                    frames=frames,final=end,blocked_open=head,blocked_intent=intent_head,blocked_request=request_head)
+    if not end:return report('partial' if frames or head or intent_head or request_head else 'unobserved')
+    state=end['final']
+    if state not in outcomes or end['blocked_cmd']>65535 or (state=='blocked')!=(end['blocked_cmd']!=65535):
+        raise ValueError('invalid terminal state/blocked command')
+    if any(end[k] not in (0,1) for k in ('established','local_ack','remote_close','close_ack')):
+        raise ValueError('invalid terminal flag')
+    if state=='version-unconfirmed':
+        if version.get('version_agreed') or frames or head or intent_head or request_head or any(end[k] for k in final_keys if k not in ('final','blocked_cmd')):
+            raise ValueError('unexpected channel state without agreement')
+        return report(state)
+    if not version.get('version_agreed') or not version.get('pas4',{}).get('auth_confirmed') or not version['pas4'].get('ready_observed'):
+        return report('missing-version-or-pas-evidence')
+    v=version['final']
+    tx,rx=v['tx_head'],v['rx_tail']
+    remote=None;held=set();retired=0;runs=0;refusals=0
+    ackend=openend=closeend=0
+    ack=rc=ca=False
+    last=v['at_us']
+    for n,f in enumerate(frames,1):
+        if n!=f['frame'] or f['at_us']<last:return report('partial')
+        last=f['at_us']
+        cmd,id=f['cmd'],f['cid']
+        if cmd not in (2,3,4,5,7,8,11) or not 0<=id<=65535:raise ValueError('unknown command or channel ID')
+        size=16 if cmd==2 else 8
+        if f['op']=='retire':
+            if (cmd!=5 or id!=remote or not (closeend and ack and ackend) or rc or
+                not 1<=f.get('packets',0)<=f.get('intents',0)<=64-retired or runs>=8 or
+                (n>1 and frames[n-2]['op']=='retire')):
+                raise ValueError('unproven closing-channel INTENT')
+            rx+=8*(f['packets']+f['intents'])
+            retired+=f['intents'];runs+=1
+        elif f['op']=='hold':
+            if ('name' not in f or cmd!=2 or id in held or id==remote or len(held)>=4 or
+                f['name']=='IPCRTR' or not re.fullmatch(r'[!-~]{1,63}',f['name']) or
+                len(f['name'])+1!=f['len'] or f['priority']>65535):
+                raise ValueError('invalid retained OPEN')
+            held.add(id)
+            rx+=8+((f['len']+7)//8)*8
+        elif f['op']=='tx':
+            tx+=size
+            if cmd==8:
+                if (f.get('value')!=0 or id!=1 or n<2 or
+                        (frames[n-2]['op'],frames[n-2]['cmd'])!=('rx',7)):
+                    raise ValueError('invalid intent request refusal')
+                refusals+=1
+            elif cmd==2 and id==1 and not openend and not rc:openend=tx
+            elif cmd==4 and id==remote and not ackend:ackend=tx
+            elif cmd==3 and id==1 and openend and not closeend and (rc or (ack and ackend)):closeend=tx
+            elif cmd==11 and id==remote and rc and n>=2 and frames[n-2]['op']=='rx' and frames[n-2]['cmd']==3:pass
+            else:raise ValueError('invalid local transfer')
+        elif f['op']=='rx':
+            rx+=size
+            if cmd==7:
+                if (not f.get('value') or id!=remote or not (closeend and ack and ackend) or
+                        rc or ca or refusals>=4):
+                    raise ValueError('invalid closing intent request')
+                if n==len(frames) or (frames[n]['op'],frames[n]['cmd'])!=('tx',8):
+                    return report('partial')
+            elif cmd==2 and remote is None and id not in held and not closeend:remote=id
+            elif cmd==4 and id==1 and openend and not ack:ack=True
+            elif cmd==3 and remote==id and not rc:rc=True
+            elif cmd==11 and id==1 and closeend and not ca:ca=True
+            else:raise ValueError('invalid peer transfer')
+            if cmd in (2,3) and (n==len(frames) or
+                 (frames[n]['op'],frames[n]['cmd'],frames[n]['cid'])!=('tx',4 if cmd==2 else 11,id)):
+                return report('partial')
+        else:raise ValueError('invalid transfer direction')
+        if f['tx_head']!=tx or f['rx_tail']!=rx:return report('partial')
+    if end['at_us']<last:raise ValueError('time regression')
+    if (end['tx_head'],end['rx_tail'],end['rcid'],end['local_ack'],end['remote_close'],end['close_ack'])!=(tx,rx,remote if remote is not None else 0,int(ack),int(rc),int(ca)):
+        return report('partial')
+    tail,rx_head=end['tx_tail'],end['rx_head']
+    if (tail|rx_head)&7 or not v['tx_tail']<=tail<=tx<16384 or not max(rx,v['rx_head'])<=rx_head<16384:
+        raise ValueError('inconsistent FIFO positions')
+    if ack and tail<openend or ca and tail<closeend:raise ValueError('ACK predates remote consumption')
+    if head and (state!='blocked' or end['blocked_cmd']!=2 or head['available']!=end['rx_head']-rx or
+                 head['available']<8 or not last<=head['at_us']<=end['at_us']):
+        raise ValueError('blocked OPEN metadata inconsistent with RX head')
+    if intent_head and (state!='blocked' or end['blocked_cmd']!=5 or
+            intent_head['available']!=end['rx_head']-rx or intent_head['available']<8 or
+            not last<=intent_head['at_us']<=end['at_us']):
+        raise ValueError('blocked INTENT metadata inconsistent with channel terminal')
+    if request_head and (state!='blocked' or end['blocked_cmd']!=7 or
+            request_head['available']!=end['rx_head']-rx or request_head['available']<8 or
+            not last<=request_head['at_us']<=end['at_us']):
+        raise ValueError('inconsistent blocked intent request header')
+    if refusals and (not end['established'] or tail<closeend):
+        raise ValueError('refusal has no drained local CLOSE')
+    established=bool(end['established'])
+    if retired and not established:raise ValueError('retired INTENT for an unconfirmed channel')
+    if established and not (ack and remote is not None and ackend and tail>=ackend):
+        raise ValueError('open confirmation has no bilateral acknowledgement')
+    if state=='closed' and not (established and rc and ca and tail==tx):
+        raise ValueError('close confirmation has an unfinished half')
+    if state=='peer-closed-early' and (established or not rc or (openend and not ca) or tx!=tail):
+        raise ValueError('early close confirmation inconsistent')
+    return report(state,established,state=='closed')
+
+def verify(capture,boot):
+    vr=v209['verify'](capture,boot)
+    clock=v209['clock']
+    lines,latest,later=clock['console'](capture,clock['common']['records_for'](capture),boot)
+    if not latest or set(latest.values())!={boot} or later:raise ValueError('mixed boot evidence')
+    report=analyze(lines,vr)
+    return dict(boot=boot,**report,version=vr['status'],pas4=vr.get('pas4',{}))
+if __name__=='__main__':
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('capture',type=Path);ap.add_argument('boot',type=UUID)
+    a=ap.parse_args()
+    try: out=verify(a.capture,str(a.boot).upper())
+    except (ValueError,OSError,KeyError) as e:out=dict(status='bad-receipt',error=str(e),established=False)
+    print(json.dumps(out,indent=2))
+    raise SystemExit(0 if out.get('clean_close') else 3 if out['status']=='bad-receipt' else 2)

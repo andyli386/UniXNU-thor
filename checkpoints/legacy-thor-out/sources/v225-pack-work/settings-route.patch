@@ -1,0 +1,11 @@
+--- a/device/scripts/build-xnu-ipados18.sh
++++ b/device/scripts/build-xnu-ipados18.sh
+@@ -117,7 +117,7 @@
+     magic, cpu, _, file_type = struct.unpack_from('<IIII', payload)
+     if (magic, cpu, file_type) != (0xfeedfacf, 0x0100000c, 6):
+         raise ValueError('Settings diagnostic requires a thin arm64 MH_DYLIB')
+-    text += '#define THOR_SETTINGS_V180_STAGE_PATH "/private/var/pong/libpong-settings-v223.dylib"\n'
++    text += '#define THOR_SETTINGS_V180_STAGE_PATH "/private/var/pong/libpong-settings-v225.dylib"\n'
+     text += c_array('thor_settings_v180_payload', payload)
+ if installer:
+     path = Path(installer)

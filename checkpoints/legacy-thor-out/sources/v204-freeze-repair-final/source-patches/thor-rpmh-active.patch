@@ -1,0 +1,158 @@
+--- a/device/drivers/PongPower/PongPlatformResources.cpp
++++ b/device/drivers/PongPower/PongPlatformResources.cpp
+@@ -12,6 +12,7 @@
+ #include "ThorModemIcc.h"
+ #include "ThorModemIccAdmission.h"
+ #include "ThorModemArc.h"
++#include "ThorActiveTcs.h"
+ #include "ThorModemDdrStats.h"
+ #include "ThorModemAoss.h"
+ #include "ThorModemAossChannel.h"
+@@ -130,6 +131,23 @@
+     return false;
+ }
+ bool rawVote(uint32_t addr, uint32_t value) {
++    char board[16] = {};
++    if (PE_parse_boot_argn("arp0", board, sizeof(board)) && strncmp(board, "thor", sizeof(board)) == 0) {
++        struct Io {
++            unsigned read(unsigned reg) const { return rd(reg); }
++            void write(unsigned reg, unsigned data) const { wr(reg, data); }
++            void delay() const { IODelay(10); }
++        } io;
++        static ThorActiveTcs active;
++        const char *failure = active.vote(io, addr, value);
++        IOLog("THOR RPMH V204: drv=2 active_tcs=%d addr=%#x result=%s retained=%u "
++              "version=%#x caps=%#x active_idle=%#x active_enabled=%#x active_armed=%#x "
++              "irq_enable=%#x prior_pending=%#x\n", active.selected, addr, failure ? failure : "acked",
++              unsigned(active.retained), active.version, active.caps, active.idleMask, active.enabledMask,
++              active.armedMask, active.irqMask, active.pending);
++        return !failure;
++    }
++    // Legacy Pong uses its separately configured transport.
+     constexpr unsigned b = 0xd00 + 4 * 0x2a0, other = 0xd00 + 3 * 0x2a0;
+     unsigned caps = rd(0xc), count = (caps >> 12) & 63, ncpt = (caps >> 27) & 31;
+     if (((rd(0) >> 16) & 255) >= 3 || count < 8 || ncpt < 1 || !rd(b + 0x18))
+--- /dev/null
++++ b/device/drivers/PongPower/ThorActiveTcs.h
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// Thor APSS DRV2. The vendor FDT allocates 3 ACTIVE, 2 SLEEP, 2 WAKE,
++// and 1 FAST_PATH in this order. powerLock serializes every Thor AP sender.
++struct ThorActiveTcs {
++    static constexpr unsigned irqEnable = 0xd00, irqStatus = 0xd04, irqClear = 0xd08;
++    static constexpr unsigned mode = 1u << 16, trigger = 1u << 24;
++    static constexpr unsigned completed = (1u << 16) | (1u << 8);
++    static constexpr unsigned base(unsigned id) { return 0xd00 + id * 0x2a0; }
++    uint32_t version = 0, caps = 0, irqMask = 0, pending = 0;
++    unsigned idleMask = 0, enabledMask = 0, armedMask = 0;
++    bool retained = false;
++    int selected = -1;
++
++    template<class Io>
++    const char *vote(Io &io, uint32_t address, uint32_t value)
++    {
++        selected = -1;
++        if (retained) return "prior-transaction-retained";
++        caps = io.read(0xc);
++        const unsigned commands = (caps >> 27) & 31;
++        version = io.read(0);
++        const unsigned major = (version >> 16) & 255;
++        if (major == 0 || major >= 3 || ((caps >> 12) & 63) < 8 || !commands || commands > 16)
++            return "layout-unverified";
++
++        pending = io.read(irqStatus);
++        irqMask = io.read(irqEnable);
++        idleMask = enabledMask = armedMask = 0;
++        for (unsigned id = 0; id < 3; ++id) {
++            const unsigned b = base(id);
++            const unsigned enabled = io.read(b + 0x1c);
++            const unsigned ctl = io.read(b + 0x14);
++            const bool idle = io.read(b + 0x18) != 0;
++            if (idle) idleMask |= 1u << id;
++            if (enabled) enabledMask |= 1u << id;
++            if (ctl & ~mode) armedMask |= 1u << id;
++            if (enabled >> commands || (!idle && !enabled)) return "active-state-unverified";
++            for (unsigned i = 0; i < commands; ++i) {
++                if ((enabled & (1u << i)) && io.read(b + 0x34 + 20 * i) == address)
++                    return "active-address-in-use";
++            }
++            if (selected < 0 && idle && !enabled && !(pending & (1u << id)) && !(ctl & ~mode))
++                selected = int(id);
++        }
++        if (selected < 0) return "no-empty-active-slot";
++        const unsigned b = base(unsigned(selected)), bit = 1u << selected;
++        const unsigned ctl = io.read(b + 0x14);
++        if ((ctl & ~mode) || !io.read(b + 0x18) || io.read(b + 0x1c) || (io.read(irqStatus) & bit))
++            return "active-slot-changed";
++        const unsigned oldWait = io.read(b + 0x10);
++        const bool irqWasEnabled = (io.read(irqEnable) & bit) != 0;
++        // After touching a slot, any ambiguous failure quarantines the sender
++        // for this boot. Never abort, clear, or reissue an uncertain vote.
++        retained = true;
++        auto sync = [&](unsigned reg, unsigned data) {
++            io.write(reg, data);
++            for (unsigned n = 0; n < 1000; ++n) {
++                if (io.read(reg) == data) return true;
++                io.delay();
++            }
++            return false;
++        };
++        if (irqWasEnabled) {
++            io.write(irqEnable, io.read(irqEnable) & ~bit);
++            if (io.read(irqEnable) & bit) return "irq-mask-unconfirmed";
++        }
++        if (!sync(b + 0x14, ctl & ~trigger) || !sync(b + 0x14, 0))
++            return "disarm-unconfirmed";
++        io.write(b + 0x30, 0x10108); // 8 bytes, WRITE and response requested
++        io.write(b + 0x34, address);
++        io.write(b + 0x38, value);
++        io.write(b + 0x10, 1);
++        if (!sync(b + 0x1c, 1) || !sync(b + 0x14, mode)) return "arm-unconfirmed";
++        io.write(b + 0x14, mode | trigger);
++
++        bool progressed = false;
++        for (unsigned n = 0; n < 10000; ++n) {
++            const unsigned status = io.read(b + 0x3c);
++            const bool idle = io.read(b + 0x18) != 0;
++            if (!idle || (status & completed) != completed) progressed = true;
++            else if (progressed || (io.read(irqStatus) & bit)) {
++                if (!sync(b + 0x14, mode) || !sync(b + 0x14, 0) || !sync(b + 0x1c, 0))
++                    return "retirement-unconfirmed";
++                io.write(irqClear, bit);
++                if ((io.read(irqStatus) & bit) || !sync(b + 0x10, oldWait) || !sync(b + 0x14, ctl))
++                    return "retirement-unconfirmed";
++                if (irqWasEnabled) {
++                    io.write(irqEnable, io.read(irqEnable) | bit);
++                    if (!(io.read(irqEnable) & bit)) return "irq-restore-unconfirmed";
++                }
++                retained = false;
++                return nullptr;
++            }
++            io.delay();
++        }
++        return "response-timeout-retained";
++    }
++};
+--- a/device/drivers/PongPower/README.md
++++ b/device/drivers/PongPower/README.md
+@@ -4,7 +4,7 @@
+ 
+ ## 适配硬件
+ 
+-- SM8475 APSS：SMEM `80900000/200000`、TCSR mutex3 `1f43000`、IPCC `ed18000` / INTID261、AOSS `c300000`；APSS DRV2 用 active TCS4（GPU 独占 TCS3）
++- SM8475 APSS：SMEM `80900000/200000`、TCSR mutex3 `1f43000`、IPCC `ed18000` / INTID261、AOSS `c300000`；Thor APSS DRV2 的 active TCS 为 0–2，sleep 为 3–4，wake 为 5–6
+ - LPASS ADSP：PAS1、40 MiB 预留内存、SMP2P 与 GLINK
+ - 音频：GENI I2C `a94000`（`qupv3_se13_i2c_active`，GPIO48/49），TFA9873 双功放地址 `0x34/0x35`，复位 GPIO1/89，WCD938x，tertiary MI2S SD1
+ - 电池/充电器：按 NothingOSS `qti_battery_charger.c` 的单电池属性编号解码，不写充电限值
+@@ -26,7 +26,7 @@
+ - `PongAdsp.cpp`：手机自身 signed ADSP 固件、PAS1、40 MiB 预留内存、SMP2P、GLINK、ready/fatal 通知和有界等待。
+ - 实际 SMEM `80900000/200000`、TCSR mutex3 `1f43000`、IPCC `ed18000` / INTID261、AOSS `c300000`。不使用 Sheng 的 SM8550 IPCC、固件或 PAS36 DTB。
+ - 通过 `gPhysBase/gPhysSize` 检查 DarwinBoot 实际 RAM 所有权；若覆盖 ADSP carveout，停止加载，不覆盖 XNU RAM。
+-- 电源请求与 WLAN 共用 APSS active TCS4 的 IOLock；GPU 的 active TCS3 保持独立。只保留启动 minima，不在 handover 时降掉共享电源投票。
++- Thor 的 GPU 父电源和调制解调器共用 powerLock。每次只选取现场确认空闲的 active TCS，不确定完成的事务保留到重启。只保留启动 minima，不在 handover 时降掉共享电源投票。
+ - `PongBattery.cpp` / `ShengBattmgr.c`：沿用 UniXNU 协议 API，以 NothingOSS `qti_battery_charger.c` 的单电池属性编号解码；不访问 Xiaomi BOARD_GET 扩展、不写充电限值。
+ - `PongAudio.cpp`：`adsp_apps`、APM speaker/playback graph、TFA9873 配置、独立 SID1801 DMA 和输出环；只有真实初始化完成才发布 `PongAudio`。尚无真机播放成功记录。
+ 

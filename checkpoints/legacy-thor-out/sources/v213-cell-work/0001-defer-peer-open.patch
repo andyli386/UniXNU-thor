@@ -1,0 +1,182 @@
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -6,16 +6,28 @@
+ enum Command : uint16_t { Open=2, Close=3, OpenAck=4, CloseAck=11 };
+ enum class Result { Waiting, Closed, EarlyClose, Blocked, Invalid, Epoch, NoVersion, Timeout };
+ constexpr uint16_t LocalId=1; // First and only channel on this cold, exclusively owned edge.
++constexpr unsigned MaxDeferred=4, MaxName=64;
++struct DeferredOpen {
++    uint16_t cid{}, priority{};
++    unsigned length{};
++    char name[MaxName]{};
++};
+ struct Record {
+     bool tx;
+     uint16_t cmd, cid;
+     uint32_t txHead, rxTail;
++    unsigned held{};
+ };
+ struct Session {
+     uint32_t txHead{}, rxTail{}, prevTxTail{}, prevRxHead{}, openEnd{}, ackEnd{}, closeEnd{};
+     uint16_t remoteId{}, blockedCmd{0xffff};
+     bool localAck{}, established{}, remoteClose{}, localCloseAck{}, bound{};
+-    Record log[8]{};
++    DeferredOpen deferred[MaxDeferred]{};
++    unsigned heldCount{};
++    bool sawBlockedOpen{};
++    uint16_t blockedId{}, blockedNameLength{}, blockedPriority{};
++    uint32_t blockedAvailable{};
++    Record log[8+MaxDeferred]{};
+     unsigned count{};
+ };
+ inline bool begin(Session &s,const ThorMssVersion::Session &v,ThorMssVersion::State result) {
+@@ -30,7 +42,17 @@
+     return true;
+ }
+ struct Packet {
+-    uint32_t word{}, param{}, nameLow{}, nameHigh{};
++    uint32_t word{}, param{}, name[MaxName/4]{};
++    uint8_t octet(unsigned i) const { return uint8_t(name[i/4]>>(8*(i%4))); }
++    bool validName() const {
++        const unsigned n=nameLength();
++        if (n<2 || n>MaxName || octet(n-1)) return false;
++        for (unsigned i=0;i+1<n;i++) if(octet(i)<33 || octet(i)>126) return false;
++        return true;
++    }
++    bool isRouter() const {
++        return nameLength()==7 && name[0]==0x52435049 && (name[1]&0x00ffffff)==0x5254;
++    }
+     uint32_t length{};
+     unsigned nameLength() const { return param & 0xffffu; } // OPEN encodes priority in the upper half.
+     unsigned cmd() const { return word & 0xffff; }
+@@ -44,17 +66,18 @@
+     packet.word=p.read(at);
+     packet.param=p.read(at+4);
+     packet.length=8;
+-    if (packet.cmd()==Open && packet.nameLength()==7) {
+-        if (avail<16) { packet.length=0; return packet; }
+-        packet.length=16;
+-        packet.nameLow=p.read(at+8);
+-        packet.nameHigh=p.read(at+12);
++    if (packet.cmd()==Open && packet.nameLength()>=2 && packet.nameLength()<=MaxName) {
++        const uint32_t padded=(packet.nameLength()+7u)&~7u;
++        if (avail<8+padded) { packet.length=0; return packet; }
++        packet.length+=padded;
++        for (unsigned i=0;i<padded/4;i++) packet.name[i]=p.read(at+8+i*4);
+     }
+     return packet;
+ }
+ inline bool samePacket(const Packet &a,const Packet &b) {
+-    return a.word==b.word && a.param==b.param && a.nameLow==b.nameLow &&
+-           a.nameHigh==b.nameHigh && a.length==b.length;
++    if (a.word!=b.word || a.param!=b.param || a.length!=b.length) return false;
++    for (unsigned i=0;i<MaxName/4;i++) if (a.name[i]!=b.name[i]) return false;
++    return true;
+ }
+ inline bool geometry(const QcomMssGlinkSample &r,const QcomMssGlinkSample &v,const Session &s) {
+     if (!ThorMssVersion::sameLocal(r,v) || r.present!=7 || r.rx_offset!=v.rx_offset ||
+@@ -83,7 +106,7 @@
+         return p.live() ? (s.established ? Result::Closed : Result::EarlyClose) : Result::Epoch;
+ 
+     uint16_t tx=0, cid=0;
+-    bool consume=false;
++    bool consume=false, defer=false, blockedOpen=false;
+     Packet packet{};
+     // Revoke promptly even if unrelated messages have arrived since the ACK.
+     if (!s.closeEnd && s.openEnd && (s.established || s.remoteClose)) {
+@@ -94,9 +117,18 @@
+         const uint16_t id=packet.cid();
+         switch (packet.cmd()) {
+         case Open:
+-            if (packet.nameLength()!=7 || packet.nameLow!=0x52435049 ||
+-                (packet.nameHigh & 0x00ffffff)!=0x5254) {
+-                s.blockedCmd=Open;return Result::Blocked;
++            if (!packet.validName()) { blockedOpen=true;break; }
++            for (unsigned i=0;i<s.heldCount;i++) {
++                if (s.deferred[i].cid==id) return Result::Invalid;
++            }
++            if (!packet.isRouter()) {
++                if (s.ackEnd && s.remoteId==id) return Result::Invalid;
++                if (s.heldCount==MaxDeferred) { blockedOpen=true;break; }
++                // Keep the peer's request pending without binding or acknowledging
++                // its service. This edge is exclusively owned until PAS teardown.
++                defer=true;
++                if (!s.openEnd && !s.remoteClose) { tx=Open;cid=LocalId; }
++                break;
+             }
+             if (s.ackEnd || s.closeEnd) return Result::Invalid;
+             tx=OpenAck; cid=id; break;
+@@ -116,7 +148,7 @@
+         default:
+             s.blockedCmd=uint16_t(packet.cmd()); return Result::Blocked;
+         }
+-        consume=true;
++        consume=!blockedOpen;
+     } else if (s.remoteClose && !s.openEnd && tail==s.txHead) {
+         // The peer closed its half before we advertised a local channel.
+         return Result::EarlyClose;
+@@ -124,7 +156,7 @@
+         tx=Open; cid=LocalId;
+     } else return Result::Waiting;
+     const uint32_t txBytes=tx==Open ? 16 : (tx ? 8 : 0);
+-    if (s.count+unsigned(consume)+unsigned(tx!=0)>8) return Result::Invalid;
++    if (s.count+unsigned(consume)+unsigned(tx!=0)>8+MaxDeferred) return Result::Invalid;
+     if (tx && (r.size[1]-(s.txHead-tail)<txBytes+16 || s.txHead+txBytes>=r.size[1]))
+         return Result::Waiting;
+     QcomMssGlinkSample check{};
+@@ -132,15 +164,31 @@
+     if (rc==QcomSmemUnstable) return Result::Waiting;
+     if (rc || !geometry(check,v.ring,s)) return Result::Epoch;
+     if (!ThorMssVersion::sameSample(r,check)) return Result::Waiting;
+-    if (consume && !samePacket(packet,peek(p,check))) return Result::Epoch;
++    if ((consume || blockedOpen) && !samePacket(packet,peek(p,check))) return Result::Epoch;
+     if (!p.live()) return Result::Epoch;
+     if (!p.inTime()) return Result::Timeout;
++    if (blockedOpen) {
++        s.blockedCmd=Open;
++        s.sawBlockedOpen=true;
++        s.blockedId=packet.cid();
++        s.blockedNameLength=uint16_t(packet.nameLength());
++        s.blockedPriority=uint16_t(packet.param>>16);
++        s.blockedAvailable=r.cursor[3]-r.cursor[2];
++        return Result::Blocked;
++    }
+     if (consume) {
++        if (defer) {
++            auto &held=s.deferred[s.heldCount++];
++            held.cid=packet.cid();
++            held.priority=uint16_t(packet.param>>16);
++            held.length=packet.nameLength();
++            for (unsigned i=0;i<held.length;i++) held.name[i]=char(packet.octet(i));
++        }
+         p.beforeConsume();
+         s.rxTail+=packet.length;
+         p.write(r.desc_offset+8,s.rxTail);
+-        s.log[s.count++]={false,uint16_t(packet.cmd()),packet.cid(),s.txHead,s.rxTail};
+-        switch (packet.cmd()) {
++        s.log[s.count++]={false,uint16_t(packet.cmd()),packet.cid(),s.txHead,s.rxTail,defer?s.heldCount:0};
++        if (!defer) switch (packet.cmd()) {
+         case Open:s.remoteId=packet.cid();break;
+         case OpenAck:s.localAck=true;break;
+         case Close:s.remoteClose=true;break;
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -65,9 +65,18 @@
+         }
+         for(unsigned i=0;i<channel.count;i++) {
+             const auto &event=channel.log[i];
++            if (event.held) {
++                const auto &held=channel.deferred[event.held-1];
++                IOLog("THOR IPCRTR V213: frame=%u op=hold cmd=2 cid=%u len=%u priority=%u name=%s tx_head=%u rx_tail=%u\n",
++                      i+1,held.cid,held.length,held.priority,held.name,event.txHead,event.rxTail);
++                continue;
++            }
+             IOLog("THOR IPCRTR V212: frame=%u op=%s cmd=%u cid=%u tx_head=%u rx_tail=%u\n",
+                   i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.txHead,event.rxTail);
+         }
++        if (channel.sawBlockedOpen)
++            IOLog("THOR IPCRTR V213: held_head cid=%u len=%u priority=%u available=%u\n",
++                  channel.blockedId,channel.blockedNameLength,channel.blockedPriority,channel.blockedAvailable);
+         IOLog("THOR IPCRTR V212: final=%s established=%u rcid=%u local_ack=%u remote_close=%u close_ack=%u blocked_cmd=%u tx_head=%u tx_tail=%u rx_tail=%u rx_head=%u\n",
+               name,unsigned(channel.established),channel.remoteId,unsigned(channel.localAck),unsigned(channel.remoteClose),
+               unsigned(channel.localCloseAck),channel.blockedCmd,channel.txHead,channel.prevTxTail,channel.rxTail,channel.prevRxHead);

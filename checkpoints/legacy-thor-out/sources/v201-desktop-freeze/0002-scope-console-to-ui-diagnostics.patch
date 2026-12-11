@@ -1,0 +1,87 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6392,14 +6392,28 @@
+ static void
+ thor_stage_console_v172(proc_t p)
+ {
+-	int error = thor_stage_data_payload(p, "/private/var/pong", THOR_CONSOLE_V172_STAGE_PATH,
+-	    thor_console_v172_payload, sizeof(thor_console_v172_payload), false);
++	int error = ENOTSUP;
++#ifdef THOR_APP_INSTALLER_PAYLOAD
++	vfs_context_t context = vfs_context_current();
++	vnode_t data = NULLVP, directory = NULLVP;
++	error = vnode_lookup("/private/var", VNODE_LOOKUP_NOFOLLOW_ANY, &data, context);
++	if (!error) error = thor_stage_check_directory(data, 0, 0, 0);
++	if (!error) {
++		error = thor_stage_ensure_directory(data, "thor-console-v201", 0, 0, 0755, &directory);
++	}
++	if (directory) vnode_put(directory);
++	if (data) vnode_put(data);
++	if (!error) {
++		error = thor_stage_data_payload(p, "/private/var/thor-console-v201", THOR_CONSOLE_V172_STAGE_PATH,
++		    thor_console_v172_payload, sizeof(thor_console_v172_payload), true);
++	}
++#endif
+ 	if (error) {
+-		printf("THOR CONSOLE V172: stage failed error=%d\n", error);
++		printf("THOR CONSOLE V201: stage failed error=%d\n", error);
+ 		return;
+ 	}
+ 	__atomic_store_n(&thor_console_v172_ready, 1, __ATOMIC_RELEASE);
+-	printf("THOR CONSOLE V172: staged %s bytes=%zu\n", THOR_CONSOLE_V172_STAGE_PATH,
++	printf("THOR CONSOLE V201: staged %s bytes=%zu\n", THOR_CONSOLE_V172_STAGE_PATH,
+ 	    sizeof(thor_console_v172_payload));
+ }
+ #endif
+@@ -6558,20 +6572,38 @@
+ 		}
+ 	}
+ #ifdef THOR_CONSOLE_V172_STAGE_PATH
+-	static const char target[] = "runningboardd";
++	/* Each process already has the signed UI adapter. Append the matching
++	 * diagnostic once, after its signed payload has been staged on Data. */
++	static const struct {
++		const char *name;
++		size_t length;
++		const char *path;
++	} targets[] = {
++		{ "runningboardd", sizeof("runningboardd") - 1, "/usr/libexec/runningboardd" },
++		{ "backboardd", sizeof("backboardd") - 1, "/usr/libexec/backboardd" },
++		{ "SpringBoard", sizeof("SpringBoard") - 1, "/System/Library/CoreServices/SpringBoard.app/SpringBoard" },
++	};
+ 	static const char library[] = THOR_CONSOLE_V172_STAGE_PATH;
+-	if (any && used + 1 + sizeof(library) <= size &&
+-	    __atomic_load_n(&thor_console_v172_ready, __ATOMIC_ACQUIRE) &&
+-	    imgp->ip_ndp->ni_cnd.cn_namelen == sizeof(target) - 1 &&
+-	    !memcmp(name, target, sizeof(target) - 1)) {
+-		char path[64];
+-		int path_length = sizeof(path);
+-		if (imgp->ip_vp && vn_getpath(imgp->ip_vp, path, &path_length) == 0 &&
+-		    !strcmp(path, "/usr/libexec/runningboardd") &&
+-		    !__atomic_exchange_n(&thor_console_v172_tried, 1, __ATOMIC_ACQ_REL)) {
+-			env[used++] = ':';
+-			memcpy(env + used, library, sizeof(library));
+-			printf("THOR CONSOLE V172: runningboardd diagnostic armed\n");
++	const size_t console_size = used + 1 + sizeof(library);
++	if (any && console_size <= size && imgp->ip_vp &&
++	    imgp->ip_argspace >= console_size + 2 * sizeof(uint64_t) &&
++	    imgp->ip_strspace >= console_size + 2 * sizeof(uint64_t) &&
++	    __atomic_load_n(&thor_console_v172_ready, __ATOMIC_ACQUIRE)) {
++		for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
++			if (imgp->ip_ndp->ni_cnd.cn_namelen != targets[i].length ||
++			    memcmp(name, targets[i].name, targets[i].length)) continue;
++			char path[128];
++			int path_length = sizeof(path);
++			const unsigned bit = 1U << i;
++			if (vn_getpath(imgp->ip_vp, path, &path_length) == 0 &&
++			    !strcmp(path, targets[i].path) &&
++			    !(__atomic_fetch_or(&thor_console_v172_tried, bit, __ATOMIC_ACQ_REL) & bit)) {
++				env[used++] = ':';
++				memcpy(env + used, library, sizeof(library));
++				used += sizeof(library) - 1;
++				printf("THOR CONSOLE V201: %s diagnostic armed\n", targets[i].name);
++			}
++			break;
+ 		}
+ 	}
+ #endif

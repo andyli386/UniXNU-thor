@@ -1,0 +1,111 @@
+--- a/device/drivers/ArmCpu/PongCpuPolicy.h
++++ b/device/drivers/ArmCpu/PongCpuPolicy.h
+@@ -101,6 +101,24 @@
+           v.normal,d.khz[v.normal],v.selected,d.khz[v.selected],v.readback,v.cap,v.limit);
+     v.pending=false;
+ }
++// Only the governor worker touches this record. Start over on a newer input
++// event; a quiet interval usually leaves the finger-up timestamp that UIKit saw.
++struct InputSample {
++    uint64_t touch=0,first=0,last=0;
++    unsigned count=0,fast=0,load[3]{},initial[3]{},peak[3]{},cap[3]{};
++};
++static uint64_t micros(uint64_t ticks)
++{
++    uint64_t ns;absolutetime_to_nanoseconds(ticks,&ns);return ns/1000;
++}
++static void reportInputSample(const InputSample &s)
++{
++    IOLog("THOR CPU V224: touch_us=%llu first_us=%llu last_us=%llu n=%u fast=%u "
++          "load=%u/%u/%u initial_khz=%u/%u/%u peak_khz=%u/%u/%u min_cap_khz=%u/%u/%u\n",
++          (unsigned long long)micros(s.touch),(unsigned long long)micros(s.first),(unsigned long long)micros(s.last),
++          s.count,s.fast,s.load[0],s.load[1],s.load[2],s.initial[0],s.initial[1],s.initial[2],
++          s.peak[0],s.peak[1],s.peak[2],s.cap[0],s.cap[1],s.cap[2]);
++}
+ static void worker(void *,wait_result_t)
+ {
+     IOSleep(3000);
+@@ -135,21 +153,35 @@
+     }
+     uint64_t idle[8];for(unsigned c=0;c<8;++c)idle[c]=pong_cpu_idle_mach(c);
+     // A recent input can shorten the ramp on an already saturated domain.
+-    // Sample the same idle counters at the original cadence and use the LUT/LMh
+-    // limits below for every vote. Idle domains receive no touch-only votes.
+-    constexpr unsigned sampleMs=32;
++    // The main thread can start navigation well after sendEvent returns.
++    // Sample a recent busy interval at the 120-Hz panel's frame scale. A
++    // wakeup alone never requests a higher row, and base polling resumes
++    // immediately when input expires or every sampled domain is lightly loaded.
++    constexpr unsigned sampleMs=32, interactiveSampleMs=8;
++    unsigned nextSampleMs=sampleMs,inputReports=0;
++    InputSample inputSample{};
+     uint64_t touchWindow=0,receiptSpacing=0;
+     if(thorDemandDefault && &pong_touch_last_event_time) {
+-        clock_interval_to_absolutetime_interval(2*sampleMs,NSEC_PER_MSEC,&touchWindow);
++        clock_interval_to_absolutetime_interval(8*sampleMs,NSEC_PER_MSEC,&touchWindow);
+         clock_interval_to_absolutetime_interval(15000,NSEC_PER_MSEC,&receiptSpacing);
+     }
+     uint64_t stamp=mach_absolute_time();
+     for(;;) {
+-        IOSleep(sampleMs);
++        const unsigned intervalMs=nextSampleMs;
++        IOSleep(intervalMs);
+         const uint64_t touch=touchWindow ? pong_touch_last_event_time() : 0;
+         const uint64_t now=mach_absolute_time(),elapsed=now-stamp;stamp=now;
+         if(!elapsed)continue;
+         const bool interactive=touch && touch<=now && now-touch<touchWindow;
++        nextSampleMs=sampleMs;
++        if(touch!=inputSample.touch)inputSample=InputSample{};
++        if(interactive && inputReports<48) {
++            if(!inputSample.count){inputSample.touch=touch;inputSample.first=now;}
++            inputSample.last=now;++inputSample.count;
++            if(intervalMs==interactiveSampleMs)++inputSample.fast;
++        } else if(inputSample.count) {
++            reportInputSample(inputSample);++inputReports;inputSample=InputSample{};
++        }
+         unsigned busy[8]{};bool valid[8]{};
+         for(unsigned c=0;c<8;++c) {
+             const uint64_t value=pong_cpu_idle_mach(c);
+@@ -166,6 +198,7 @@
+                 sampled=true;if(busy[c]>load)load=busy[c];
+             }
+             if(!sampled)continue;
++            if(interactive && load>=80)nextSampleMs=interactiveSampleMs;
+             const unsigned current=d.regs[0x320/4];
+             if(current>=d.levels){d.live=false;continue;}
+             unsigned freq=d.khz[current];if(!freq)freq=d.cap_khz;
+@@ -177,6 +210,13 @@
+                 const unsigned hardware=(d.regs[0x20/4]&255)*19200u;
+                 if(hardware && hardware<cap)cap=hardware;
+             }
++            if(inputSample.count) {
++                const unsigned i=unsigned(&d-domains);
++                if(!inputSample.cap[i])inputSample.initial[i]=d.khz[current];
++                if(freq>inputSample.peak[i] && d.khz[current])inputSample.peak[i]=freq;
++                if(load>inputSample.load[i])inputSample.load[i]=load;
++                if(!inputSample.cap[i] || cap<inputSample.cap[i])inputSample.cap[i]=cap;
++            }
+             unsigned selected=40,last=40;
+             for(unsigned i=0;i<d.levels;++i)if(d.khz[i] && d.khz[i]<=cap) {
+                 last=i;if(d.khz[i]>=requested){selected=i;break;}
+@@ -184,7 +224,10 @@
+             if(selected==40)selected=last;
+             if(selected==40){d.down=0;continue;}
+             if(selected==current){d.down=0;request(d,selected);continue;}
+-            if(d.khz[selected]<freq && ++d.down<4)continue;
++            // Hardware already clamps a limited domain; stop requesting a
++            // row above its reported ceiling without waiting for four samples.
++            // An ordinary reduction still needs four consecutive lower votes.
++            if(d.khz[selected]<freq && !(thorDemandDefault && cap<freq) && ++d.down<4)continue;
+             d.down=0;
+             request(d,selected);
+             // Record only a real upward write whose old policy would have
+@@ -225,7 +268,7 @@
+         if(PE_parse_boot_argn("arp0",board,sizeof board) && !strcmp(board,"thor")) {
+             mode=1;
+             thorDemandDefault=true;
+-            IOLog("THOR CPU V211: governor=load source=thor-default sample_ms=32 down_samples=4\n");
++            IOLog("THOR CPU V211: governor=load source=thor-default sample_ms=32 down_samples=4 touch_window_ms=256 busy_sample_ms=8\n");
+         }
+     }
+     if(!mode)return;

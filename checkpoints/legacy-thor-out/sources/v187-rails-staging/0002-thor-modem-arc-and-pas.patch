@@ -1,0 +1,811 @@
+diff --git a/PongPlatformResources.cpp b/PongPlatformResources.cpp
+index b9c665c..65156d1 100644
+--- a/PongPlatformResources.cpp
++++ b/PongPlatformResources.cpp
+@@ -10,15 +10,20 @@
+ #include "QcomScm.h"
+ #include "QcomSmem.h"
+ #include "ThorModemIcc.h"
++#include "ThorModemArc.h"
+ #include "ThorModemDdrStats.h"
+ #include "ThorModemAoss.h"
+ #include "ThorModemAossChannel.h"
+ 
++extern "C" void pong_thor_pas4_resources_ready(void);
++
+ namespace {
+ static void thorModemDdrSample();
+ static void thorModemRequestLoadState(ThorAossPrerequisite);
+ IOLock *aossLock;
+ IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
++ThorModemArc modemArc{};
++ThorModemCmdDb modemArcInputs{};
+ IOMemoryMap *rscMap;
+ volatile uint8_t *rsc;
+ 
+@@ -264,6 +269,14 @@ void thorModemPowerPreflight()
+                 __asm__ volatile("dmb oshld" ::: "memory");
+                 ThorModemCmdDb records{};
+                 const auto status = thorModemCmdDbRead(snapshot, kThorCmdDbBytes, records);
++                if (status == kThorCmdOk) {
++                    pong_rpmh_init();
++                    if (powerLock) {
++                        IOLockLock(powerLock);
++                        modemArcInputs = records;
++                        IOLockUnlock(powerLock);
++                    }
++                }
+                 ThorModemBcmPaths paths{};
+                 const auto bcmStatus = thorModemReadBcmPaths(snapshot, kThorCmdDbBytes, paths);
+                 IOFreeData(snapshot, kThorCmdDbBytes);
+@@ -466,6 +479,28 @@ static void thorModemDdrSample()
+               after.rows[i + 4], after.rows[i + 5]);
+ }
+ 
++// Acquire a boot-lifetime minimum only for the three Cape ARC resources.
++// The crypto/rproc BCM path has different packing/aggregation and ownership.
++static bool thorModemAcquireRails()
++{
++    pong_rpmh_init();
++    if (!powerLock) {
++        IOLog("THOR MODEM ARC V187: state=owner-unavailable\n");
++        return false;
++    }
++    IOLockLock(powerLock);
++    const auto demand = modemArcInputs;
++    auto result = modemArc.acquire(demand, [](uint32_t address, uint32_t level) {
++        return mapped() && rawVote(address, level);
++    });
++    IOLockUnlock(powerLock);
++    IOLog("THOR MODEM ARC V187: state=%s prior_ack=%#x write_attempt=%#x satisfied=%#x "
++          "cx=%u mss=%u xo=%u modem_min=%d/%d/%d\n", result.state, result.inherited, result.sent,
++          result.acknowledged, result.level[0], result.level[1], result.level[2],
++          demand.cx.corner, demand.mss.corner, demand.xo.corner);
++    return result.acknowledged == 7;
++}
++
+ // A signed metadata readback and a usable AP/MSS control link precede this
+ // boot's one modem load vote. AOP clearing the mailbox is a transport ACK;
+ // the PAS owner will still need rails, segment loading, authentication and READY.
+@@ -497,6 +532,7 @@ static void thorModemRequestLoadState(ThorAossPrerequisite event)
+     IOLog("THOR MODEM LOAD V186: request=on bytes=%u published=%u ack=%u result=%s attempt=1 elapsed_us=%llu\n",
+           unsigned(sizeof(kThorModemOnPacket)), unsigned(published), unsigned(!result),
+           result ? result : "aop-consumed", (unsigned long long)(elapsedNs / 1000));
++    if (!result && thorModemAcquireRails()) pong_thor_pas4_resources_ready();
+ }
+ 
+ /* Revalidate the AP/MSS partition under hardware mutex 3. Ring the stock
+@@ -826,7 +862,9 @@ extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value) {
+     pong_rpmh_init();
+     if (!powerLock) return false;
+     IOLockLock(powerLock);
+-    bool ok = mapped() && rawVote(address, value);
++    bool ok = modemArc.legacy(address, value, [](uint32_t addr, uint32_t level) {
++        return mapped() && rawVote(addr, level);
++    });
+     IOLockUnlock(powerLock);
+     return ok;
+ }
+@@ -849,3 +887,5 @@ extern "C" bool pong_scm_call_lock(void) {
+ extern "C" void pong_scm_call_unlock(void) {
+     if(scmCallLock)IOLockUnlock(scmCallLock);
+ }
++
++#include "ThorPas4Kernel.inc"
+diff --git a/README.md b/README.md
+index 13ca57c..24e4c4e 100644
+--- a/README.md
++++ b/README.md
+@@ -53,6 +53,12 @@ SID1801 的 DMA 映射，尚未完成 graph。services46 合并官方 power.md
+ 等待真实 MEM_MAP_DONE/handle，不能把普通 ACK 当成映射完成。HAL 继续
+ 在 staged 目录，未据此宣称系统播放已接通。
+ 
++## Thor 的 PAS4 会话
++
++Thor 收到本次 AOP modem 加载回执和 CX、MSS、XO 的资源回执后，在独立线程检查原厂 MPSS 保留区、签名元数据与当前 STOP/READY。驱动注册 SCM 的上升沿 SPI 930（GIC INTID 962），通过标准 PAS 接口提交 INIT_IMAGE 和 MEM_SETUP。两个调用均由安全固件接受后才会将 stock 镜像的校验段和 BSS 写入保留区。日志保留原始 SMC 与服务返回值，并报告写入和清零的字节数。
++
++WAITQ 中断仅调度读取工作；共享 SCM 锁在等中断和 EBUSY 退避前释放。迟到的唤醒可继续原来的令牌。本次冷启动由一个工作线程持有签名元数据和保留区，加载失败也保留该会话。后续执行 AUTH_AND_RESET 仍需补齐运行时资源与主机 RMTFS 服务。
++
+ ## 许可
+ 
+ `LICENSE` 为 BSD-2-Clause-Patent。每个源文件的 SPDX 声明为准。
+@@ -67,3 +73,5 @@ Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经
+ PAS4 元数据阶段，PongPower 通过已建立的 AOSS 通道请求 AOP 更新原厂 DDR 投票表。收到清空邮箱的回执后，校验共享表布局并两次读取其 18 个 DRV 统计项。它们反映各 DRV 的 DDR 状态，软件仍须另外取得每项 HLOS BCM 当前投票，才能可靠地申请共享资源并在释放时保留外部持有者。
+ 
+ Thor 的签名元数据和 AP/MSS 通道预检均完成后，若本机 428 的 STOP 为 0 且远端 435 尚未发布，驱动通过同一 AOSS 邮箱发一次原厂 Cape 的 64 字节 modem `load_state=on` 请求。日志区分发布、AOP 清空邮箱和超时。未消费的请求仍由 AOP 持有；收到回执后保留本次启动的加载请求，后续由基带启动流程接管。本阶段并不执行 PAS4 认证。握手、DDR 和 modem 请求共用同一事务锁。若其他构建启用了独立 ADSP 邮箱所有者，Thor 发送路径自动退出。
++
++AOP 消费 modem 上电请求后，Thor 在共享 TCS4 的锁内为 CX、MSS 和 XO 保留本次启动所需的最低票。先用 CMD DB 核验三条 ARC 地址和实际等级；存在同一 APSS 所有者的已确认票时保留较高值，遇到未知基线时只允许请求该表的最高有效档。提交失败保留已确认的最低票，等待同一启动者接管。日志的 prior_ack、write_attempt、satisfied 掩码按 CX/MSS/XO 从低位排列；modem_min 保留本机三项需求，cx/mss/xo 列出包含继承票的有效档位。GPU 与 WLAN 目前以无客户端标识的同一接口保留包括启动固件在内的共享父域最高档，因此单个较低请求没有解除这份继承票的所有权。BCM 带宽和 PAS4 认证分别验收。
+diff --git a/ThorModemArc.h b/ThorModemArc.h
+new file mode 100644
+index 0000000..bed4349
+--- /dev/null
++++ b/ThorModemArc.h
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "ThorModemCmdDb.h"
++
++// This board's three ACTIVE ARC votes share one APSS DRV. powerLock protects
++// both TCS4 MMIO and the values below, including GPU writes before preflight.
++struct ThorModemArc {
++    struct Vote {
++        uint32_t address;
++        uint32_t ack;
++        // Combined boot-lifetime minimum. The legacy API has no owner
++        // token that could release another consumer's inherited vote.
++        uint32_t retainedFloor;
++        bool known;
++    };
++    Vote votes[3] = {{0x30000, 0, 0, false}, {0x30060, 0, 0, false},
++                     {0x300b0, 0, 0, false}};
++
++    Vote *find(uint32_t address) {
++        for (auto &v : votes) if (v.address == address) return &v;
++        return nullptr;
++    }
++
++    template <class Write>
++    bool legacy(uint32_t address, uint32_t value, Write write) {
++        Vote *v = find(address);
++        if (!v) return write(address, value);
++        const uint32_t effective = value < v->retainedFloor ? v->retainedFloor : value;
++        const bool ok = write(address, effective);
++        v->known = ok;
++        if (ok) v->ack = effective;
++        return ok;
++    }
++
++    struct Result {
++        const char *state;
++        unsigned inherited, sent, acknowledged;
++        uint32_t level[3];
++    };
++
++    // Admission is checked for every rail before publishing any floor.
++    // Never lower a firmware-inherited vote of unknown value. The highest
++    // legal index in the runtime AUX table is the only safe initial request
++    // in that case; fail closed if another board has further performance levels.
++    template <class Write>
++    Result acquire(const ThorModemCmdDb &db, Write write) {
++        Result r{"invalid-cmd-db", 0, 0, 0, {}};
++        const ThorModemRail rails[] = {db.cx, db.mss, db.xo};
++        if (db.version != 1 || db.xo.corner != 3) return r;
++        for (unsigned i = 0; i < 3; ++i) {
++            const auto &rail = rails[i];
++            const auto &vote = votes[i];
++            if (rail.address != vote.address || rail.corner <= 0 ||
++                rail.highest < rail.corner || rail.highest > 15 ||
++                (vote.known && vote.ack > unsigned(rail.highest))) return r;
++            if (!vote.known && rail.corner != rail.highest) {
++                r.state = "baseline-unknown";
++                return r;
++            }
++            r.level[i] = unsigned(rail.corner);
++            if (vote.known && vote.ack >= r.level[i]) {
++                r.inherited |= 1u << i;
++                r.level[i] = vote.ack;
++            }
++        }
++        for (unsigned i = 0; i < 3; ++i) {
++            Vote &v = votes[i];
++            v.retainedFloor = r.level[i];
++            if (!(r.inherited & (1u << i))) {
++                r.sent |= 1u << i;
++                if (!legacy(v.address, v.retainedFloor, write)) {
++                    // An ambiguous late completion is possible; keep this
++                    // startup floor as well as earlier acknowledged votes.
++                    r.state = "vote-failed";
++                    return r;
++                }
++            }
++            r.acknowledged |= 1u << i;
++        }
++        r.state = "held";
++        return r;
++    }
++};
+diff --git a/ThorModemCmdDb.h b/ThorModemCmdDb.h
+index 9e34f8d..654c0ee 100644
+--- a/ThorModemCmdDb.h
++++ b/ThorModemCmdDb.h
+@@ -8,7 +8,7 @@
+  * modem lookup independent of the GPU-only requirements and HFI tables. */
+ struct ThorModemRail {
+     uint32_t address;
+-    int corner;
++    int corner, highest;
+ };
+ struct ThorModemCmdDb {
+     uint32_t version;
+@@ -33,9 +33,9 @@ static uint32_t thorCmdLe32(const uint8_t *p)
+     return uint32_t(thorCmdLe16(p)) | (uint32_t(thorCmdLe16(p + 2)) << 16);
+ }
+ 
+-static int thorCmdCorner(const uint8_t *p, size_t bytes)
++static int thorCmdCorner(const uint8_t *p, size_t bytes, uint16_t nominal, int &highest)
+ {
+-    constexpr uint16_t nominal = 0x180;  // Thor's validated CX/MSS DT request
++    highest = -1;
+     if (!bytes || (bytes & 1) || bytes > 512 || thorCmdLe16(p)) {
+         return -1;
+     }
+@@ -52,6 +52,7 @@ static int thorCmdCorner(const uint8_t *p, size_t bytes)
+             return -1;
+         }
+         previous = level;
++        highest = static_cast<int>(index);
+         if (corner < 0 && level >= nominal) {
+             corner = static_cast<int>(index);
+         }
+@@ -125,11 +126,14 @@ static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, Th
+                         return kThorCmdInvalid;
+                     }
+                 }
+-                const int corner = rail < 2 ? thorCmdCorner(db + start, size) : -1;
++                int highest = -1;
++                // Cape's proxy domains request level 384. XO on is level
++                // 128 (the stock RPMh clock encodes RPMH_ARC_STATE_ON as 3).
++                const int corner = thorCmdCorner(db + start, size, rail == 2 ? 128 : 384, highest);
+                 if (rail < 2 && corner < 0) {
+                     return kThorCmdCornerMissing;
+                 }
+-                rails[rail] = {address, corner};
++                rails[rail] = {address, corner, highest};
+                 seen |= 1U << rail;
+             }
+         }
+diff --git a/ThorPas4Kernel.inc b/ThorPas4Kernel.inc
+new file mode 100644
+index 0000000..3b106d6
+--- /dev/null
++++ b/ThorPas4Kernel.inc
+@@ -0,0 +1,222 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Included by the Thor resource-only translation unit.
++#include <IOKit/IORegistryEntry.h>
++#include <libkern/c++/OSData.h>
++#include <kern/thread.h>
++#include <kern/thread_call.h>
++#include "ThorPas4Session.h"
++
++extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
++using ThorPas4Write = bool (*)(void *, uint64_t, const uint8_t *, uint32_t);
++extern "C" int pong_thor_modem_load_firmware(uint64_t, uint64_t, ThorPas4Write, void *) __attribute__((weak_import));
++
++namespace {
++using ThorPas4::Args;
++using ThorPas4::Result;
++constexpr uint64_t pasBase = 0x8bc00000ULL, pasBytes = 0x13200000;
++constexpr uint32_t scmIntid = 32 + 0x3a2; // Thor live FDT: SPI 930, rising edge
++IOLock *pasEvents;
++ThorPas4::WakeQueues pasQueues;
++thread_call_t pasIrqWork;
++uint32_t pasLaunched;
++bool pasQueueError;
++
++static Result pasSmc(Args args, uint64_t a6)
++{
++    register uint64_t x0 __asm__("x0") = args.function, x1 __asm__("x1") = args.types;
++    register uint64_t x2 __asm__("x2") = args.a, x3 __asm__("x3") = args.b;
++    register uint64_t x4 __asm__("x4") = args.c, x5 __asm__("x5") = 0;
++    register uint64_t x6 __asm__("x6") = a6, x7 __asm__("x7") = 0;
++    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4),
++        "+r"(x5), "+r"(x6), "+r"(x7) :: "x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","cc","memory");
++    return {static_cast<int64_t>(x0), x1, x2, x3, x6};
++}
++
++static Result pasInvoke(Args a)
++{
++    // Serialize the whole A6 continuation chain. WAITQ sleeps and EBUSY
++    // backoff occur in the caller after this shared gate has been released.
++    if (!pong_scm_call_lock()) return {-2005,0,0,0,0};
++    const auto r = ThorPas4::uninterrupted(a,pasSmc);
++    pong_scm_call_unlock();
++    return r;
++}
++static bool pasSignal(uint32_t queue, uint32_t flags)
++{
++    IOLockLock(pasEvents);
++    const bool ok = pasQueues.signal(queue, flags);
++    if (!ok) pasQueueError = true;
++    IOLockWakeup(pasEvents, &pasQueues, false);
++    IOLockUnlock(pasEvents);
++    return ok;
++}
++
++static void pasDrain(void *, void *)
++{
++    // The shipping Cape kernel uses a standard SMC for GET_WQ_CTX and
++    // drains more_pending in work context, outside the hardware handler.
++    for (unsigned n = 0; n < 32; ++n) {
++        const Args get = ThorPas4::waitCommand(ThorPas4::GetContext, 0);
++        Result r = pasInvoke(get);
++        for (unsigned busy = 0; r.status == QCOM_SCM_V2_EBUSY && busy < 20; ++busy) {
++            IOSleep(30);
++            r = pasInvoke(get);
++        }
++        if (r.status || r.value > UINT32_MAX || (r.token != 1 && r.token != 2) ||
++            !pasSignal(uint32_t(r.value), uint32_t(r.token))) {
++            IOLog("THOR PAS4 V187: GET_WQ_CTX status=%lld queue=%llu flags=%llu\n",
++                  (long long)r.status,(unsigned long long)r.value,(unsigned long long)r.token);
++            return;
++        }
++        if (!r.flags) return;
++    }
++    thread_call_enter(pasIrqWork);
++}
++static void pasIrq(void *) { thread_call_enter(pasIrqWork); }
++
++static bool pasWait(uint32_t queue)
++{
++    uint64_t deadline;
++    clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
++    IOLockLock(pasEvents);
++    const bool ok = ThorPas4::waitForWake(pasQueues,queue,pasQueueError,[&](bool timedOut) {
++        if (timedOut) {
++            IOLockSleep(pasEvents, &pasQueues, THREAD_UNINT);
++            return false;
++        }
++        if (IOLockSleepDeadline(pasEvents, &pasQueues, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
++            return false;
++        IOLockUnlock(pasEvents);
++        IOLog("THOR PAS4 V187: waitq=%u stalled, retaining token for late wake\n",queue);
++        IOLockLock(pasEvents);
++        return true;
++    });
++    IOLockUnlock(pasEvents);
++    return ok;
++}
++
++static bool pasCommand(uint32_t cmd, Args args)
++{
++    IOLog("THOR PAS4 V187: state=submit cmd=%u\n",cmd);
++    const auto r = ThorPas4::transact(args, pasInvoke, pasWait, pasSignal, [] { IOSleep(30); });
++    IOLog("THOR PAS4 V187: cmd=%u smc=%lld service=%lld accepted=%u\n",cmd,(long long)r.status,
++          (long long)r.value,unsigned(!r.status && !r.value));
++    if (r.status < -2000)
++        IOLog("THOR PAS4 V187: state=protocol-stopped ctx=%#llx a6=%#llx\n",
++              (unsigned long long)r.token,(unsigned long long)r.a6);
++    return !r.status && !r.value;
++}
++struct PasWindow {
++    IOMemoryMap *map;
++    uint64_t offset, bytes, file, zero;
++};
++static bool pasStore(void *context, uint64_t offset, const uint8_t *source, uint32_t length)
++{
++    auto &w = *static_cast<PasWindow *>(context);
++    if (!length || offset >= pasBytes || length > pasBytes - offset) return false;
++    if (!w.map || offset < w.offset || offset + length > w.offset + w.bytes) {
++        if (w.map) { __asm__ volatile("dsb sy" ::: "memory"); w.map->release(); w.map = nullptr; }
++        w.offset = offset & ~uint64_t(4095);
++        // Amortize mappings across small contiguous FAT clusters without
++        // reserving a contiguous 306 MiB VA window. Store only actual spans.
++        const uint64_t left = pasBytes - w.offset;
++        w.bytes = left < 0x100000 ? left : 0x100000;
++        IODeviceMemory *memory = IODeviceMemory::withRange(pasBase + w.offset, w.bytes);
++        if (!memory) return false;
++        w.map = memory->map(kIOMapAnywhere | kIOMapWriteCombineCache);
++        memory->release();
++        if (!w.map || !w.map->getVirtualAddress() || w.map->getLength() != w.bytes ||
++            offset + length > w.offset + w.bytes) return false;
++    }
++    uint8_t *target = reinterpret_cast<uint8_t *>(w.map->getVirtualAddress()) + (offset - w.offset);
++    if (source) { memcpy(target, source, length); w.file += length; }
++    else { bzero(target,length); w.zero += length; }
++    return true;
++}
++
++static bool pasEdgeConfigured()
++{
++    // armcpu_spi_attach's route word echoes the requested trigger type.
++    // Read the actual distributor configuration on the FDT-validated board.
++    IODeviceMemory *memory = IODeviceMemory::withRange(0x17100000,4096);
++    if (!memory) return false;
++    IOMemoryMap *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
++    memory->release();
++    if (!map) return false;
++    const auto addr = map->getVirtualAddress();
++    const uint32_t cfg = addr && map->getLength() == 4096 ?
++        *reinterpret_cast<volatile uint32_t *>(addr + 0xc00 + 4 * (scmIntid / 16)) : 0;
++    __asm__ volatile("dmb oshld" ::: "memory");
++    map->release();
++    return ((cfg >> (2 * (scmIntid % 16))) & 2) != 0;
++}
++
++static bool pasBoardWindow()
++{
++    // The kernel's metadata lease already verified that all four FDT
++    // carveouts are disjoint from VM. Check the exact MPSS range being mapped.
++    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++    auto data = chosen ? OSDynamicCast(OSData, chosen->getProperty("thor-cellular-profile")) : nullptr;
++    uint32_t words[28]{};
++    const bool found = data && data->getLength() == sizeof(words);
++    if (found) memcpy(words, data->getBytesNoCopy(), sizeof(words));
++    if (chosen) chosen->release();
++    return found && words[2] == 0xc141accf && words[10] == pasBase && words[11] == pasBytes;
++}
++
++static void pasWorker(void *, wait_result_t)
++{
++    thread_set_thread_name(current_thread(),"thor_pas4");
++    uint64_t metadata = 0;
++    uint32_t stop = 0, ready = 0;
++    int host = 0, remote = 0;
++    if (!armcpu_spi_attach || !pong_thor_modem_load_firmware || !PongLowDma::modemMetadataAddress(metadata) ||
++        !metadata || (metadata & 4095) || metadata > 0x100000000ULL - PongLowDma::ModemMetadataBytes ||
++        !pasBoardWindow() || thorReadMss(host,stop,remote,ready) || host != QcomSmemOk ||
++        stop || remote != QcomSmemMissing) {
++        IOLog("THOR PAS4 V187: state=memory-or-cold-owner-unavailable\n");
++        return;
++    }
++    pasEvents = IOLockAlloc();
++    if (!pasEvents) { IOLog("THOR PAS4 V187: state=wait-lock-allocation-failed\n"); return; }
++    pasIrqWork = thread_call_allocate_with_options(pasDrain,nullptr,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
++    if (!pasIrqWork) { IOLockFree(pasEvents); IOLog("THOR PAS4 V187: state=irq-work-allocation-failed\n"); return; }
++    uint32_t route = 0;
++    uint64_t affinity = 0;
++    const IOReturn irq = armcpu_spi_attach(scmIntid,true,pasIrq,nullptr,&route,&affinity);
++    IOLog("THOR PAS4 V187: irq=%u rc=%#x route=%#x\n",scmIntid,unsigned(irq),route);
++    if (irq != kIOReturnSuccess) { thread_call_free(pasIrqWork); IOLockFree(pasEvents); return; }
++    if ((route & 7) != 7 || !pasEdgeConfigured()) {
++        IOLog("THOR PAS4 V187: state=irq-edge-readback-failed\n");
++        return; // The registered IRQ still owns its callback.
++    }
++    PasWindow window{};
++    int rc = 0;
++    const auto stage = ThorPas4::stageImage(metadata,pasBase,pasBytes,pasCommand,[&] {
++        rc = pong_thor_modem_load_firmware(pasBase,pasBytes,pasStore,&window);
++        __asm__ volatile("dsb sy" ::: "memory");
++        if (window.map) window.map->release();
++        return rc == 0;
++    });
++    if (stage == ThorPas4::Stage::InitRejected) return;
++    if (stage == ThorPas4::Stage::MemoryRejected) {
++        IOLog("THOR PAS4 V187: state=init-owned memory-unconfigured\n");
++        return;
++    }
++    // An initialized but unstarted PAS session keeps its metadata and its
++    // carveout for this boot, including on error. Cape SHUTDOWN is a stop
++    // for a running owned session. Never authenticate partial segments.
++    IOLog("THOR PAS4 V187: state=%s file=%llu zero=%llu rc=%d auth-reset=not-issued\n",
++        rc ? "load-failed-owned" : "segments-loaded-owned",
++        (unsigned long long)window.file,(unsigned long long)window.zero,rc);
++}
++}
++
++extern "C" void pong_thor_pas4_resources_ready(void)
++{
++    if (__atomic_exchange_n(&pasLaunched,1U,__ATOMIC_ACQ_REL)) return;
++    thread_t t = THREAD_NULL;
++    const int rc = kernel_thread_start(pasWorker,nullptr,&t);
++    if (rc == KERN_SUCCESS) thread_deallocate(t);
++    else IOLog("THOR PAS4 V187: state=worker-unavailable rc=%d\n",rc);
++}
+diff --git a/ThorPas4Session.h b/ThorPas4Session.h
+new file mode 100644
+index 0000000..edf9825
+--- /dev/null
++++ b/ThorPas4Session.h
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "QcomScm.h"
++
++namespace ThorPas4 {
++constexpr uint32_t WaitService = 0x24, Ack = 1, Resume = 2, GetContext = 3;
++struct Args { uint32_t function, types; uint64_t a, b, c; };
++struct Result { int64_t status; uint64_t value, token, flags, a6; };
++
++static inline Args waitCommand(uint32_t op, uint32_t token)
++{
++    return {qcom_scm_fn(WaitService, op), op == GetContext ? 0U : 1U, token, 0, 0};
++}
++
++// One PAS4 worker, independently draining IRQ records. Keep an early wake
++// until its matching queue is consumed. Firmware context IDs are opaque.
++struct WakeQueues {
++    struct Slot { uint32_t id, permits; };
++    Slot slots[16]{};
++    bool signal(uint32_t id, uint32_t flags)
++    {
++        if (flags != 1 && flags != 2) return false;
++        Slot *free = nullptr;
++        for (auto &s : slots) {
++            if (s.permits && s.id == id) {
++                if (flags == 2) s.permits = UINT32_MAX;
++                else if (s.permits != UINT32_MAX && s.permits < UINT32_MAX - 1) ++s.permits;
++                return true;
++            }
++            if (!s.permits && !free) free = &s;
++        }
++        if (!free) return false;
++        *free = {id, flags == 2 ? UINT32_MAX : 1U};
++        return true;
++    }
++    bool take(uint32_t id)
++    {
++        for (auto &s : slots) {
++            if (s.permits && s.id == id) {
++                if (s.permits != UINT32_MAX) --s.permits;
++                return true;
++            }
++        }
++        return false;
++    }
++};
++
++// Called with the event lock held. Sleep atomically releases and reacquires
++// that lock. A diagnostic timeout never consumes the token or grants a wake.
++template<class Sleep> static bool waitForWake(WakeQueues &queues, uint32_t id, const bool &failed, Sleep sleep)
++{
++    bool timedOut = false;
++    while (!failed && !queues.take(id))
++        timedOut = sleep(timedOut) || timedOut;
++    return !failed;
++}
++
++// The Qualcomm A6 quirk restores the original argument registers except x0
++// and the firmware-supplied x6. Never replay the initial mutating command.
++template<class Call>
++static Result uninterrupted(Args a, Call call)
++{
++    uint64_t a6 = 0;
++    for (unsigned n = 0; ; ++n) {
++        Result r = call(a, a6);
++        if (r.status != QCOM_SCM_INTERRUPTED) return r;
++        if (n == 1023) return {-2006, r.value, r.token, r.flags, r.a6};
++        a.function = QCOM_SCM_INTERRUPTED;
++        a6 = r.a6;
++    }
++}
++
++// A WAITQ wake grants its queue only after the matching ACK returns success.
++// EBUSY retries the exact pending SMCCC operation; a live token never causes
++// a fresh PAS_INIT_IMAGE. The WAITQ/EBUSY paths run outside the SCM gate.
++template<class Invoke, class Wait, class Signal, class Backoff>
++static Result transact(Args a, Invoke invoke, Wait wait, Signal signal, Backoff backoff)
++{
++    bool ackPending = false;
++    uint32_t ackQueue = 0, ackFlags = 0;
++    unsigned busy = 0;
++    for (;;) {
++        Result r = invoke(a);
++        if (r.status == QCOM_SCM_V2_EBUSY && busy < 20) {
++            ++busy;
++            backoff();
++            continue;
++        }
++        if (r.status != QCOM_SCM_WAITQ_SLEEP && r.status != QCOM_SCM_WAITQ_WAKE) {
++            if (!r.status && ackPending && !signal(ackQueue, ackFlags))
++                return {-2001, r.value, r.token, r.flags, 0};
++            return r;
++        }
++        busy = 0;
++        if (r.value > UINT32_MAX || r.token > UINT32_MAX) return {-2002,r.value,r.token,r.flags,0};
++        ackPending = r.status == QCOM_SCM_WAITQ_WAKE;
++        if (ackPending) {
++            if (r.flags != 1 && r.flags != 2) return {-2003,r.value,r.token,r.flags,0};
++            ackQueue = uint32_t(r.value);
++            ackFlags = uint32_t(r.flags);
++        } else if (!wait(uint32_t(r.value))) {
++            return {-2004,r.value,r.token,r.flags,0};
++        }
++        a = waitCommand(ackPending ? Ack : Resume, uint32_t(r.token));
++    }
++}
++
++enum class Stage { InitRejected, MemoryRejected, LoadFailed, SegmentsLoaded };
++template<class Command, class Load>
++static Stage stageImage(uint64_t metadata, uint64_t base, uint64_t bytes, Command command, Load load)
++{
++    const uint32_t init = QCOM_SCM_PAS_INIT_IMAGE, setup = QCOM_SCM_PAS_MEM_SETUP;
++    if (!command(init, {qcom_scm_fn(QCOM_SCM_SVC_PIL, init),
++            qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), 4, metadata, 0}))
++        return Stage::InitRejected;
++    if (!command(setup, {qcom_scm_fn(QCOM_SCM_SVC_PIL, setup),
++            qcom_scm_args(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL), 4, base, bytes}))
++        return Stage::MemoryRejected;
++    return load() ? Stage::SegmentsLoaded : Stage::LoadFailed;
++}
++}
+diff --git a/tests/thor-pas4-session.cpp b/tests/thor-pas4-session.cpp
+new file mode 100644
+index 0000000..7135ec4
+--- /dev/null
++++ b/tests/thor-pas4-session.cpp
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "../ThorPas4Session.h"
++#include <cassert>
++#include <cstdio>
++using namespace ThorPas4;
++
++int main()
++{
++    WakeQueues q{};
++    assert(!q.take(0) && !q.signal(17,7));
++    assert(q.signal(0x12345,1) && !q.take(1) && q.take(0x12345) && !q.take(0x12345));
++    assert(q.signal(77,1) && q.signal(77,1) && q.take(77) && q.take(77) && !q.take(77));
++    assert(q.signal(9,2) && q.take(9) && q.take(9));
++    for (unsigned i=0;i<15;i++) assert(q.signal(100+i,1));
++    assert(!q.signal(99,1) && q.take(104) && q.signal(99,1));
++    WakeQueues late{};
++    bool failed = false;
++    unsigned sleeps = 0;
++    assert(waitForWake(late,42,failed,[&](bool expired) {
++        if (sleeps++==0) { assert(!expired); return true; }
++        assert(expired);
++        if (sleeps==2) assert(late.signal(41,1));
++        else assert(late.signal(42,1));
++        return false;
++    }));
++    assert(sleeps==3 && late.take(41) && !late.take(42));
++    assert(late.signal(42,1));
++    assert(waitForWake(late,42,failed,[](bool){assert(false);return false;}));
++    assert(!waitForWake(late,42,failed,[&](bool){failed=true;return false;}));
++    const Args init{0x42000201,0x82,4,0xfed14000,0};
++    unsigned n=0;
++    auto r = uninterrupted(init,[&](Args a,uint64_t a6) -> Result {
++        assert(a.a==4 && a.b==0xfed14000 && a.types==0x82);
++        assert(!n ? a.function==init.function && !a6 : a.function==1 && a6==0xabc+n);
++        return n++<3 ? Result{1,0,0,0,0xabc+n} : Result{0,0,0,0,0};
++    });
++    assert(n==4 && !r.status);
++    n=0;
++    r=uninterrupted(init,[&](Args,uint64_t) -> Result {return {1,0,0,0,++n};});
++    assert(r.status<0 && n==1024 && r.a6==1024);
++    WakeQueues wake{};
++    unsigned step=0,delay=0,wait=0,signal=0;
++    r=transact(init,[&](Args a) -> Result {
++        switch(step++) {
++        case 0: assert(a.function==init.function); return {2,0x57,0x456,0,0};
++        case 1: assert(a.function==0x42002402 && a.types==1 && a.a==0x456); return {-12,0,0,0,0};
++        case 2: assert(a.function==0x42002402 && a.a==0x456); return {3,0xca,0x789,1,0};
++        default: assert(a.function==0x42002401 && a.a==0x789 && !signal); return {0,0,0,0,0};
++        }
++    },[&](uint32_t id){++wait; assert(!wake.take(id)); assert(wake.signal(id,1)); return wake.take(id);},
++    [&](uint32_t id,uint32_t flags){++signal; return wake.signal(id,flags);},[&]{++delay;});
++    assert(!r.status && step==4 && wait==1 && delay==1 && signal==1 && wake.take(0xca));
++    auto signalNo=[](uint32_t,uint32_t){assert(false);return false;};
++    auto waitNo=[](uint32_t){return false;};
++    auto delayNo=[](){assert(false);};
++    for (int which=0;which<4;which++) {
++        unsigned calls=0;
++        r=transact(init,[&](Args) -> Result {
++            ++calls;
++            if (which==0) return {2,3,9,0,0};
++            if (which==1) return {3,3,9,7,0};
++            if (which==2) return {2,uint64_t(1)<<40,9,0,0};
++            return calls==1 ? Result{3,3,9,1,0} : Result{-1,0,0,0,0};
++        },waitNo,signalNo,delayNo);
++        assert(r.status<0 && calls==(which==3 ? 2U:1U));
++    }
++    delay=0;
++    r=transact(init,[](Args)->Result{return {-12,0,0,0,0};},waitNo,signalNo,[&]{++delay;});
++    assert(r.status==-12 && delay==20);
++    auto get=waitCommand(GetContext,0);
++    assert(get.function==0x42002403 && !get.types && !get.a && !get.b && !get.c);
++    for(int fail=0;fail<4;fail++){
++        unsigned commands=0,loads=0;
++        const auto stage=stageImage(0xfed14000,0x8bc00000,0x13200000,[&](uint32_t cmd,Args a){
++            ++commands;
++            assert(a.a==4 && a.function==qcom_scm_fn(2,cmd));
++            if (cmd==1) assert(commands==1 && a.b==0xfed14000 && !a.c && a.types==0x82);
++            else assert(cmd==2 && commands==2 && a.b==0x8bc00000 && a.c==0x13200000 && a.types==3);
++            return (cmd==1 && fail!=0) || (cmd==2 && fail!=1);
++        },[&]{++loads;return fail==3;});
++        assert(stage==static_cast<Stage>(fail) && commands==(fail ? 2U:1U) && loads==(fail>=2));
++    }
++    puts("PASS Thor PAS4 session, early/late notifications, A6, EBUSY, ACK, signed loader ordering");
++}
+diff --git a/tests/thor_modem_arc.cpp b/tests/thor_modem_arc.cpp
+new file mode 100644
+index 0000000..8c580bf
+--- /dev/null
++++ b/tests/thor_modem_arc.cpp
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <vector>
++#include <utility>
++#include "../ThorModemArc.h"
++
++using Command = std::pair<uint32_t, uint32_t>;
++
++static void le16(uint8_t *p, unsigned v) {
++    p[0] = uint8_t(v); p[1] = uint8_t(v >> 8);
++}
++
++static void le32(uint8_t *p, unsigned v) {
++    le16(p, v); le16(p + 2, v >> 16);
++}
++
++int main()
++{
++    // Full 32-byte AUX entries from Thor Recovery cmd-db debugfs.
++    const uint16_t levels[3][16] = {
++        {0,16,64,128,192,256,384,416,432,448},
++        {0,56,64,128,192,256,320,384},
++        {0,32,80,128}
++    };
++    const char *name[] = {"cx.lvl","mss.lvl","xo.lvl"};
++    const uint32_t address[] = {0x30000,0x30060,0x300b0};
++    std::vector<uint8_t> cmd(kThorCmdDbBytes);
++    le32(cmd.data(),1); le32(cmd.data()+4,0x0c0330db);
++    le16(cmd.data()+8,3); le16(cmd.data()+12,72); le16(cmd.data()+14,3);
++    for (unsigned i=0;i<3;++i) {
++        uint8_t *entry = cmd.data()+144+i*24;
++        std::memcpy(entry,name[i],std::strlen(name[i]));
++        le32(entry+16,address[i]); le16(entry+20,32); le16(entry+22,i*32);
++        for(unsigned j=0;j<16;++j) le16(cmd.data()+216+i*32+j*2,levels[i][j]);
++    }
++    ThorModemCmdDb db{};
++    assert(thorModemCmdDbRead(cmd.data(),cmd.size(),db)==kThorCmdOk);
++    assert(db.cx.corner==6 && db.cx.highest==9 && db.mss.corner==7 && db.mss.highest==7);
++    assert(db.xo.corner==3 && db.xo.highest==3);
++    std::vector<Command> log;
++    auto write=[&](uint32_t a,uint32_t v){log.emplace_back(a,v);return true;};
++    ThorModemArc arc{};
++    assert(std::strcmp(arc.acquire(db,write).state,"baseline-unknown")==0 && log.empty());
++    assert(arc.legacy(address[0],9,write));
++    auto r = arc.acquire(db,write);
++    assert(r.acknowledged==7 && r.inherited==1 && r.sent==6);
++    assert((log==std::vector<Command>{{address[0],9},{address[1],7},{address[2],3}}));
++    log.clear();
++    auto previous=arc.acquire(db,write);
++    assert(previous.acknowledged==7 && previous.inherited==7 && !previous.sent && log.empty());
++    assert(arc.legacy(address[0],1,write) && log.back().second==9);
++    assert(arc.legacy(address[1],0,write) && log.back().second==7);
++    assert(arc.legacy(address[2],1,write) && log.back().second==3);
++    assert(arc.legacy(0x50000,1,write) && log.back()==Command(0x50000,1));
++
++    // No extra high floor is invented when the AP has already established
++    // a lower baseline. The active modem minimum is applied to a later
++    // low request, while a higher vote is delivered at its requested level.
++    ThorModemArc low{};
++    assert(low.legacy(address[0],4,write));
++    auto raised=low.acquire(db,write);
++    assert(raised.acknowledged==7 && raised.level[0]==6 && !raised.inherited);
++    assert(low.legacy(address[0],7,write) && log.back().second==7);
++    assert(low.legacy(address[0],2,write) && log.back().second==6);
++    ThorModemArc retry{};
++    assert(retry.legacy(address[0],9,write)); log.clear();
++    auto refuseXo=[&](uint32_t a,uint32_t v){log.emplace_back(a,v);return a!=address[2];};
++    r=retry.acquire(db,refuseXo);
++    assert(r.acknowledged==3 && r.sent==6 && std::strcmp(r.state,"vote-failed")==0);
++    assert(!retry.votes[2].known && retry.votes[2].retainedFloor==3);
++    r=retry.acquire(db,write);
++    assert(r.acknowledged==7 && r.inherited==3 && r.sent==4);
++    for(unsigned i=0;i<3;++i) {
++        auto changed=db;
++        changed.mss.highest += (i==0);
++        if(i==1) changed.xo.address+=16;
++        if(i==2) changed.xo.corner=4;
++        ThorModemArc fresh{};
++        assert(fresh.legacy(address[0],9,write)); log.clear();
++        assert(!fresh.acquire(changed,write).acknowledged && log.empty());
++    }
++    // A failed external CX request invalidates prior knowledge. Never
++    // reuse its previous successful value when the completion is ambiguous.
++    ThorModemArc unknown{};
++    assert(unknown.legacy(address[0],9,write));
++    assert(!unknown.legacy(address[0],5,[](uint32_t,uint32_t){return false;})); log.clear();
++    assert(!unknown.acquire(db,write).acknowledged && log.empty());
++
++    // Model the driver's single sleepable lock over the request and its ACK.
++    // A legacy client runs against the active modem floor after acquisition.
++    std::mutex lock;
++    for(unsigned i=0;i<64;++i) {
++        ThorModemArc concurrent{};
++        assert(concurrent.legacy(address[0],9,write)); log.clear();
++        std::thread modem([&]{std::lock_guard<std::mutex> guard(lock); assert(concurrent.acquire(db,write).acknowledged==7);});
++        std::thread client([&]{std::lock_guard<std::mutex> guard(lock); assert(concurrent.legacy(address[0],9,write));});
++        modem.join(); client.join();
++        for(const auto &command: log) if(command.first==address[0]) assert(command.second==9);
++    }
++}

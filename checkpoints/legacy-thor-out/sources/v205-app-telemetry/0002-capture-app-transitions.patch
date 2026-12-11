@@ -1,0 +1,313 @@
+diff --git a/build-capture.sh b/build-capture.sh
+index 708bbd51f888f9f783b12efece3f289199348b61..982a5896c523e59f2fb013e54c3d0137e160a6c3 100755
+--- a/build-capture.sh
++++ b/build-capture.sh
+@@ -1,8 +1,8 @@
+ #!/bin/bash
+ set -euo pipefail
+ cd "$(dirname "$0")"
+-xcrun --sdk iphoneos clang -std=gnu11 -target arm64-apple-ios18.0 -Os -Wall -Wextra -Werror -dynamiclib -Wl,-no_fixup_chains -install_name /pong/libpong-console-v204.dylib console-v204.c -o libpong-console-v204.dylib
+-codesign --force --sign - --pagesize 4096 libpong-console-v204.dylib
+-codesign --verify --strict libpong-console-v204.dylib
+-xcrun dyld_info -validate_only libpong-console-v204.dylib
+-shasum -a 256 libpong-console-v204.dylib
++xcrun --sdk iphoneos clang -std=gnu11 -target arm64-apple-ios18.0 -Os -Wall -Wextra -Werror -dynamiclib -Wl,-no_fixup_chains -install_name /pong/libpong-console-v205.dylib console-v205.c -o libpong-console-v205.dylib
++codesign --force --sign - --pagesize 4096 libpong-console-v205.dylib
++codesign --verify --strict libpong-console-v205.dylib
++xcrun dyld_info -validate_only libpong-console-v205.dylib
++shasum -a 256 libpong-console-v205.dylib
+diff --git a/capture-next-recovery.sh b/capture-next-recovery.sh
+index 156d95b9a3c5ee1497ea2bac3af7f1742e6ac63b..4125156c318cb99f351f0b7a0083313644c7b9ad 100755
+--- a/capture-next-recovery.sh
++++ b/capture-next-recovery.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ set -euo pipefail
+ src=$(cd "$(dirname "$0")" && pwd)
+-out=$(mktemp -d "$src/../recovery-v203-display-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
++out=$(mktemp -d "$src/../recovery-v205-app-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+ printf 'Evidence directory: %s\n' "$out"
+ cp "$src"/{capture-readonly.sh,capture-reconnect.py,freeze-evidence.py,read-stall-events.py} "$out/"
+ cd "$out"
+diff --git a/capture-reconnect.py b/capture-reconnect.py
+index 68fcd5c0e8eda7ea1958cedb39be7b365ff75bb6..edd7a155eb756ac038c1ac9d4a21021146ab3757 100644
+--- a/capture-reconnect.py
++++ b/capture-reconnect.py
+@@ -212,7 +212,8 @@ try:
+                         for role in ('runningboardd', 'SpringBoard', 'backboardd')]
+         freeze_files += [f'{folder}/ThorSwipeStack-{role}-{slot}.txt'
+                          for folder in ('logs', 'mobile/Library/Logs')
+-                         for role in ('SpringBoard', 'backboardd') for slot in range(8)]
++                         for role in ('SpringBoard', 'backboardd') for slot in range(10)]
++        manifest['volumes'][region]['freeze_schema'] = 205
+         manifest['volumes'][region]['freeze_files'] = probe(container, volume, freeze_files, 'Data',
+             lambda name, ino: ino.is_reg and ino.size <= 65536)
+         extra = []
+diff --git a/console-v204.c b/console-v205.c
+similarity index 100%
+rename from console-v204.c
+rename to console-v205.c
+diff --git a/freeze-evidence.py b/freeze-evidence.py
+index 7a51df26a9bb1468bd5afd633223af76a89c0e28..17df8d4f9bbed66f1e5a1b73ccc54b839ad01611 100644
+--- a/freeze-evidence.py
++++ b/freeze-evidence.py
+@@ -14,9 +14,9 @@ journal = importlib.util.module_from_spec(spec)
+ spec.loader.exec_module(journal)
+ STACK_PATHS = [f"{folder}/ThorSwipeStack-{role}-{slot}.txt"
+                for folder in ("logs", "mobile/Library/Logs")
+-               for role in ("SpringBoard", "backboardd") for slot in range(8)]
++               for role in ("SpringBoard", "backboardd") for slot in range(10)]
+ PATHS = journal.RECOVERY_PATHS + STACK_PATHS
+-identity = re.compile(rb"(BEGIN|END) role=(SpringBoard|backboardd) boot=([A-Fa-f0-9-]{36}) pid=(\d+) event=(\d+) reason=([1-5])\n")
++identity = re.compile(rb"(BEGIN|END) role=(SpringBoard|backboardd) boot=([A-Fa-f0-9-]{36}) pid=(\d+) event=(\d+) reason=([1-6])\n")
+ 
+ 
+ def stack_meta(data, filename, target):
+@@ -30,7 +30,7 @@ def stack_meta(data, filename, target):
+         return {"state": "invalid-boot"}
+     role = first[2].decode()
+     kind, slot = filename.removesuffix(".txt").rsplit("-", 1)
+-    if kind != "ThorSwipeStack-" + role or int(slot)//2 != {1:0, 2:1, 3:1, 4:2, 5:3}[int(first[6])]:
++    if kind != "ThorSwipeStack-" + role or int(slot)//2 != {1:0, 2:1, 3:1, 4:2, 5:3, 6:4}[int(first[6])]:
+         return {"state": "wrong-role-or-slot"}
+     last = identity.fullmatch(lines[-1])
+     complete = bool(last and last[1] == b"END" and first.groups()[1:] == last.groups()[1:])
+@@ -43,8 +43,13 @@ def stack_meta(data, filename, target):
+ def report(capture, boot=None):
+     manifest = json.loads((capture/"manifest.json").read_text())
+     rows = manifest["volumes"]["Data"].get("freeze_files", [])
+-    if {r["path"] for r in rows} != set(PATHS) or len(rows) != len(PATHS):
+-        raise ValueError("capture did not inventory all 38 freeze paths")
++    # v201-v204 inventories predate the app-switch slot pair. Never treat a
++    # partially collected new inventory as an older one.
++    previous=[p for p in PATHS if not p.endswith(("-8.txt","-9.txt"))]
++    seen={r["path"] for r in rows}
++    expected=PATHS if manifest["volumes"]["Data"].get("freeze_schema")==205 else previous
++    if len(seen)!=len(rows) or seen!=set(expected):
++        raise ValueError("capture did not inventory all expected freeze paths")
+     out = {"recovery_boot":manifest["boot_id"], "requested_darwin_boot": boot,
+            "files": {}, "events": [], "salvage_events": []}
+     for row in rows:
+diff --git a/swipe_runtime.h b/swipe_runtime.h
+index 332c269ab31c5752acdeac78d8f20f6e00b532a0..6934a2b770fc5df3322e0604be43ecad41ec6d4a 100644
+--- a/swipe_runtime.h
++++ b/swipe_runtime.h
+@@ -9,8 +9,8 @@
+ #include "swipe_stack.h"
+ 
+ struct swipe_channel {
+-    int token, fd;
+-    char boot[64], key[100];
++    int token, app_token, fd;
++    char boot[64], key[100], app_key[100];
+     const char *role;
+     uint64_t last_rejected;
+ };
+@@ -20,7 +20,7 @@ static bool swipe_record(struct swipe_channel *c,const char *stage,uint64_t even
+ {
+     char line[thor_line_max+1];
+     int n=snprintf(line,sizeof(line),
+-        "thor-swipe-v204 role=%s boot=%s pid=%d stage=%s event_us=%llu reason=%u contact=%llu swap=%llu sample_us=%llu\n",
++        "thor-swipe-v205 role=%s boot=%s pid=%d stage=%s event_us=%llu reason=%u contact=%llu swap=%llu sample_us=%llu\n",
+         c->role,c->boot,getpid(),stage,(unsigned long long)event,reason,
+         (unsigned long long)contact,(unsigned long long)swap,(unsigned long long)sample);
+     if (n<=0 || (size_t)n>=sizeof(line)) return false;
+@@ -44,18 +44,19 @@ static bool swipe_image_line(void *context,const char *line) {
+ }
+ static void swipe_start_record(struct swipe_channel *c) {
+     char line[256];
+-    int n=snprintf(line,sizeof(line),"thor-swipe-v204 role=%s stage=startup raw_us=%llu monotonic_ms=%llu\n",
++    int n=snprintf(line,sizeof(line),"thor-swipe-v205 role=%s stage=startup raw_us=%llu monotonic_ms=%llu\n",
+         c->role,(unsigned long long)capture_event_us(),(unsigned long long)monotonic_ms());
+     if(n>0 && (size_t)n<sizeof(line)) (void)swipe_image_line(c,line);
+ }
+ static bool swipe_channel_init(struct swipe_channel *c,const char *role)
+ {
+-    *c=(struct swipe_channel){.token=-1,.fd=-1,.role=role};
++    *c=(struct swipe_channel){.token=-1,.app_token=-1,.fd=-1,.role=role};
+     size_t n=sizeof(c->boot);
+     if (sysctlbyname("kern.bootsessionuuid",c->boot,&n,NULL,0)!=0 || n==0 || n>sizeof(c->boot)) return false;
+     c->boot[sizeof(c->boot)-1]=0;
+     if (strlen(c->boot)!=36) return false;
+-    snprintf(c->key,sizeof(c->key),"com.pong.thor.swipe-v204.%s",c->boot);
++    snprintf(c->app_key,sizeof(c->app_key),"com.pong.thor.app-v205.%s",c->boot);
++    snprintf(c->key,sizeof(c->key),"com.pong.thor.swipe-v205.%s",c->boot);
+     return true;
+ }
+ static bool swipe_subscribe(struct swipe_channel *c)
+@@ -66,6 +67,14 @@ static bool swipe_subscribe(struct swipe_channel *c)
+     c->token=token;
+     return true;
+ }
++static bool swipe_app_subscribe(struct swipe_channel *c)
++{
++    if (c->app_token>=0) return true;
++    int token;
++    if (notify_register_check(c->app_key,&token)!=NOTIFY_STATUS_OK) return false;
++    c->app_token=token;
++    return true;
++}
+ static void swipe_save(struct swipe_channel *c,const char *stage,uint64_t event,unsigned reason,uint64_t sample) {
+     swipe_record(c,stage,event,reason,0,0,sample,NULL);
+     bool saved=thor_swipe_snapshot(c->role,c->boot,event,reason);
+@@ -76,6 +85,20 @@ static void swipe_publish(enum swipe_reason reason,const struct swipe_monitor *s
+ {
+     struct swipe_channel *c=arg;
+     uint64_t uptime=capture_event_us();
++    if (reason==SWIPE_APP_TRANSITION) {
++        if (!capture_fresh(uptime,s->app_at,10000000)) return;
++        /* Separate retained state prevents a gesture and app switch in the
++         * same console read from overwriting each other's event. */
++        bool sent=swipe_app_subscribe(c) &&
++            notify_set_state(c->app_token,s->app_at)==NOTIFY_STATUS_OK &&
++            notify_post(c->key)==NOTIFY_STATUS_OK;
++        char line[thor_line_max+1];
++        int n=snprintf(line,sizeof(line),"thor-swipe-v205 role=%s boot=%s pid=%d stage=app-transition event_us=%llu reason=6 app_pid=%llu foreground=%d notify=%u name=%s\n",
++            c->role,c->boot,getpid(),(unsigned long long)s->app_at,(unsigned long long)s->app_pid,
++            s->app_foreground,sent?1u:0u,s->app_name);
++        if (n>0 && (size_t)n<sizeof(line)) (void)swipe_image_line(c,line);
++        return;
++    }
+     if (!capture_fresh(uptime,s->event,10000000)) {
+         if (!c->last_rejected || (uptime>=c->last_rejected && uptime-c->last_rejected>=10000000)) {
+             c->last_rejected=uptime;
+@@ -117,7 +140,7 @@ static void *swipe_consume(void *role_ptr)
+     if (!swipe_channel_init(&c,role)) return NULL;
+     swipe_start_record(&c);
+     int wake_fd=-1;
+-    uint64_t last=0;
++    uint64_t last=0,last_app=0;
+     static struct local_health health;
+     struct thor_loaded_state images={0};
+     bool board=!strcmp(role,"backboardd");
+@@ -143,6 +166,16 @@ static void *swipe_consume(void *role_ptr)
+             if (reason && capture_fresh(now,event,12000000))
+                 swipe_save(&c,"observed",event,reason,now);
+         }
++        uint64_t app=0;
++        if (swipe_app_subscribe(&c) && notify_get_state(c.app_token,&app)==NOTIFY_STATUS_OK &&
++            app && app!=last_app) {
++            last_app=app;
++            if (capture_fresh(capture_event_us(),app,12000000)) {
++                bool saved=thor_swipe_snapshot(c.role,c.boot,app,SWIPE_APP_TRANSITION);
++                swipe_record(&c,saved?"stack-complete":"stack-failed",app,SWIPE_APP_TRANSITION,
++                             0,0,capture_event_us(),NULL);
++            }
++        }
+         if(board) thor_loaded_tick(&images,monotonic_ms(),swipe_image_line,&c);
+         local_health_tick(&health,capture_event_us(),&c);
+         swipe_wait(&c,&wake_fd);
+diff --git a/swipe_stack.h b/swipe_stack.h
+index 8c55fc19241232620dc45caebfb8867c44ae0a72..ccf979679e7d6e3182821b9012f63599bec2adff 100644
+--- a/swipe_stack.h
++++ b/swipe_stack.h
+@@ -120,13 +120,14 @@ static bool thor_swipe_snapshot(const char *role, const char *boot, uint64_t eve
+     if (!role || !running || strcmp(running, role) ||
+         (strcmp(role, "SpringBoard") && strcmp(role, "backboardd")) ||
+         !boot || strnlen(boot,37) != 36 || uuid_parse(boot, parsed) ||
+-        !event || reason < 1 || reason > 5) return false;
++        !event || reason < 1 || reason > 6) return false;
++    bool app_transition=reason==6;
+     uid_t uid = geteuid();
+     if (uid != 0 && uid != 501) return false;
+     int dir = open(uid == 0 ? "/private/var/logs" : "/private/var/mobile/Library/Logs",
+                    O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+     if (dir < 0) return false;
+-    static unsigned sequence[4];
++    static unsigned sequence[5];
+     unsigned channel = reason <= 3 ? (reason == 1 ? 0 : 1) : reason-2;
+     unsigned slot = 2*channel + (__atomic_fetch_add(&sequence[channel], 1, __ATOMIC_RELAXED)&1u);
+     char name[96];
+@@ -139,9 +140,11 @@ static bool thor_swipe_snapshot(const char *role, const char *boot, uint64_t eve
+               !flock(fd, LOCK_EX|LOCK_NB) && !ftruncate(fd,0);
+     if (ok) {
+         ok = thor_stack_line(fd, "BEGIN role=%s boot=%s pid=%d event=%llu reason=%u\n",
+-                             role, boot, getpid(), (unsigned long long)event, reason) && thor_stack_flush(fd);
++                             role, boot, getpid(), (unsigned long long)event, reason) && (app_transition || thor_stack_flush(fd));
+         int rc;
+-        do rc=fsync(dir); while (rc && errno==EINTR);
++        if (!app_transition || st.st_size==0) {
++            do rc=fsync(dir); while (rc && errno==EINTR);
++        }
+         if (ok) {
+             (void)thor_loaded_snapshot(thor_stack_image_line,&fd);
+             ok = thor_stack_sample(fd);
+diff --git a/swipe_watch.h b/swipe_watch.h
+index a584361949ca643a91956272f6762bdbed41ccff..913fa3bac8561cc35bdfd32b4438eccb9dedb0f9 100644
+--- a/swipe_watch.h
++++ b/swipe_watch.h
+@@ -6,13 +6,17 @@
+ #include <stdbool.h>
+ #include <errno.h>
+ 
+-enum swipe_reason { SWIPE_ARMED=1, SWIPE_NO_PROGRESS=2, SWIPE_TELEMETRY_GAP=3, SWIPE_POST_SCANOUT=4 };
++enum swipe_reason { SWIPE_ARMED=1, SWIPE_NO_PROGRESS=2, SWIPE_TELEMETRY_GAP=3, SWIPE_POST_SCANOUT=4, SWIPE_APP_TRANSITION=6 };
+ struct swipe_down { uint64_t id, at, x, y; };
+ struct swipe_monitor {
+     struct swipe_down finger[16];
+     uint64_t last_release, event, notified, motion_at, sample_at, swap, contact;
+     uint64_t prior_sample, last_input, release_sample;
+     uint64_t scan_at, frame, panel_at, enqueued, written, write_at, done_at, post_event;
++    uint64_t app_at, app_published, app_pid;
++    int app_foreground;
++    bool app_pending;
++    char app_name[32];
+     int dir;
+     bool active, repeated, have_swap, reverse_sampled;
+ };
+@@ -40,9 +44,47 @@ static void swipe_arm_latest(struct swipe_monitor *s, uint64_t now, swipe_emit e
+     s->notified=now;
+     emit(SWIPE_ARMED,s,now,arg);
+ }
++/* One immediate transition, then the latest pending transition every two
++ * seconds. Console logging and hardware scanout keep their independent cadence. */
++static void swipe_app_tick(struct swipe_monitor *s,uint64_t now,swipe_emit emit,void *arg)
++{
++    if (!s->app_pending || now<s->app_at || now<s->app_published ||
++        (s->app_published && now-s->app_published<2000000)) return;
++    s->app_pending=false;
++    s->app_published=now;
++    emit(SWIPE_APP_TRANSITION,s,now,arg);
++}
++static bool swipe_app_line(struct swipe_monitor *s,const char *line,swipe_emit emit,void *arg)
++{
++    const char *tag=strstr(line,"THOR APP ROLE V205: ");
++    const char *launch=strstr(line,"PONG LAUNCH SCHED ARMED: ");
++    if (!tag && !launch) return false;
++    const char *name=tag?strstr(tag," name="):launch+strlen("PONG LAUNCH SCHED ARMED: ");
++    uint64_t now,pid,fg=0;
++    if (!name || !swipe_field(line,tag?" at_us=":" start_us=",&now) ||
++        !swipe_field(line," pid=",&pid) || !pid || pid>INT32_MAX ||
++        (tag && (!swipe_field(line," foreground=",&fg) || fg>1)) || now<=s->app_at) return true;
++    if(tag) name+=6;
++    size_t n=tag?strcspn(name,"\r\n"):strcspn(name," \r\n");
++    if (n==0 || n>=sizeof(s->app_name)) return true;
++    if (s->app_pending && s->app_pid==pid && s->app_foreground>=0 && !tag)
++        return true; /* retain a confirmed role when launch and role are coalesced */
++    for (size_t i=0;i<n;i++) {
++        unsigned char c=(unsigned char)name[i];
++        s->app_name[i]=c<32 || c>126 ? '?' : (char)c;
++    }
++    s->app_name[n]=0;
++    s->app_pid=pid;
++    s->app_foreground=tag?(int)fg:-1;
++    s->app_at=now;
++    s->app_pending=true;
++    swipe_app_tick(s,now,emit,arg);
++    return true;
++}
+ static void swipe_line(struct swipe_monitor *s,const char *l,swipe_emit emit,void *arg)
+ {
+     uint64_t now=0,swap=0;
++    if (swipe_app_line(s,l,emit,arg)) return;
+     bool gpu=strstr(l,"THOR GPU V183: owner=backboardd ")!=NULL;
+     bool scanout=strstr(l,"THOR SCANOUT V187: ") && strstr(l," state=sampled ");
+     if (gpu || scanout) {
+@@ -110,6 +152,7 @@ static void swipe_line(struct swipe_monitor *s,const char *l,swipe_emit emit,voi
+ }
+ static void swipe_tick(struct swipe_monitor *s,uint64_t now,swipe_emit emit,void *arg)
+ {
++    swipe_app_tick(s,now,emit,arg);
+     if (!s->active || now<s->last_release || now<s->notified) return;
+     /* For a sustained burst retain its latest release once every two seconds,
+      * instead of taking a whole-process stack (and syncing it) on each input. */

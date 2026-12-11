@@ -1,0 +1,65 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -199,6 +199,50 @@
+  }
+ };
+ thread_local NBDeliveringCompletion *NBDeliveringCompletion::current=nullptr;
++
++// dispatch_group_wait below can depend on a completed handler on another queue.
++// The native completion gate is already open and cannot see these GCD waits.
++// Each active waiter holds its handler stack alive until its group wait returns.
++class NBHandlerWait {
++ const NBDeliveringCompletion *owners=NBDeliveringCompletion::current;
++ const void *target;
++ NBHandlerWait *next=nullptr;
++ bool linked=false;
++ static std::mutex lock;
++ static NBHandlerWait *first;
++ bool owns(const void *command) const {
++  for(auto *frame=owners;frame;frame=frame->previous)if(frame->command==command)return true;
++  return false;
++ }
++public:
++ explicit NBHandlerWait(const void *command):target(command){}
++ NBHandlerWait(const NBHandlerWait&)=delete;
++ NBHandlerWait& operator=(const NBHandlerWait&)=delete;
++ bool begin() {
++  if(!owners)return true;
++  std::lock_guard<std::mutex> guard(lock);
++  // A command delivers its completed handlers serially. While that thread is
++  // in dispatch_group_wait, each active handler frame has one outgoing wait.
++  for(const void *command=target;command;) {
++   if(owns(command))return false;
++   auto *wait=first;
++   while(wait && !wait->owns(command))wait=wait->next;
++   command=wait?wait->target:nullptr;
++  }
++  next=first;first=this;linked=true;
++  return true;
++ }
++ ~NBHandlerWait() {
++  if(!linked)return;
++  std::lock_guard<std::mutex> guard(lock);
++  auto **link=&first;
++  while(*link!=this)link=&(*link)->next;
++  *link=next;
++ }
++};
++std::mutex NBHandlerWait::lock;
++NBHandlerWait *NBHandlerWait::first=nullptr;
++
+ }
+ // The resource SPI waits for GPU/host ownership retirement. Its caller may be
+ // running on the very serial queue needed by public command-buffer handlers.
+@@ -2056,6 +2100,11 @@
+  if(key && dispatch_get_specific(key)==key &&
+     dispatch_group_wait(_handlers,DISPATCH_TIME_NOW)!=0){
+   NBLOG(@"native-metal: waitUntilCompleted refused on its serial completion queue");
++  return;
++ }
++ NBHandlerWait wait((__bridge const void *)self);
++ if(!wait.begin()){
++  NBLOG(@"native-metal: waitUntilCompleted refused a completed-handler cycle");
+   return;
+  }
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);

@@ -1,0 +1,183 @@
+--- /dev/null
++++ b/device/drivers/PongPower/ThorWifiPcie.h
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++namespace ThorWifiPcie {
++// SM8475 GCC register offsets. The Thor DT "collapse-vote" is an AP-specific
++// syscon. The stock GDSC driver writes that vote instead of touching GDSCR.
++constexpr unsigned domain = 0x7b004;
++constexpr unsigned collapseVote = 0x62128;
++constexpr unsigned gateVote = 0x62008;
++constexpr uint32_t busMask = (1U << 0) | (1U << 1) | (1U << 2) | (1U << 5);
++constexpr uint32_t powerOn = 1U << 31;
++constexpr uint32_t clockOff = 1U << 31;
++
++struct Result {
++    const char *state;
++    uint32_t initialDomain, enabledDomain, initialCollapse, initialGates;
++    uint32_t ownedGates, runningGates, finalCollapse, finalGates;
++    bool ownsPower, restored;
++};
++
++template<class IO>
++Result exerciseHostBus(IO &io, bool parentReady)
++{
++    Result r{};
++    r.initialDomain = io.read(domain);
++    r.initialCollapse = io.read(collapseVote);
++    r.initialGates = io.read(gateVote);
++    r.state = "parent-unavailable";
++    if (!parentReady) return r;
++    // Respect hardware-controlled domains and an AP owner whose vote existed
++    // before us. 0xffffffff from an inaccessible bus must never be used for RMW.
++    if (r.initialDomain == UINT32_MAX || r.initialCollapse == UINT32_MAX ||
++        r.initialGates == UINT32_MAX || (r.initialDomain & 6U)) {
++        r.state = "invalid-handoff";
++        return r;
++    }
++    if (!(r.initialCollapse & 1U) && !(r.initialDomain & powerOn)) {
++        r.state = "existing-vote-off";
++        return r;
++    }
++    r.ownsPower = (r.initialCollapse & 1U) != 0;
++    if (r.ownsPower) io.write(collapseVote, r.initialCollapse & ~1U);
++    io.delay(1);
++    r.state = "domain-timeout";
++    if (!(io.read(collapseVote) & 1U)) {
++        // Same 500 us GDSC status bound as Thor's live regulator node.
++        for (unsigned i=0; i<500; ++i) {
++            r.enabledDomain = io.read(domain);
++            if (r.enabledDomain == UINT32_MAX || (r.enabledDomain & powerOn)) break;
++            io.delay(1);
++        }
++        if (r.enabledDomain != UINT32_MAX && (r.enabledDomain & powerOn)) {
++            io.delay(2); // memory power-up settling before enabling the branches
++            const uint32_t current=io.read(gateVote);
++            r.state = "gate-handoff-changed";
++            if (current != UINT32_MAX && (current & busMask) == (r.initialGates & busMask)) {
++                r.ownedGates = busMask & ~current;
++                if (r.ownedGates) io.write(gateVote, current | r.ownedGates);
++                r.state = "gate-vote-failed";
++                const uint32_t voted = io.read(gateVote);
++                if (voted != UINT32_MAX && (voted & busMask) == busMask) {
++                    // Master/slave/configuration AHB and Q2A. PIPE is clocked by
++                    // the PHY, which this stage does not configure or release.
++                    const struct { unsigned off; uint32_t bit; } gates[] = {
++                        {0x7b020,1U}, {0x7b028,2U}, {0x7b030,4U}, {0x7b01c,32U}
++                    };
++                    r.state = "clock-timeout";
++                    for (unsigned i=0; i<200; ++i) {
++                        r.runningGates=0;
++                        for (const auto &g:gates)
++                            if (!(io.read(g.off) & clockOff)) r.runningGates |= g.bit;
++                        if (r.runningGates == busMask) { r.state = "bus-clocked"; break; }
++                        io.delay(1);
++                    }
++                }
++            }
++        }
++    } else r.state = "domain-vote-failed";
++    uint32_t current = io.read(gateVote);
++    if (r.ownedGates && current != UINT32_MAX)
++        io.write(gateVote, current & ~r.ownedGates);
++    r.finalGates = io.read(gateVote);
++    // Never cut power from a remaining bus vote after a failed rollback.
++    const bool gatesRestored = r.finalGates != UINT32_MAX &&
++        (r.finalGates & busMask) == (r.initialGates & busMask);
++    if (r.ownsPower && gatesRestored) {
++        io.delay(1);
++        current = io.read(collapseVote);
++        if (current != UINT32_MAX) io.write(collapseVote, current | 1U);
++        io.delay(100); // qcom,no-status-check-on-disable
++    }
++    r.finalCollapse = io.read(collapseVote);
++    r.restored = gatesRestored && r.finalCollapse != UINT32_MAX &&
++        ((r.finalCollapse ^ r.initialCollapse) & 1U) == 0;
++    return r;
++}
++} // namespace ThorWifiPcie
+--- a/device/drivers/PongPower/PongPlatformResources.cpp
++++ b/device/drivers/PongPower/PongPlatformResources.cpp
+@@ -12,6 +12,7 @@
+ #include "ThorModemIcc.h"
+ #include "ThorModemIccAdmission.h"
+ #include "ThorModemArc.h"
++#include "ThorWifiPcie.h"
+ #include "ThorActiveTcs.h"
+ #include "ThorStagedBcm.h"
+ #include "ThorModemDdrStats.h"
+@@ -480,6 +481,49 @@
+     return mapping;
+ }
+ 
++// The Thor PCIe0 GDSC is a child of CX. Use only a live acknowledgement
++// from the shared RPMh owner, keeping its lock across the short bus lease.
++extern "C" void pong_thor_wifi_pcie_host(void)
++{
++    auto *domainMap = thorMapModemRange(0x17b000, 0x1000);
++    auto *voteMap = thorMapModemRange(0x162000, 0x1000);
++    initLock(&powerLock);
++    if (domainMap && voteMap && powerLock) {
++        struct ClockIo {
++            uintptr_t domainBase, voteBase;
++            volatile uint32_t *reg(unsigned offset) const {
++                return reinterpret_cast<volatile uint32_t *>(
++                    (offset >= 0x7b000 ? domainBase : voteBase) + (offset & 0xfff));
++            }
++            uint32_t read(unsigned offset) const {
++                const uint32_t value = *reg(offset);
++                __asm__ volatile("dmb oshld" ::: "memory");
++                return value;
++            }
++            void write(unsigned offset, uint32_t value) const {
++                *reg(offset) = value;
++                __asm__ volatile("dsb sy" ::: "memory");
++            }
++            void delay(unsigned us) const { IODelay(us); }
++        } io{domainMap->getVirtualAddress(), voteMap->getVirtualAddress()};
++        IOLockLock(powerLock);
++        const auto *cx = modemArc.find(0x30000);
++        const uint32_t ack = cx && cx->known ? cx->ack : 0;
++        const auto r = ThorWifiPcie::exerciseHostBus(io, ack != 0);
++        IOLockUnlock(powerLock);
++        IOLog("THOR WLAN V222: pcie0=%s cx=%u gdsc=0x%x powered=0x%x "
++              "collapse=0x%x gates=0x%x power_vote=%u acquired=0x%x running=0x%x "
++              "end_collapse=0x%x end_gates=0x%x restored=%u\n",
++              r.state, ack, r.initialDomain, r.enabledDomain, r.initialCollapse,
++              r.initialGates, r.ownsPower, r.ownedGates, r.runningGates,
++              r.finalCollapse, r.finalGates, r.restored);
++    } else {
++        IOLog("THOR WLAN V222: pcie0=host-map-unavailable\n");
++    }
++    if (voteMap) voteMap->release();
++    if (domainMap) domainMap->release();
++}
++
+ // A profile requesting ADSP firmware boot reserves the mailbox for its ADSP
+ // owner. Thor uses the standalone resource driver without this boot argument.
+ static bool thorAossUsesAdspOwner()
+--- a/device/drivers/NativeUfs/PongUfsTransport.cpp
++++ b/device/drivers/NativeUfs/PongUfsTransport.cpp
+@@ -33,6 +33,8 @@
+ extern "C" void pong_smmu_lease_unlock(void) __attribute__((weak_import));
+ extern "C" bool thor_modem_dma_lease(unsigned, uint64_t, uint64_t *) __attribute__((weak_import));
+ extern "C" void pong_thor_mss_after_metadata(void) __attribute__((weak_import));
++
++extern "C" void pong_thor_wifi_pcie_host(void) __attribute__((weak_import));
+ 
+ namespace {
+ #include "RootTransportLayout.h"
+--- a/device/drivers/NativeUfs/ModemFirmwareAccess.h
++++ b/device/drivers/NativeUfs/ModemFirmwareAccess.h
+@@ -449,6 +449,8 @@
+   IOLog("THOR WLAN V221: slot=%c firmware=%s file=%s verified=%u commands=%u blocks=%u\n",
+         'a' + probe.slot, state ? state : "stock-match", attempt, verified,
+         probe.commands, probe.reads);
++  if (!state && verified == ThorWifiFirmware::blobCount && pong_thor_wifi_pcie_host)
++    pong_thor_wifi_pcie_host();
+ }
+ 
+ static void modemFirmwareFullVerify(thread_call_param_t, thread_call_param_t)

@@ -1,0 +1,21 @@
+--- v241-unified/build-tree/.cache/xnu-work/osfmk/kern/thor_witness_v235.h	2026-11-27 01:31:51
++++ v242-unified/build-tree/.cache/xnu-work/osfmk/kern/thor_witness_v235.h	2026-11-27 10:44:35
+@@ -877,12 +877,12 @@
+ 	    thor_witness_function_count, thor_witness_symbol_count,
+ 	    thor_witness_symbol_count ? "" : " (no kernel symbol index)");
+ 	/* One line names what this image changes, so the console shows which one runs. */
+-	printf("THOR WITNESS V241: the stock iPad wallpaper catalogs are opened for this phone identity "
+-	    "(a small library in PosterBoard and in the extensions that render them); wifid is started as "
+-	    "before and held by a small library until configd has prepared en0 and a power source is on the "
+-	    "registry, and stopped when it never asks the driver; carried: the interface-namer marker and the "
+-	    "en0 service, the panic record slot (v238), data volume classes A and B open for every process, "
+-	    "the modem server's shared-memory host id (v237)\n");
++	printf("THOR WITNESS V242: the wallpaper catalog library loads again (it named MobileGestalt by a path "
++	    "that does not exist here in v241); the partition table of the firmware LUN is checked with retries "
++	    "and the failing step recorded (v239 and v241, the first boots from flash, lost Wi-Fi, the modem and "
++	    "the battery to one failed check); carried: the interface-namer marker, the en0 listing, the panic "
++	    "record slot (v238), data volume classes A and B open for every process, the modem server's "
++	    "shared-memory host id (v237)\n");
+ }
+ 
+ /* ======================= symbols ======================= */

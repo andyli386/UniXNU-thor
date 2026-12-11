@@ -1,0 +1,61 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -183,6 +183,10 @@
+ // The wait takes a strong snapshot of already-committed buffers; new commits require the
+ // caller's usual resource synchronization. Storage dependency checks are in the runtime.
+ static NSMutableSet *gInFlight;
++// The resource SPI waits for GPU/host ownership retirement. Its caller may be
++// running on the very serial queue needed by public command-buffer handlers.
++static pthread_mutex_t gResourceHandoffMutex=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t gResourceHandoffChanged=PTHREAD_COND_INITIALIZER;
+ static void waitForResource(id resource);
+ // Resource SPI the runtime has no state for: no protected content (Metal's default options), and no owner transfer
+ // (memory attribution is the kernel driver's, by the importing task), refused as not supported.
+@@ -1108,7 +1112,9 @@
+ @property(atomic,copy) NSData *responsibleTaskIDs;
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+-@property(nonatomic) BOOL schedulingDelivered;
++@property(nonatomic) BOOL schedulingDelivered,resourceHandoffFinished;
++@property(nonatomic) unsigned resourceHandoffWaiters;
++- (void)waitForResourceHandoff;
+ - (void)refuse:(NSString *)what;
+ @end
+ struct SingleSampleCopy {
+@@ -1131,7 +1137,7 @@
+   gResourceChecks++;
+   // An unknown result retains the old conservative wait. False means no matching storage
+   // (or GPU work already completed), not a fabricated completion for a pending dependency.
+-  if(dependency!=0)[(id<MTLCommandBuffer>)commandBuffer waitUntilCompleted];else gResourceSkipped++;
++  if(dependency!=0)[commandBuffer waitForResourceHandoff];else gResourceSkipped++;
+  }
+  gTimeResourceWait.add(began);
+ }
+@@ -1866,6 +1872,12 @@
+  // release point. A retained completed command must not pin every old frame.
+  [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
++ // All terminal paths have processed host cache acquire, IOSurface writer
++ // release, and resource retention cleanup before publishing this predicate.
++ pthread_mutex_lock(&gResourceHandoffMutex);
++ _resourceHandoffFinished=YES;
++ if(_resourceHandoffWaiters)pthread_cond_broadcast(&gResourceHandoffChanged);
++ pthread_mutex_unlock(&gResourceHandoffMutex);
+  NSArray *completedHandlers;
+  @synchronized(self){
+   // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
+@@ -1936,6 +1948,14 @@
+  // Match the runtime's iOS user-interactive completion policy; cache cleanup
+  // remains on its separate utility queue.
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{[self finish];});
++}
++- (void)waitForResourceHandoff {
++ pthread_mutex_lock(&gResourceHandoffMutex);
++ ++_resourceHandoffWaiters;
++ while(!_resourceHandoffFinished)
++  pthread_cond_wait(&gResourceHandoffChanged,&gResourceHandoffMutex);
++ --_resourceHandoffWaiters;
++ pthread_mutex_unlock(&gResourceHandoffMutex);
+ }
+ - (void)waitUntilCompleted {
+  if(!self.committed)return;

@@ -1,0 +1,109 @@
+--- a/submit/NativeAdrenoPublish.cpp
++++ b/submit/NativeAdrenoPublish.cpp
+@@ -547,7 +547,7 @@
+     Receipts *receipts=nullptr;
+     uint64_t start=0, acquired=0, held=0, waited=0, prep=0, bytes=0;
+     uint64_t drain=0, unwire=0;
+-    unsigned drain_passes=0;
++    unsigned drain_passes=0, drain_irq_recheck_skips=0;
+     bool unmapped_system=false,deferred_unwire=false;
+     size_t spans=0;
+ 
+@@ -611,9 +611,9 @@
+             (unsigned long long)held,(unsigned long long)prep,
+             static_cast<unsigned>(status));
+         if(!strcmp(operation,"free"))
+-            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u\n",
++            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u irq_recheck_skips=%u\n",
+                 proc_selfpid(),(unsigned long long)bytes,(unsigned long long)drain,drain_passes,
+-                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u);
++                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u,drain_irq_recheck_skips);
+     }
+ };
+ 
+@@ -1025,11 +1025,18 @@
+                 status=g.submit->retireCompleted();
+                 // Keep the initial authoritative sweep/error propagation.
+                 // Unpublished private pages have no GPU address to drain.
+-                if(!status && !timing.unmapped_system && connection->core_->ownRangeOutstanding())
+-                    status=kIOReturnTimeout;
++                uint32_t pending=0;
++                if(!status && !timing.unmapped_system && connection->core_->ownRangeOutstanding(
++                    g.clock.idle_if_fence_pending?&pending:nullptr))status=kIOReturnTimeout;
+                 if(status!=kIOReturnTimeout || g.clock.now_us(g.clock.cookie)-began>=500000)break;
+                 timing.unlock();
+-                if(g.clock.idle)g.clock.idle(g.clock.cookie);else IOSleep(1);
++                if(pending && g.clock.idle_if_fence_pending) {
++                    // Close the completion-before-registration window. This
++                    // check only governs sleep; the next locked pass retires.
++                    if(!g.clock.idle_if_fence_pending(g.clock.cookie,pending))
++                        ++timing.drain_irq_recheck_skips;
++                } else if(g.clock.idle)g.clock.idle(g.clock.cookie);
++                else IOSleep(1);
+                 timing.lock();
+                 if(!connection->live_ || connection->closing_ || !pong_adreno_native_healthy()) {
+                     status=kIOReturnNotReady;break;
+--- a/submit/NativeAdrenoSubmit.cpp
++++ b/submit/NativeAdrenoSubmit.cpp
+@@ -214,10 +214,17 @@
+ {
+     return rangeOutstanding(queue,1);
+ }
+-bool NativeAdrenoSubmit::rangeOutstanding(uint32_t first,uint32_t count) const
+-{
+-    for(const auto &job:jobs_)if(job.active && job.queue-first<count)return true;
+-    return false;
++bool NativeAdrenoSubmit::rangeOutstanding(uint32_t first,uint32_t count,uint32_t *oldest) const
++{
++    if(oldest)*oldest=0;
++    bool found=false;
++    for(const auto &job:jobs_) {
++        if(!job.active || job.queue-first>=count)continue;
++        if(!oldest)return true;
++        if(!found || job.fence-*oldest>0x80000000u)*oldest=job.fence;
++        found=true;
++    }
++    return found;
+ }
+ size_t NativeAdrenoSubmit::outstanding() const
+ {
+--- a/submit/NativeAdrenoSubmit.h
++++ b/submit/NativeAdrenoSubmit.h
+@@ -113,7 +113,8 @@
+     bool queueOutstanding(uint32_t queue) const;
+     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
+      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. */
+-    bool rangeOutstanding(uint32_t first,uint32_t count) const;
++    /* If requested, snapshot the oldest in-range fence under the device gate. */
++    bool rangeOutstanding(uint32_t first,uint32_t count,uint32_t *oldest=nullptr) const;
+     IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
+     /* Retires jobs up to one observed CP timestamp without sleeping. Jobs
+      * completing during the sweep remain pinned until the next observation. */
+--- a/submit/NativeAdrenoUserClient.cpp
++++ b/submit/NativeAdrenoUserClient.cpp
+@@ -129,9 +129,11 @@
+     queue_base_=queue_base;scoped_=true;window_start_=window_start;window_bytes_=window_bytes;window_peak_=0;
+     return kIOReturnSuccess;
+ }
+-bool NativeAdrenoUserClient::ownRangeOutstanding() const
+-{
+-    return (scoped_ || used_) && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues);
++bool NativeAdrenoUserClient::ownRangeOutstanding(uint32_t *oldest) const
++{
++    if(scoped_ || used_)return submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues,oldest);
++    if(oldest)*oldest=0;
++    return false;
+ }
+ bool NativeAdrenoUserClient::canFreeUnmappedSystemBo(uint64_t handle)
+ {
+--- a/submit/NativeAdrenoUserClient.h
++++ b/submit/NativeAdrenoUserClient.h
+@@ -91,7 +91,7 @@
+     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
+     uint64_t windowPeak() const {return window_peak_;}
+     /* Whether any job is unobserved in the range this client owns (never, while it owns none). */
+-    bool ownRangeOutstanding() const;
++    bool ownRangeOutstanding(uint32_t *oldest=nullptr) const;
+     // With the device gate held, only a private, never-mapped system BO
+     // can bypass the client-wide drain.
+     bool canFreeUnmappedSystemBo(uint64_t handle);

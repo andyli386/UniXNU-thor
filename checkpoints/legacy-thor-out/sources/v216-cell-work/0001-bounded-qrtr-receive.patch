@@ -1,0 +1,233 @@
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -1,13 +1,14 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ #include "ThorMssVersion.h"
++#include "ThorQrtrProbe.h"
+ 
+ namespace ThorMssChannel {
+-enum Command : uint16_t { Open=2, Close=3, OpenAck=4, Intent=5, IntentReq=7, IntentReqAck=8, CloseAck=11 };
++enum Command : uint16_t { Open=2, Close=3, OpenAck=4, Intent=5, IntentReq=7, IntentReqAck=8, Done=6, Data=9, CloseAck=11, DataCont=12 };
+ enum class Result { Waiting, Closed, EarlyClose, Blocked, Invalid, Epoch, NoVersion, Timeout };
+ constexpr uint16_t LocalId=1; // First and only channel on this cold, exclusively owned edge.
+ constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8, MaxRefusals=4;
+-constexpr unsigned MaxRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals;
++constexpr unsigned MaxRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+4+ThorQrtrProbe::MaxFragments;
+ struct DeferredOpen {
+     uint16_t cid{}, priority{};
+     unsigned length{};
+@@ -21,6 +22,7 @@
+     uint32_t value{};
+ };
+ struct Session {
++    ThorQrtrProbe::Receiver one{};
+     uint32_t txHead{}, rxTail{}, prevTxTail{}, prevRxHead{}, openEnd{}, ackEnd{}, closeEnd{};
+     uint16_t remoteId{}, blockedCmd{0xffff};
+     bool localAck{}, established{}, remoteClose{}, localCloseAck{}, bound{};
+@@ -65,7 +67,7 @@
+         return nameLength()==7 && body[0]==0x52435049 && (body[1]&0x00ffffff)==0x5254;
+     }
+     bool mayRetire(const Session &s) const {
+-        return s.established && s.closeEnd && !s.remoteClose && cid()==s.remoteId &&
++        return s.established && (s.closeEnd || s.one.selected) && !s.remoteClose && cid()==s.remoteId &&
+                param && param<=MaxIntents-s.retiredCount;
+     }
+     bool validIntents(const Session &s) const {
+@@ -96,6 +98,12 @@
+         payload=(packet.nameLength()+7u)&~7u;
+     else if (packet.cmd()==Intent && packet.mayRetire(s))
+         payload=packet.param*8; // Little-endian (size, ID) pairs, not a data transfer.
++    else if ((packet.cmd()==Data || packet.cmd()==DataCont) && s.one.selected) {
++        if (avail<16) { packet.length=0; return packet; }
++        const uint32_t n=p.read(at+8);
++        // For an impossible length read only the header, and reject it in step.
++        payload=8+(n<=ThorQrtrProbe::Capacity ? ((n+7u)&~7u) : 0);
++    }
+     if (avail<8+payload) { packet.length=0; return packet; }
+     packet.length+=payload;
+     for (unsigned i=0;i<payload/4;i++) packet.body[i]=p.read(at+8+i*4);
+@@ -135,7 +143,11 @@
+     bool consume=false, defer=false, blockedOpen=false, blockedIntent=false, blockedRequest=false;
+     Packet packet{};
+     // Revoke promptly even if unrelated messages have arrived since the ACK.
+-    if (!s.closeEnd && s.openEnd && (s.established || s.remoteClose)) {
++    auto &one=s.one;
++    const bool listen=one.selected && !one.stop && !one.completed && !s.closeEnd && !s.remoteClose;
++    if (one.grantPending) {
++        tx=IntentReqAck; cid=LocalId;
++    } else if (!s.closeEnd && s.openEnd && ((s.established && !listen) || s.remoteClose)) {
+         tx=Close; cid=LocalId;
+     } else if (r.cursor[2]!=r.cursor[3]) {
+         packet=peek(p,r,s);
+@@ -165,7 +177,24 @@
+             // reach the closing controls. No data is sent or requested.
+             blockedIntent=!packet.validIntents(s);
+             break;
++        case Data: case DataCont:
++            if (!one.selected || !one.grantEnd || one.completed || s.remoteClose || id!=s.remoteId ||
++                packet.param!=ThorQrtrProbe::LocalIntent || !one.fits(packet.cmd(),packet.body[0],packet.body[1])) {
++                s.blockedCmd=uint16_t(packet.cmd()); return Result::Blocked;
++            }
++            if (tail<one.grantEnd) return Result::Waiting;
++            if (!packet.body[1]) { tx=Done; cid=LocalId; }
++            break;
+         case IntentReq:
++            if (listen && s.established && id==s.remoteId && packet.param && !one.size &&
++                packet.param<=ThorQrtrProbe::Capacity) {
++                tx=Intent; cid=LocalId; break;
++            }
++            if (listen && s.established && id==s.remoteId && packet.param) {
++                // Re-enter the known close path. No grant for an oversized or second request.
++                one.stop=true;
++                return Result::Waiting;
++            }
+             // A closing channel offers no receive buffers. Complete a pending
+             // same-channel allocation request using our own channel ID.
+             if (!s.established || !s.closeEnd || s.remoteClose || s.localCloseAck ||
+@@ -196,9 +225,9 @@
+     } else if (!s.openEnd && !s.remoteClose) {
+         tx=Open; cid=LocalId;
+     } else return Result::Waiting;
+-    const uint32_t txBytes=tx==Open ? 16 : (tx ? 8 : 0);
++    const uint32_t txBytes=(tx==Open || tx==Intent) ? 16 : (tx ? 8 : 0);
+     const bool retire=consume && packet.cmd()==Intent;
+-    const bool merge=retire && s.count && s.log[s.count-1].cmd==Intent;
++    const bool merge=retire && s.count && !s.log[s.count-1].tx && s.log[s.count-1].cmd==Intent;
+     if (s.count+unsigned(consume && !merge)+unsigned(tx!=0)>MaxRecords) return Result::Invalid;
+     if (tx && (r.size[1]-(s.txHead-tail)<txBytes+16 || s.txHead+txBytes>=r.size[1]))
+         return Result::Waiting;
+@@ -256,7 +285,18 @@
+             event.intentCount+=packet.param;
+         } else {
+             s.log[s.count++]={false,uint16_t(packet.cmd()),packet.cid(),s.txHead,s.rxTail,defer?s.heldCount:0};
+-            if (packet.cmd()==IntentReq) s.log[s.count-1].value=packet.param;
++            auto &event=s.log[s.count-1];
++            if (packet.cmd()==IntentReq) event.value=packet.param;
++            if (packet.cmd()==Data || packet.cmd()==DataCont) {
++                event.value=packet.param;
++                event.intentCount=packet.body[0];
++                event.intentPackets=packet.body[1];
++                for (unsigned i=0;i<event.intentCount;i++) one.bytes[one.used+i]=packet.octet(8+i);
++                one.used+=event.intentCount;
++                one.remaining=event.intentPackets;
++                ++one.fragments;
++                one.completed=!one.remaining;
++            }
+         }
+         if (!defer) switch (packet.cmd()) {
+         case Open:s.remoteId=packet.cid();break;
+@@ -268,7 +308,15 @@
+     if (tx) {
+         const auto at=r.tx_offset+s.txHead;
+         p.write(at,(uint32_t(cid)<<16)|tx);
+-        p.write(at+4,tx==Open?7:0);
++        uint32_t param=0;
++        if (tx==Open) param=7;
++        if (tx==Intent || (tx==IntentReqAck && one.grantPending)) param=1;
++        if (tx==Done) param=ThorQrtrProbe::LocalIntent;
++        p.write(at+4,param);
++        if (tx==Intent) {
++            p.write(at+8,packet.param);
++            p.write(at+12,ThorQrtrProbe::LocalIntent);
++        }
+         if (tx==Open) {
+             // NUL-terminated "IPCRTR", with one zero alignment byte.
+             p.write(at+8,0x52435049);p.write(at+12,0x5254);
+@@ -277,11 +325,22 @@
+         s.txHead+=txBytes;
+         p.write(r.desc_offset+4,s.txHead);
+         s.log[s.count++]={true,tx,cid,s.txHead,s.rxTail};
++        auto &event=s.log[s.count-1];
++        if (tx==Intent) {
++            one.size=packet.param;
++            one.grantPending=true;
++            event.value=packet.param;
++        }
++        if (tx==Done) event.value=param;
+         switch(tx) {
+         case Open:s.openEnd=s.txHead;break;
+         case OpenAck:s.ackEnd=s.txHead;break;
+         case Close:s.closeEnd=s.txHead;break;
+-        case IntentReqAck:++s.refusals;break;
++        case IntentReqAck:
++            event.value=param;
++            if (one.grantPending) { one.grantPending=false; one.grantEnd=s.txHead; }
++            else ++s.refusals;
++            break;
+         }
+         p.kick();
+     }
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -43,8 +43,12 @@
+         using Result=ThorMssChannel::Result;
+         if (!begin(channel,session,final)) return;
+         clock_interval_to_deadline(250,NSEC_PER_MSEC,&port.deadline);
++        channel.one.selected=pasGlinkFlag("thor-qrtr-rx-one");
++        uint64_t receiveDeadline=0;
++        clock_interval_to_deadline(150,NSEC_PER_MSEC,&receiveDeadline);
+         channelResult=Result::Timeout;
+         for (unsigned polls=0; polls<128 && port.inTime(); ++polls) {
++            if (channel.one.selected && mach_absolute_time()>=receiveDeadline) channel.one.stop=true;
+             const auto result=step(channel,session,port);
+             if (result!=Result::Waiting) {channelResult=result;break;}
+             IOSleep(2);
+@@ -65,6 +69,12 @@
+         }
+         for(unsigned i=0;i<channel.count;i++) {
+             const auto &event=channel.log[i];
++            if ((event.tx && event.cmd==ThorMssChannel::Intent) || event.cmd==ThorMssChannel::Done ||
++                event.cmd==ThorMssChannel::Data || event.cmd==ThorMssChannel::DataCont) {
++                IOLog("THOR IPCRTR V216: frame=%u op=%s cmd=%u cid=%u value=%u chunk=%u left=%u tx_head=%u rx_tail=%u\n",
++                      i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.value,event.intentCount,event.intentPackets,event.txHead,event.rxTail);
++                continue;
++            }
+             if (event.cmd==ThorMssChannel::Intent) {
+                 IOLog("THOR IPCRTR V214: frame=%u op=retire cmd=5 cid=%u packets=%u intents=%u tx_head=%u rx_tail=%u\n",
+                       i+1,event.cid,event.intentPackets,event.intentCount,event.txHead,event.rxTail);
+@@ -83,6 +93,13 @@
+             }
+             IOLog("THOR IPCRTR V212: frame=%u op=%s cmd=%u cid=%u tx_head=%u rx_tail=%u\n",
+                   i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.txHead,event.rxTail);
++        }
++        if (channel.one.selected) {
++            const auto &q=channel.one;
++            IOLog("THOR QRTR V216: credit=%u grant_end=%u fragments=%u bytes=%u complete=%u version=%u type=%u length=%u port=%u command=%u control=%u\n",
++                  q.size,q.grantEnd,q.fragments,q.used,unsigned(q.completed),q.used>=32?q.word(0):0,
++                  q.used>=32?q.word(4):0,q.used>=32?q.word(20):0,q.used>=32?q.word(28):0,
++                  q.used>=36?q.word(32):0,q.control());
+         }
+         if (channel.sawBlockedRequest)
+             IOLog("THOR IPCRTR V215: request_head cid=%u size=%u available=%u\n",
+--- /dev/null
++++ b/device/drivers/PongPower/ThorQrtrProbe.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++namespace ThorQrtrProbe {
++// No QRTR data is transmitted by this one-packet receiver.
++constexpr unsigned Capacity=64, MaxFragments=4, LocalIntent=1;
++struct Receiver {
++    bool selected{}, stop{}, grantPending{}, completed{};
++    unsigned size{}, grantEnd{}, used{}, remaining{}, fragments{};
++    uint8_t bytes[Capacity]{};
++    uint32_t word(unsigned off) const {
++        return uint32_t(bytes[off]) | (uint32_t(bytes[off+1])<<8) |
++               (uint32_t(bytes[off+2])<<16) | (uint32_t(bytes[off+3])<<24);
++    }
++    // Accept a complete v1 control record with an independently matching
++    // payload command. Unrecognized or data packets remain unclassified.
++    unsigned control() const {
++        if (!completed || used!=52 || word(0)!=1 || word(20)!=20 ||
++            (word(28)!=0xfffffffe && word(28)!=0xffff) || word(4)!=word(32)) return 0;
++        const unsigned cmd=word(4);
++        return cmd>=2 && cmd<=11 ? cmd : 0;
++    }
++    bool fits(unsigned cmd,unsigned n,unsigned left) const {
++        if (!n || n>size-used || left>size-used-n || fragments>=MaxFragments ||
++            (left && fragments+1==MaxFragments)) return false;
++        return fragments ? cmd==12 && n+left==remaining : cmd==9;
++    }
++};
++}

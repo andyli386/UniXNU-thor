@@ -1,0 +1,347 @@
+diff --git a/PongPlatformResources.cpp b/PongPlatformResources.cpp
+index b9c665c..6a1f6cc 100644
+--- a/PongPlatformResources.cpp
++++ b/PongPlatformResources.cpp
+@@ -10,15 +10,20 @@
+ #include "QcomScm.h"
+ #include "QcomSmem.h"
+ #include "ThorModemIcc.h"
++#include "ThorModemArc.h"
+ #include "ThorModemDdrStats.h"
+ #include "ThorModemAoss.h"
+ #include "ThorModemAossChannel.h"
+ 
++extern "C" void pong_thor_pas4_resources_ready(void);
++
+ namespace {
+ static void thorModemDdrSample();
+ static void thorModemRequestLoadState(ThorAossPrerequisite);
+ IOLock *aossLock;
+ IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
++ThorModemArc modemArc{};
++ThorModemCmdDb modemArcInputs{};
+ IOMemoryMap *rscMap;
+ volatile uint8_t *rsc;
+ 
+@@ -264,6 +269,14 @@ void thorModemPowerPreflight()
+                 __asm__ volatile("dmb oshld" ::: "memory");
+                 ThorModemCmdDb records{};
+                 const auto status = thorModemCmdDbRead(snapshot, kThorCmdDbBytes, records);
++                if (status == kThorCmdOk) {
++                    pong_rpmh_init();
++                    if (powerLock) {
++                        IOLockLock(powerLock);
++                        modemArcInputs = records;
++                        IOLockUnlock(powerLock);
++                    }
++                }
+                 ThorModemBcmPaths paths{};
+                 const auto bcmStatus = thorModemReadBcmPaths(snapshot, kThorCmdDbBytes, paths);
+                 IOFreeData(snapshot, kThorCmdDbBytes);
+@@ -466,6 +479,28 @@ static void thorModemDdrSample()
+               after.rows[i + 4], after.rows[i + 5]);
+ }
+ 
++// Acquire a boot-lifetime minimum only for the three Cape ARC resources.
++// The crypto/rproc BCM path has different packing/aggregation and ownership.
++static bool thorModemAcquireRails()
++{
++    pong_rpmh_init();
++    if (!powerLock) {
++        IOLog("THOR MODEM ARC V187: state=owner-unavailable\n");
++        return false;
++    }
++    IOLockLock(powerLock);
++    const auto demand = modemArcInputs;
++    auto result = modemArc.acquire(demand, [](uint32_t address, uint32_t level) {
++        return mapped() && rawVote(address, level);
++    });
++    IOLockUnlock(powerLock);
++    IOLog("THOR MODEM ARC V187: state=%s prior_ack=%#x write_attempt=%#x satisfied=%#x "
++          "cx=%u mss=%u xo=%u modem_min=%d/%d/%d\n", result.state, result.inherited, result.sent,
++          result.acknowledged, result.level[0], result.level[1], result.level[2],
++          demand.cx.corner, demand.mss.corner, demand.xo.corner);
++    return result.acknowledged == 7;
++}
++
+ // A signed metadata readback and a usable AP/MSS control link precede this
+ // boot's one modem load vote. AOP clearing the mailbox is a transport ACK;
+ // the PAS owner will still need rails, segment loading, authentication and READY.
+@@ -497,6 +532,7 @@ static void thorModemRequestLoadState(ThorAossPrerequisite event)
+     IOLog("THOR MODEM LOAD V186: request=on bytes=%u published=%u ack=%u result=%s attempt=1 elapsed_us=%llu\n",
+           unsigned(sizeof(kThorModemOnPacket)), unsigned(published), unsigned(!result),
+           result ? result : "aop-consumed", (unsigned long long)(elapsedNs / 1000));
++    if (!result && thorModemAcquireRails()) pong_thor_pas4_resources_ready();
+ }
+ 
+ /* Revalidate the AP/MSS partition under hardware mutex 3. Ring the stock
+@@ -826,7 +862,9 @@ extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value) {
+     pong_rpmh_init();
+     if (!powerLock) return false;
+     IOLockLock(powerLock);
+-    bool ok = mapped() && rawVote(address, value);
++    bool ok = modemArc.legacy(address, value, [](uint32_t addr, uint32_t level) {
++        return mapped() && rawVote(addr, level);
++    });
+     IOLockUnlock(powerLock);
+     return ok;
+ }
+diff --git a/README.md b/README.md
+index 13ca57c..f2e64b8 100644
+--- a/README.md
++++ b/README.md
+@@ -67,3 +67,5 @@ Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经
+ PAS4 元数据阶段，PongPower 通过已建立的 AOSS 通道请求 AOP 更新原厂 DDR 投票表。收到清空邮箱的回执后，校验共享表布局并两次读取其 18 个 DRV 统计项。它们反映各 DRV 的 DDR 状态，软件仍须另外取得每项 HLOS BCM 当前投票，才能可靠地申请共享资源并在释放时保留外部持有者。
+ 
+ Thor 的签名元数据和 AP/MSS 通道预检均完成后，若本机 428 的 STOP 为 0 且远端 435 尚未发布，驱动通过同一 AOSS 邮箱发一次原厂 Cape 的 64 字节 modem `load_state=on` 请求。日志区分发布、AOP 清空邮箱和超时。未消费的请求仍由 AOP 持有；收到回执后保留本次启动的加载请求，后续由基带启动流程接管。本阶段并不执行 PAS4 认证。握手、DDR 和 modem 请求共用同一事务锁。若其他构建启用了独立 ADSP 邮箱所有者，Thor 发送路径自动退出。
++
++AOP 消费 modem 上电请求后，Thor 在共享 TCS4 的锁内为 CX、MSS 和 XO 保留本次启动所需的最低票。先用 CMD DB 核验三条 ARC 地址和实际等级；存在同一 APSS 所有者的已确认票时保留较高值，遇到未知基线时只允许请求该表的最高有效档。提交失败保留已确认的最低票，等待同一启动者接管。日志的 prior_ack、write_attempt、satisfied 掩码按 CX/MSS/XO 从低位排列；modem_min 保留本机三项需求，cx/mss/xo 列出包含继承票的有效档位。GPU 与 WLAN 目前以无客户端标识的同一接口保留包括启动固件在内的共享父域最高档，因此单个较低请求没有解除这份继承票的所有权。BCM 带宽和 PAS4 认证分别验收。
+diff --git a/ThorModemArc.h b/ThorModemArc.h
+new file mode 100644
+index 0000000..bed4349
+--- /dev/null
++++ b/ThorModemArc.h
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "ThorModemCmdDb.h"
++
++// This board's three ACTIVE ARC votes share one APSS DRV. powerLock protects
++// both TCS4 MMIO and the values below, including GPU writes before preflight.
++struct ThorModemArc {
++    struct Vote {
++        uint32_t address;
++        uint32_t ack;
++        // Combined boot-lifetime minimum. The legacy API has no owner
++        // token that could release another consumer's inherited vote.
++        uint32_t retainedFloor;
++        bool known;
++    };
++    Vote votes[3] = {{0x30000, 0, 0, false}, {0x30060, 0, 0, false},
++                     {0x300b0, 0, 0, false}};
++
++    Vote *find(uint32_t address) {
++        for (auto &v : votes) if (v.address == address) return &v;
++        return nullptr;
++    }
++
++    template <class Write>
++    bool legacy(uint32_t address, uint32_t value, Write write) {
++        Vote *v = find(address);
++        if (!v) return write(address, value);
++        const uint32_t effective = value < v->retainedFloor ? v->retainedFloor : value;
++        const bool ok = write(address, effective);
++        v->known = ok;
++        if (ok) v->ack = effective;
++        return ok;
++    }
++
++    struct Result {
++        const char *state;
++        unsigned inherited, sent, acknowledged;
++        uint32_t level[3];
++    };
++
++    // Admission is checked for every rail before publishing any floor.
++    // Never lower a firmware-inherited vote of unknown value. The highest
++    // legal index in the runtime AUX table is the only safe initial request
++    // in that case; fail closed if another board has further performance levels.
++    template <class Write>
++    Result acquire(const ThorModemCmdDb &db, Write write) {
++        Result r{"invalid-cmd-db", 0, 0, 0, {}};
++        const ThorModemRail rails[] = {db.cx, db.mss, db.xo};
++        if (db.version != 1 || db.xo.corner != 3) return r;
++        for (unsigned i = 0; i < 3; ++i) {
++            const auto &rail = rails[i];
++            const auto &vote = votes[i];
++            if (rail.address != vote.address || rail.corner <= 0 ||
++                rail.highest < rail.corner || rail.highest > 15 ||
++                (vote.known && vote.ack > unsigned(rail.highest))) return r;
++            if (!vote.known && rail.corner != rail.highest) {
++                r.state = "baseline-unknown";
++                return r;
++            }
++            r.level[i] = unsigned(rail.corner);
++            if (vote.known && vote.ack >= r.level[i]) {
++                r.inherited |= 1u << i;
++                r.level[i] = vote.ack;
++            }
++        }
++        for (unsigned i = 0; i < 3; ++i) {
++            Vote &v = votes[i];
++            v.retainedFloor = r.level[i];
++            if (!(r.inherited & (1u << i))) {
++                r.sent |= 1u << i;
++                if (!legacy(v.address, v.retainedFloor, write)) {
++                    // An ambiguous late completion is possible; keep this
++                    // startup floor as well as earlier acknowledged votes.
++                    r.state = "vote-failed";
++                    return r;
++                }
++            }
++            r.acknowledged |= 1u << i;
++        }
++        r.state = "held";
++        return r;
++    }
++};
+diff --git a/ThorModemCmdDb.h b/ThorModemCmdDb.h
+index 9e34f8d..654c0ee 100644
+--- a/ThorModemCmdDb.h
++++ b/ThorModemCmdDb.h
+@@ -8,7 +8,7 @@
+  * modem lookup independent of the GPU-only requirements and HFI tables. */
+ struct ThorModemRail {
+     uint32_t address;
+-    int corner;
++    int corner, highest;
+ };
+ struct ThorModemCmdDb {
+     uint32_t version;
+@@ -33,9 +33,9 @@ static uint32_t thorCmdLe32(const uint8_t *p)
+     return uint32_t(thorCmdLe16(p)) | (uint32_t(thorCmdLe16(p + 2)) << 16);
+ }
+ 
+-static int thorCmdCorner(const uint8_t *p, size_t bytes)
++static int thorCmdCorner(const uint8_t *p, size_t bytes, uint16_t nominal, int &highest)
+ {
+-    constexpr uint16_t nominal = 0x180;  // Thor's validated CX/MSS DT request
++    highest = -1;
+     if (!bytes || (bytes & 1) || bytes > 512 || thorCmdLe16(p)) {
+         return -1;
+     }
+@@ -52,6 +52,7 @@ static int thorCmdCorner(const uint8_t *p, size_t bytes)
+             return -1;
+         }
+         previous = level;
++        highest = static_cast<int>(index);
+         if (corner < 0 && level >= nominal) {
+             corner = static_cast<int>(index);
+         }
+@@ -125,11 +126,14 @@ static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, Th
+                         return kThorCmdInvalid;
+                     }
+                 }
+-                const int corner = rail < 2 ? thorCmdCorner(db + start, size) : -1;
++                int highest = -1;
++                // Cape's proxy domains request level 384. XO on is level
++                // 128 (the stock RPMh clock encodes RPMH_ARC_STATE_ON as 3).
++                const int corner = thorCmdCorner(db + start, size, rail == 2 ? 128 : 384, highest);
+                 if (rail < 2 && corner < 0) {
+                     return kThorCmdCornerMissing;
+                 }
+-                rails[rail] = {address, corner};
++                rails[rail] = {address, corner, highest};
+                 seen |= 1U << rail;
+             }
+         }
+diff --git a/tests/thor_modem_arc.cpp b/tests/thor_modem_arc.cpp
+new file mode 100644
+index 0000000..8c580bf
+--- /dev/null
++++ b/tests/thor_modem_arc.cpp
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <vector>
++#include <utility>
++#include "../ThorModemArc.h"
++
++using Command = std::pair<uint32_t, uint32_t>;
++
++static void le16(uint8_t *p, unsigned v) {
++    p[0] = uint8_t(v); p[1] = uint8_t(v >> 8);
++}
++
++static void le32(uint8_t *p, unsigned v) {
++    le16(p, v); le16(p + 2, v >> 16);
++}
++
++int main()
++{
++    // Full 32-byte AUX entries from Thor Recovery cmd-db debugfs.
++    const uint16_t levels[3][16] = {
++        {0,16,64,128,192,256,384,416,432,448},
++        {0,56,64,128,192,256,320,384},
++        {0,32,80,128}
++    };
++    const char *name[] = {"cx.lvl","mss.lvl","xo.lvl"};
++    const uint32_t address[] = {0x30000,0x30060,0x300b0};
++    std::vector<uint8_t> cmd(kThorCmdDbBytes);
++    le32(cmd.data(),1); le32(cmd.data()+4,0x0c0330db);
++    le16(cmd.data()+8,3); le16(cmd.data()+12,72); le16(cmd.data()+14,3);
++    for (unsigned i=0;i<3;++i) {
++        uint8_t *entry = cmd.data()+144+i*24;
++        std::memcpy(entry,name[i],std::strlen(name[i]));
++        le32(entry+16,address[i]); le16(entry+20,32); le16(entry+22,i*32);
++        for(unsigned j=0;j<16;++j) le16(cmd.data()+216+i*32+j*2,levels[i][j]);
++    }
++    ThorModemCmdDb db{};
++    assert(thorModemCmdDbRead(cmd.data(),cmd.size(),db)==kThorCmdOk);
++    assert(db.cx.corner==6 && db.cx.highest==9 && db.mss.corner==7 && db.mss.highest==7);
++    assert(db.xo.corner==3 && db.xo.highest==3);
++    std::vector<Command> log;
++    auto write=[&](uint32_t a,uint32_t v){log.emplace_back(a,v);return true;};
++    ThorModemArc arc{};
++    assert(std::strcmp(arc.acquire(db,write).state,"baseline-unknown")==0 && log.empty());
++    assert(arc.legacy(address[0],9,write));
++    auto r = arc.acquire(db,write);
++    assert(r.acknowledged==7 && r.inherited==1 && r.sent==6);
++    assert((log==std::vector<Command>{{address[0],9},{address[1],7},{address[2],3}}));
++    log.clear();
++    auto previous=arc.acquire(db,write);
++    assert(previous.acknowledged==7 && previous.inherited==7 && !previous.sent && log.empty());
++    assert(arc.legacy(address[0],1,write) && log.back().second==9);
++    assert(arc.legacy(address[1],0,write) && log.back().second==7);
++    assert(arc.legacy(address[2],1,write) && log.back().second==3);
++    assert(arc.legacy(0x50000,1,write) && log.back()==Command(0x50000,1));
++
++    // No extra high floor is invented when the AP has already established
++    // a lower baseline. The active modem minimum is applied to a later
++    // low request, while a higher vote is delivered at its requested level.
++    ThorModemArc low{};
++    assert(low.legacy(address[0],4,write));
++    auto raised=low.acquire(db,write);
++    assert(raised.acknowledged==7 && raised.level[0]==6 && !raised.inherited);
++    assert(low.legacy(address[0],7,write) && log.back().second==7);
++    assert(low.legacy(address[0],2,write) && log.back().second==6);
++    ThorModemArc retry{};
++    assert(retry.legacy(address[0],9,write)); log.clear();
++    auto refuseXo=[&](uint32_t a,uint32_t v){log.emplace_back(a,v);return a!=address[2];};
++    r=retry.acquire(db,refuseXo);
++    assert(r.acknowledged==3 && r.sent==6 && std::strcmp(r.state,"vote-failed")==0);
++    assert(!retry.votes[2].known && retry.votes[2].retainedFloor==3);
++    r=retry.acquire(db,write);
++    assert(r.acknowledged==7 && r.inherited==3 && r.sent==4);
++    for(unsigned i=0;i<3;++i) {
++        auto changed=db;
++        changed.mss.highest += (i==0);
++        if(i==1) changed.xo.address+=16;
++        if(i==2) changed.xo.corner=4;
++        ThorModemArc fresh{};
++        assert(fresh.legacy(address[0],9,write)); log.clear();
++        assert(!fresh.acquire(changed,write).acknowledged && log.empty());
++    }
++    // A failed external CX request invalidates prior knowledge. Never
++    // reuse its previous successful value when the completion is ambiguous.
++    ThorModemArc unknown{};
++    assert(unknown.legacy(address[0],9,write));
++    assert(!unknown.legacy(address[0],5,[](uint32_t,uint32_t){return false;})); log.clear();
++    assert(!unknown.acquire(db,write).acknowledged && log.empty());
++
++    // Model the driver's single sleepable lock over the request and its ACK.
++    // A legacy client runs against the active modem floor after acquisition.
++    std::mutex lock;
++    for(unsigned i=0;i<64;++i) {
++        ThorModemArc concurrent{};
++        assert(concurrent.legacy(address[0],9,write)); log.clear();
++        std::thread modem([&]{std::lock_guard<std::mutex> guard(lock); assert(concurrent.acquire(db,write).acknowledged==7);});
++        std::thread client([&]{std::lock_guard<std::mutex> guard(lock); assert(concurrent.legacy(address[0],9,write));});
++        modem.join(); client.join();
++        for(const auto &command: log) if(command.first==address[0]) assert(command.second==9);
++    }
++}

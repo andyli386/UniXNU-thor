@@ -1,0 +1,138 @@
+--- a/drivers/PongPower/QcomSmem.h
++++ b/drivers/PongPower/QcomSmem.h
+@@ -43,7 +43,7 @@
+ /* Offset of the item's data from the SMEM base and its size; QcomSmemMissing when the item is not there. */
+ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t *offset, uint32_t *size);
+ int qcom_smem_find_stable(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t id, uint32_t *offset, uint32_t *bytes);
+-typedef struct { uint32_t part, items[3]; } QcomAdspColdOwner;
++typedef struct { uint32_t part, items[3], present, blocker, sizes[5]; } QcomAdspColdOwner;
+ /* Caller holds the hardware SMEM lock for prepare; edge_state only samples. */
+ int qcom_smem_adsp_prepare_cold(const QcomSmem *smem, QcomAdspColdOwner *owner);
+ int qcom_smem_adsp_edge_state(const QcomSmem *smem, const QcomAdspColdOwner *owner);
+--- a/drivers/PongPower/ThorAdspCold.inc
++++ b/drivers/PongPower/ThorAdspCold.inc
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Called with Thor TCSR SMEM lock 3 held on cold preparation. A single
+-// free-mark store publishes 429, 478 and 479 together. Never adopt old items.
++// free-mark store publishes missing AP items. An inherited AP item is reused
++// only if uncached and byte-for-byte cold. Peer-owned items are never adopted.
+ static int adsp_partition(const QcomSmem *s, QcomSmemPartition *p)
+ {
+     int rc = qcom_smem_partition(s,0,2,p);
+@@ -24,26 +25,64 @@
+ static const uint16_t adsp_ids[3]={429,478,479};
+ static const uint32_t adsp_sizes[3]={QCOM_SMP2P_ITEM_BYTES,32,0x4000};
+ 
++/* A valid AP hand-off has exactly the same contents as a fresh publication.
++ * No inherited byte is cleared or rewritten. In particular, refuse every
++ * FIFO cursor, pending payload, restart flag, nonzero STOP or unused entry. */
++static int adsp_idle_ap_item(const QcomSmem *s, unsigned slot, uint32_t at)
++{
++    uint32_t start=0;
++    if (slot==0) {
++        if (rd(s,at)!=QCOM_SMP2P_MAGIC || rd(s,at+4)!=QCOM_SMP2P_VERSION ||
++            rd(s,at+8)!=(2u<<16) || rd(s,at+12)!=(1u<<16|QCOM_SMP2P_MAX_ENTRIES) ||
++            rd(s,at+16) || !mss_signal_name(s,at+20,"master-kernel") ||
++            rd(s,at+32)!=(uint32_t)'l') return 0;
++        start=36;
++    }
++    for (uint32_t off=start;off<adsp_sizes[slot];off+=4)
++        if (rd(s,at+off)) return 0;
++    return 1;
++}
++
+ int qcom_smem_adsp_prepare_cold(const QcomSmem *s,QcomAdspColdOwner *owner)
+ {
+     if (!owner || owner->part) return QcomSmemInvalidSignal;
+     QcomSmemPartition p;
+     int rc=adsp_partition(s,&p);
+     if (rc) return rc;
+-    const uint16_t ids[]={443,480,429,478,479};
+-    uint32_t at=0, length=0;
++    const uint16_t ids[]={429,478,479,443,480};
++    uint32_t free=rd(s,p.offset+12), cached=rd(s,p.offset+16), needed=0;
++    uint32_t offsets[5]={0};
++    owner->present=owner->blocker=0;
+     for (unsigned i=0;i<5;++i) {
+-        rc=qcom_smem_find_stable(s,&p,ids[i],&at,&length);
+-        if (rc!=QcomSmemMissing) return rc ? rc : QcomSmemExists;
++        uint32_t length=0;
++        rc=qcom_smem_find_stable(s,&p,ids[i],&offsets[i],&length);
++        if (rc!=0 && rc!=QcomSmemMissing) return rc;
++        owner->sizes[i]=length;
++        if (rc==0) owner->present|=1u<<i;
+     }
+-    uint32_t free=rd(s,p.offset+12), cached=rd(s,p.offset+16), needed=0;
+-    for (unsigned i=0;i<3;++i) needed+=ENTRY+align_up(adsp_sizes[i],8);
++    for (unsigned i=3;i<5;++i) {
++        if (owner->present & (1u<<i)) { owner->blocker=ids[i]; return QcomSmemExists; }
++    }
++    for (unsigned i=0;i<3;++i) {
++        if (!(owner->present & (1u<<i))) {
++            needed+=ENTRY+align_up(adsp_sizes[i],8);
++            continue;
++        }
++        uint32_t at=0,length=0;
++        if (owner->sizes[i]!=adsp_sizes[i] ||
++            find_mss_uncached(s,&p,free,ids[i],&at,&length) ||
++            at!=offsets[i] || length!=adsp_sizes[i] || !adsp_idle_ap_item(s,i,at)) {
++            owner->blocker=ids[i]; return QcomSmemExists;
++        }
++    }
+     if ((free&7) || free<PART_HEADER || free>cached || cached>p.size)
+         return QcomSmemCorrupt;
+     if (needed>cached-free) return QcomSmemNoSpace;
+-    QcomAdspColdOwner fresh={p.offset,{0,0,0}};
++    QcomAdspColdOwner fresh=*owner;
++    fresh.part=p.offset;
+     uint32_t next=free;
+     for (unsigned i=0;i<3;++i) {
++        if (fresh.present & (1u<<i)) { fresh.items[i]=offsets[i]; continue; }
+         const uint32_t padded=align_up(adsp_sizes[i],8), entry=p.offset+next, data=entry+ENTRY;
+         qcom_smem_write32(s,entry,CANARY|(uint32_t)adsp_ids[i]<<16);
+         qcom_smem_write32(s,entry+4,padded);
+@@ -53,18 +92,20 @@
+         fresh.items[i]=data;
+         next+=ENTRY+padded;
+     }
+-    const uint32_t out=fresh.items[0];
+-    qcom_smem_write32(s,out,QCOM_SMP2P_MAGIC);
+-    qcom_smem_write32(s,out+8,2u<<16);
+-    qcom_smem_write32(s,out+12,1u<<16|QCOM_SMP2P_MAX_ENTRIES);
+-    const char name[16]="master-kernel";
+-    for (unsigned i=0;i<16;i+=4) {
+-        uint32_t word=0;
+-        for (unsigned j=0;j<4;++j) word|=(uint32_t)(uint8_t)name[i+j]<<(8*j);
+-        qcom_smem_write32(s,out+20+i,word);
++    if (!(fresh.present & 1)) {
++        const uint32_t out=fresh.items[0];
++        qcom_smem_write32(s,out,QCOM_SMP2P_MAGIC);
++        qcom_smem_write32(s,out+8,2u<<16);
++        qcom_smem_write32(s,out+12,1u<<16|QCOM_SMP2P_MAX_ENTRIES);
++        const char name[16]="master-kernel";
++        for (unsigned i=0;i<16;i+=4) {
++            uint32_t word=0;
++            for (unsigned j=0;j<4;++j) word|=(uint32_t)(uint8_t)name[i+j]<<(8*j);
++            qcom_smem_write32(s,out+20+i,word);
++        }
++        qcom_smem_write32(s,out+4,QCOM_SMP2P_VERSION);
+     }
+-    qcom_smem_write32(s,out+4,QCOM_SMP2P_VERSION);
+-    qcom_smem_write32(s,p.offset+12,next);
++    if (next!=free) qcom_smem_write32(s,p.offset+12,next);
+     *owner=fresh;
+     return 0;
+ }
+--- a/drivers/PongPower/ThorBatterySource.cpp
++++ b/drivers/PongPower/ThorBatterySource.cpp
+@@ -306,6 +306,9 @@
+     OSSafeReleaseNULL(lockMap);
+     if (rc) OSSafeReleaseNULL(coldMap);
+     __atomic_store_n(&prepared,rc ? 3u : 2u,__ATOMIC_RELEASE);
++    IOLog("THOR ADSP EDGE V227: present=%#x blocker=%u sizes=%u/%u/%u/%u/%u\n",
++          coldOwner.present,coldOwner.blocker,coldOwner.sizes[0],coldOwner.sizes[1],
++          coldOwner.sizes[2],coldOwner.sizes[3],coldOwner.sizes[4]);
+     IOLog("THOR BATTERY V226: prepared-cold-edge=%d\n",rc);
+     return rc;
+ }

@@ -1,0 +1,75 @@
+--- a/submit/NativeAdrenoSubmit.cpp
++++ b/submit/NativeAdrenoSubmit.cpp
+@@ -57,6 +57,7 @@
+     if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
+     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
+     vm_=vm;ring_=ring;attached_=true;stats_={};current_context_=UINT32_MAX;
++    retire_sweep_reads_=retire_sweep_slots_=0;
+     for(auto &timing:client_timing_)timing={};
+     return kIOReturnSuccess;
+ }
+@@ -430,6 +431,9 @@
+             (unsigned long long)native_adreno_cache_batches[0],(unsigned long long)native_adreno_cache_batches[1],
+             (unsigned long long)native_adreno_cache_batches[2]);
+         IOLog("[gpu acquire] handoffs=%u duplicate-retirements-skipped=%u\n",native_adreno_acquire_batches[0],native_adreno_acquire_batches[1]);
++        IOLog("PONG GPU SWEEP V167: fence_reads=%llu active_slots=%llu\n",
++            static_cast<unsigned long long>(retire_sweep_reads_),
++            static_cast<unsigned long long>(retire_sweep_slots_));
+         IOLog("[gpu host batches] calls=%llu ranges=%llu entries=%llu total_us=%llu\n",
+             (unsigned long long)native_adreno_host_batch_stats[0],(unsigned long long)native_adreno_host_batch_stats[1],
+             (unsigned long long)native_adreno_host_batch_stats[2],(unsigned long long)native_adreno_host_batch_stats[3]);
+@@ -514,14 +518,26 @@
+ IOReturn NativeAdrenoSubmit::retireCompleted()
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
++    uint32_t oldest=0;
++    size_t active=0;
++    for(const auto &job:jobs_) {
++        if(!job.active || !job.fence)continue;
++        ++active;
++        if(!oldest || job.fence<oldest)oldest=job.fence;
++    }
++    if(!oldest)return kIOReturnSuccess;
++
++    // A single CP timestamp read covers every earlier fence on this ring.
++    // Keep that watermark fixed while releasing jobs and performing cache
++    // acquire. New completions need their own authoritative observation.
++    uint32_t completed=0;
++    const auto state=ring_->wait(oldest,nullptr,0,&completed);
++    ++retire_sweep_reads_;
++    retire_sweep_slots_+=active;
++    if(state==NativeAdrenoRingFencePoisoned)return poison();
++    if(state!=NativeAdrenoRingFenceComplete)return kIOReturnSuccess;
+     for(auto &job:jobs_) {
+-        if(!job.active)continue;
+-        // The acquire cache is keyed by the CP-completed value. Advance
+-        // the ring's validated completion on every successful sweep, even
+-        // when no client has issued a direct wait since the last acquire.
+-        const NativeAdrenoRingFence state=ring_->wait(job.fence,nullptr,0,nullptr);
+-        if(state==NativeAdrenoRingFencePoisoned)return poison();
+-        if(state!=NativeAdrenoRingFenceComplete)continue;
++        if(!job.active || !job.fence || job.fence>completed)continue;
+         const IOReturn status=release(job,"sweep");
+         if(status)return status;
+         ++stats_.completed;
+--- a/submit/NativeAdrenoSubmit.h
++++ b/submit/NativeAdrenoSubmit.h
+@@ -56,6 +56,7 @@
+     int32_t next_priority_=1,next_pid_=0,next_role_=0;
+     uint64_t slow_window_=0;unsigned slow_logged_=0;
+     uint64_t admission_yields_=0;
++    uint64_t retire_sweep_reads_=0,retire_sweep_slots_=0;
+     struct AcquiredWindow {uint64_t start=0,bytes=0;uint32_t completed=0;bool valid=false;};
+     AcquiredWindow acquired_[16]{};
+     struct PhaseTiming {
+@@ -114,8 +115,8 @@
+      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. */
+     bool rangeOutstanding(uint32_t first,uint32_t count) const;
+     IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
+-    /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or
+-     * job slots just because nobody called wait(). */
++    /* Retires jobs up to one observed CP timestamp without sleeping. Jobs
++     * completing during the sweep remain pinned until the next observation. */
+     IOReturn retireCompleted();
+     /* Waits for every outstanding job in submission order and retires its references. */
+     IOReturn waitAll(const NativeAdrenoRingClock *,uint32_t timeout_us);

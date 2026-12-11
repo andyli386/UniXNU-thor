@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -4011,6 +4011,12 @@
+ 		return;
+ 	}
+ 
++	// All linear color reports have been emitted. The presenter no longer needs
++	// to sample this surface. Unsupported formats keep their separate budget.
++	if (initial >= 8 && notable >= 12) {
++		return;
++	}
++
+ 	const uint8_t *pixels = surface->pixels();
+ 	const size_t stride = surface->info.bytesPerRow;
+ 	unsigned purple = 0, white = 0, translucent = 0, freshPattern = 0;

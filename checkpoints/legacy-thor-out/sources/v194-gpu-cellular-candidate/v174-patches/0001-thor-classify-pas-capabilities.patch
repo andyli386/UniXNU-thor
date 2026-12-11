@@ -1,0 +1,115 @@
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -124,6 +124,12 @@
+     }
+     IOLog("THOR MODEM V159: observation-only state=%s item=435 status=%d\n", state, status);
+ }
++
++/* Published only after CP authorization and a real nonsecure fence. The
++ * accessor reads the backend status pointer without touching GPU MMIO. */
++class NativeAdrenoStatus;
++extern "C" const NativeAdrenoStatus *pong_adreno_native_status(void)
++    __attribute__((weak_import));
+ 
+ namespace {
+ struct ThorPas4ScmResult {
+@@ -159,9 +165,22 @@
+     return result.status == 0 && result.value != 0;
+ }
+ 
++bool thorPasQueryPending(ThorPas4ScmResult result)
++{
++    return result.status == QCOM_SCM_INTERRUPTED ||
++        result.status == QCOM_SCM_WAITQ_SLEEP || result.status == QCOM_SCM_WAITQ_WAKE;
++}
++
+ const char *thorPasQueryState(ThorPas4ScmResult result, const char *yes, const char *no)
+ {
+-    return result.status ? "transport-error" : result.value ? yes : no;
++    switch (result.status) {
++    case QCOM_SCM_INTERRUPTED: return "resume-budget-exhausted";
++    case QCOM_SCM_WAITQ_SLEEP:
++    case QCOM_SCM_WAITQ_WAKE: return "waitq-owner-missing";
++    case QCOM_SCM_V2_EBUSY: return "busy";
++    case 0: return result.value ? yes : no;
++    default: return "transport-error";
++    }
+ }
+ 
+ void thorPas4Probe()
+@@ -187,20 +206,21 @@
+         last = modem = thorPas4ScmQuery(supportFn, 4);
+         /* Thor has already used PAS13 for Adreno ZAP by this preflight. Its
+          * support bit is a control for the PAS_IS_SUPPORTED result on PAS4. */
+-        if (last.status != QCOM_SCM_INTERRUPTED) {
++        if (!thorPasQueryPending(last)) {
+             last = zap = thorPas4ScmQuery(supportFn, 13);
+             zapChecked = true;
+         }
+     }
+     const uint32_t commands[] = {
+-        QCOM_SCM_PAS_INIT_IMAGE, QCOM_SCM_PAS_MEM_SETUP, QCOM_SCM_PAS_AUTH_AND_RESET
++        QCOM_SCM_PAS_INIT_IMAGE, QCOM_SCM_PAS_MEM_SETUP,
++        QCOM_SCM_PAS_AUTH_AND_RESET, QCOM_SCM_PAS_SHUTDOWN
+     };
+     ThorPas4ScmResult commandResults[sizeof(commands) / sizeof(commands[0])]{};
+     unsigned checked = 0;
+-    /* Query command registration only. If the call exhausted its resume
+-     * budget, leave the unfinished session without sending another SMC. */
++    /* Probe registration only. An interrupted or WAITQ result leaves a
++     * secure session pending. This driver has no waitqueue IRQ owner. */
+     for (uint32_t cmd : commands) {
+-        if (last.status == QCOM_SCM_INTERRUPTED) {
++        if (thorPasQueryPending(last)) {
+             break;
+         }
+         last = commandResults[checked++] = availableCall(pil(cmd));
+@@ -213,12 +233,12 @@
+     if (checkSupport) {
+         IOLog("THOR PAS4 V163: phase=support x0=%lld x1=%llu state=%s\n",
+             static_cast<long long>(modem.status), static_cast<unsigned long long>(modem.value),
+-            thorPasQueryState(modem, "supported", "unsupported"));
++            thorPasQueryState(modem, "bit-set", "bit-clear"));
+     }
+     if (zapChecked) {
+         IOLog("THOR PAS V164: phase=support-control pas=13 x0=%lld x1=%llu state=%s\n",
+             static_cast<long long>(zap.status), static_cast<unsigned long long>(zap.value),
+-            thorPasQueryState(zap, "supported", "unsupported"));
++            thorPasQueryState(zap, "bit-set", "bit-clear"));
+     }
+     for (unsigned i = 0; i < checked; ++i) {
+         const auto result = commandResults[i];
+@@ -226,6 +246,22 @@
+             commands[i], static_cast<long long>(result.status), static_cast<unsigned long long>(result.value),
+             thorPasQueryState(result, "available", "unavailable"));
+     }
++
++    /* PAS13 authentication is a control for the support query, not for
++     * admission of PAS4. Xiaomi's cape driver starts from its compatible
++     * descriptor and the resource sequence, then actual PAS return codes. */
++    const bool zapAuthenticated = pong_adreno_native_status && pong_adreno_native_status();
++    const char *zapControl = !zapChecked ? "unqueried" :
++        zapAuthenticated ? thorPasQueryState(zap, "authenticated-bit-set", "authenticated-bit-clear") :
++        thorPasQueryState(zap, "bit-set-auth-unobserved", "bit-clear-auth-unobserved");
++    bool allMethods = checked == sizeof(commands) / sizeof(commands[0]);
++    for (unsigned i = 0; i < checked; ++i) {
++        allMethods = allMethods && thorPasQueryTrue(commandResults[i]);
++    }
++    IOLog("THOR PAS V174: pas=4 support-indicator=%s pas13-control=%s "
++        "methods=%s auth=not-attempted\n",
++        checkSupport ? thorPasQueryState(modem, "bit-set", "bit-clear") : "unqueried",
++        zapControl, allMethods ? "registered" : "incomplete");
+ }
+ }
+ 
+--- a/drivers/PongPower/QcomScm.h
++++ b/drivers/PongPower/QcomScm.h
+@@ -19,6 +19,8 @@
+ #define QCOM_SCM_RO 1u
+ #define QCOM_SCM_RW 2u
+ #define QCOM_SCM_INTERRUPTED 1    /* x0 of a call the secure world wants resumed (x6 carries its session) */
++#define QCOM_SCM_WAITQ_SLEEP 2    /* requires the vendor SCM waitqueue IRQ owner */
++#define QCOM_SCM_WAITQ_WAKE 3
+ #define QCOM_SCM_V2_EBUSY (-12)   /* busy: retry after a pause */
+ 
+ static inline uint32_t qcom_scm_fn(uint32_t svc, uint32_t cmd)

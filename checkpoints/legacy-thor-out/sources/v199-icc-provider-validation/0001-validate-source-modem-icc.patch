@@ -1,0 +1,51 @@
+--- a/prepare-cellular-adt-v156.py
++++ b/prepare-cellular-adt-v156.py
+@@ -57,6 +57,48 @@
+     if get(modem, "status", "s") not in ("ok", "okay"):
+         raise ValueError("Thor modem PAS is disabled in the source FDT")
+     modem_base, modem_size = require(modem, "reg", (0x04080000, 0x10000))
++    # Resolve phandles in this tree. Board dumps and live firmware may renumber them.
++    mc = "/soc/interconnect@1"
++    crypto = "/soc/interconnect@1700000"
++    rsc = "/soc/rsc@17a00000"
++    voter = rsc + "/bcm_voter"
++    require(rsc, "compatible", "qcom,rpmh-rsc")
++    require(rsc, "qcom,drv-id", (2,))
++    require(rsc, "qcom,tcs-offset", (0xd00,))
++    require(voter, "compatible", "qcom,bcm-voter")
++    for node in (rsc, voter, mc, crypto):
++        status = subprocess.check_output(
++            ["fdtget", "-t", "s", "-d", "okay", str(tree), node, "status"], text=True
++        ).strip()
++        if status not in ("ok", "okay"):
++            raise ValueError(f"{node}: interconnect provider or voter is disabled")
++    hlos, = cells(voter, "phandle")
++    mc_handle, = cells(mc, "phandle")
++    crypto_handle, = cells(crypto, "phandle")
++    handles = {hlos, mc_handle, crypto_handle}
++    if len(handles) != 3 or handles.intersection((0, 0xffffffff)):
++        raise ValueError("Invalid Thor modem interconnect or HLOS voter phandle")
++
++    for provider, compatible in ((mc, "qcom,waipio-mc_virt"),
++                                 (crypto, "qcom,waipio-aggre2_noc")):
++        require(provider, "compatible", compatible)
++        require(provider, "#interconnect-cells", (1,))
++        names = get(provider, "qcom,bcm-voter-names", "s").split()
++        voters = cells(provider, "qcom,bcm-voters")
++        if (len(names) != len(voters) or names.count("hlos") != 1 or
++                voters[names.index("hlos")] != hlos):
++            raise ValueError(f"{provider}: HLOS voter does not resolve to the APSS RSC")
++
++    names = get(modem, "interconnect-names", "s").split()
++    endpoints = cells(modem, "interconnects")
++    if sorted(names) != ["crypto_ddr", "rproc_ddr"] or len(endpoints) != 4 * len(names):
++        raise ValueError("Unexpected Thor modem interconnect names or specifier length")
++    expected = {"rproc_ddr": (mc_handle, 3, mc_handle, 512),
++                "crypto_ddr": (crypto_handle, 43, mc_handle, 512)}
++    for i, name in enumerate(names):
++        if endpoints[4 * i:4 * i + 4] != expected[name]:
++            raise ValueError(f"{modem}: {name} has unexpected interconnect endpoints")
++
+     mpss_id, = cells(f"{reserved}/{ranges[3][0]}", "phandle")
+     cma_id, = cells(f"{reserved}/linux,cma", "phandle")
+     require(modem, "memory-region", (mpss_id, cma_id))

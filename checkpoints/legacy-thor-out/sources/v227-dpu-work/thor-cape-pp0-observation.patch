@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1723,7 +1723,11 @@
+ 		phase.revision = thorDpuRead(map.mdss);
+ 		phase.mux = thorDpuRead(intf + IntfMux);
+ 		phase.doneBank = phase.doneMask = phase.doneLevel = phase.doneEnable = 0;
+-		if ((phase.revision & 0xffff0000u) != 0x80010000u) return;
++		// Thor's Cape revision has PP0 on INTF1 and its secondary disconnected.
++		// Keep other Cape revisions and routes outside the read-only observation.
++		const bool capePp0 = phase.revision == 0x80050000u &&
++		    intf == map.mdss + kThorIntfOffset[0] && phase.mux == 0x000f0000u;
++		if (!capePp0 && (phase.revision & 0xffff0000u) != 0x80010000u) return;
+ 
+ 		// Cape's vendor INTF_MUX selects a primary PP in bits 3:0
+ 		// and uses 0x10000 for split-link PP0/PP1. The two PP_DONE

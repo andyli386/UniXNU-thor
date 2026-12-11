@@ -1,0 +1,110 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -45,6 +45,9 @@
+ static NmbDevice *gDevice;
+ static id gDeviceObject;
+ static bool (*gFrameTransport)(uint32_t,const void *,uint32_t);
++static bool (*gSwitcherTraceArmed)();
++static std::atomic<uint64_t> gSwitcherTraceUntil{0};
++static uint64_t nowUs();
+ static std::atomic<uint64_t> gFrameNumber{0},gFrameLost{0};
+ static bool frameTraceOn(){static const bool on=getenv("SHENG_GPU_TRACE")!=nullptr;return on;}
+ static bool producerTimingOn() {
+@@ -62,7 +65,23 @@
+   if(!gFrameTransport(NativeGpuTraceMethod,&dropped,sizeof(dropped)))gFrameLost+=lost;
+  }
+ }
+-static void frameRuntime(uint32_t event,uint64_t id,uint64_t a,uint64_t b){frameEvent(event,id,a,b);}
++static bool switcherEvent(uint32_t event,const uint64_t (&fields)[12]) {
++ if(!gFrameTransport)return false;
++ NativeGpuTraceRecord record{};
++ record.event=event;
++ static_assert(sizeof(fields)==sizeof(record.value),"switcher event fields");
++ memcpy(record.value,fields,sizeof(fields));
++ return gFrameTransport(NativeGpuTraceMethod,&record,sizeof(record));
++}
++static void frameRuntime(uint32_t event,uint64_t id,uint64_t a,uint64_t b) {
++ // The normal diagnostic hook has other callers. Only the command/batch link
++ // accompanies a compositor capture, while the kernel independently gates it.
++ if(event==45 && gSwitcherTraceArmed && nowUs()<gSwitcherTraceUntil.load(std::memory_order_relaxed)) {
++  (void)switcherEvent(event,{id,a,b});
++  return;
++ }
++ frameEvent(event,id,a,b);
++}
+ static void frameText(uint32_t event,const char *text) {
+  if(!frameTraceOn() || !gFrameTransport || !text)return;
+  NativeGpuTraceRecord rec{};rec.event=event;strlcpy((char *)rec.value,text,sizeof(rec.value));
+@@ -1874,6 +1893,8 @@
+  dispatch_queue_t queue=_queue.completionQueue;
+  if(queue)dispatch_async(queue,run);else run();
+  // Transport only after all ownership calls and normal handler dispatch.
++ uint64_t stageUs[9]={};
++ bool stageQueried=false,hasStages=false;
+  for(size_t i=0;i<releaseSamples.count;++i) {
+   const auto &entry=releaseSamples.samples[i];
+   if(!entry.tick)continue;
+@@ -1884,7 +1905,26 @@
+                            static_cast<uint64_t>(failed || entry.status),entry.tick};
+   static_assert(sizeof(fields)==sizeof(record.value),"producer event fields");
+   memcpy(record.value,fields,sizeof(fields));
+-  (void)gFrameTransport(NativeGpuTraceMethod,&record,sizeof(record));
++  if(!gFrameTransport(NativeGpuTraceMethod,&record,sizeof(record)) || failed || entry.status)continue;
++  if(!stageQueried) {
++   stageQueried=true;
++   uint64_t stages[12]={};
++   hasStages=nmb_command_buffer_stage_summary(_handle,stages);
++   if(hasStages) {
++    const unsigned ends[]={1,2,3,4,5,6,8,9};
++    const unsigned begins[]={0,1,2,3,4,5,7,8};
++    for(size_t i=0;i<8;++i) {
++     const uint64_t begin=stages[begins[i]],end=stages[ends[i]];
++     stageUs[i]=begin && end>=begin?(end-begin)/1000:UINT64_MAX;
++    }
++    stageUs[8]=stages[11];
++   }
++  }
++  if(hasStages) {
++   const uint64_t stageFields[12]={entry.sid,traceNumber,entry.tick,stageUs[0],stageUs[1],
++       stageUs[2],stageUs[3],stageUs[4],stageUs[5],stageUs[6],stageUs[7],stageUs[8]};
++   (void)switcherEvent(65,stageFields);
++  }
+  }
+ }
+ - (void)commit {
+@@ -1918,7 +1958,19 @@
+   void *context=(__bridge_retained void *)self;
+   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context)) {
+-   if(writerBeginUs && !displayHandoffs.empty())submitUs=nowUs();
++   if(writerBeginUs && !displayHandoffs.empty()) {
++    if(gSwitcherTraceArmed && gSwitcherTraceArmed()) {
++     // The E30 link precedes the Rust commit. The short process-local hint
++     // limits E45 sends on async producer threads between accepted queries.
++     gSwitcherTraceUntil.store(nowUs()+250000,std::memory_order_relaxed);
++     if(!frameTraceOn()) {
++      const uint64_t runtime=nmb_command_buffer_diagnostic_id(_handle);
++      if(runtime)(void)switcherEvent(30,{traceNumber,runtime,1,
++         static_cast<uint32_t>(self.status),encodedWork.passes,self.commitIndex,(uintptr_t)_handle});
++     }
++    }
++    submitUs=nowUs();
++   }
+    if(nmb_command_buffer_commit(_handle))return;
+   }
+   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
+@@ -2654,9 +2706,12 @@
+  gDevice=nmb_device_open(loader,cache);
+  if(loader && (frameTraceOn() || (getprogname() && !strcmp(getprogname(),"backboardd")))) {
+   void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD);
+-  if(library)gFrameTransport=(bool (*)(uint32_t,const void *,uint32_t))dlsym(library,"tu_darwin_frame_diagnostic");
++  if(library) {
++   gFrameTransport=(bool (*)(uint32_t,const void *,uint32_t))dlsym(library,"tu_darwin_frame_diagnostic");
++   if(producerTimingOn())gSwitcherTraceArmed=(bool (*)())dlsym(library,"tu_darwin_switcher_trace_armed");
++  }
++  if(frameTraceOn() || gSwitcherTraceArmed)nmb_gpu_diagnostic_hook(frameRuntime);
+   if(frameTraceOn()) {
+-   nmb_gpu_diagnostic_hook(frameRuntime);
+    frameText(46,getprogname());frameEvent(48,singleSample(),getenv("SHENG_GPU_PIXELS")!=nullptr);
+    if(library)if(auto build=(const char *(*)())dlsym(library,"tu_darwin_frame_build_id"))frameText(58,build());
+    frameText(59,getenv("TU_DEBUG")?getenv("TU_DEBUG"):"default");

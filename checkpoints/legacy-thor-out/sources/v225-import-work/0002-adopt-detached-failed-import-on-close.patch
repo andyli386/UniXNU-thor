@@ -1,0 +1,36 @@
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoUserClient.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoUserClient.cpp
+@@ -184,7 +184,9 @@
+     IOReturn status=kIOReturnSuccess;
+     for(size_t i=0;i<entry_count_;++i) {
+         Entry *entry=entryAt(i);
+-        if(!entry || !entry->closeDescriptor)continue;
++        // A partial releaseAll may not have reached an ordinary failed import.
++        // Its handle still owns the retry until close stages that slot.
++        if(!entry || entry->used || !entry->closeDescriptor)continue;
+         ++attempted;
+         const IOReturn result=entry->closeDescriptor->complete();
+         if(result) {
+@@ -398,7 +400,11 @@
+     if(!open_)return kIOReturnNotReady;
+     Entry *entry=find(request->handle);
+     if(!entry)return kIOReturnBadArgument;
+-    if(entry->unreleasable) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
++    // A failed ordinary VM completion left this import detached from the GPU.
++    // Close can take that existing reference for its out-of-gate retry.
++    const bool stagedImport=close_descriptor==&entry->closeDescriptor &&
++        entry->closeDescriptor && entry->imported && entry->unreleasable && !entry->mapped_state;
++    if(entry->unreleasable && !stagedImport) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+     if(entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+     native_adreno_trace_stage=2;
+     if(entry->mapped_state) {
+@@ -411,7 +417,8 @@
+         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
+     }
+     IOReturn release;
+-    if(close_descriptor)release=entry->memory.releaseCloseDescriptorInto(close_descriptor);
++    if(stagedImport)release=kIOReturnSuccess;
++    else if(close_descriptor)release=entry->memory.releaseCloseDescriptorInto(close_descriptor);
+     else if(freed_import_ && entry->imported && entry->memory.bytes()>=16u*1024u*1024u) {
+         // Hardware and its mappings are retired. Reserve the live handle and
+         // slot while the caller completes this import outside the GPU gate.

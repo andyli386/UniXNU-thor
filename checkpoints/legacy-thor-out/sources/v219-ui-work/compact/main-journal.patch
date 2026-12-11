@@ -1,0 +1,198 @@
+--- a/prepare/collector/swipe_runtime.h
++++ b/prepare/collector/swipe_runtime.h
+@@ -18,8 +18,8 @@
+     uint64_t last_rejected;
+ };
+ 
+-static bool swipe_record(struct swipe_channel *c,const char *stage,uint64_t event,unsigned reason,
+-                         uint64_t contact,uint64_t swap,uint64_t sample,const struct swipe_monitor *watch)
++static bool swipe_record_with_main(struct swipe_channel *c,const char *stage,uint64_t event,unsigned reason,
++                         uint64_t contact,uint64_t swap,uint64_t sample,const struct swipe_monitor *watch,const struct thor_main_receipt *receipt)
+ {
+     char line[thor_line_max+1];
+     int n=snprintf(line,sizeof(line),
+@@ -37,9 +37,31 @@
+         if (m<=0 || (size_t)m>=sizeof(line)-(size_t)n+1) return false;
+         n+=m-1;
+     }
++    if (receipt) {
++        char suffix[240];
++        size_t room=sizeof(line)-(size_t)n+1;
++        size_t bytes=thor_main_suffix(suffix,room<sizeof(suffix)?room:sizeof(suffix),receipt,event,sample);
++        if (bytes) { memcpy(line+n-1,suffix,bytes+1); n+=(int)bytes-1; }
++    }
+     if (c->fd<0) c->fd=thor_stall_open(c->role,c->boot);
+     return c->fd>=0 && thor_stall_write(c->fd,line,(size_t)n);
+ }
++static bool swipe_record(struct swipe_channel *c,const char *stage,uint64_t event,unsigned reason,
++                         uint64_t contact,uint64_t swap,uint64_t sample,const struct swipe_monitor *watch) {
++    return swipe_record_with_main(c,stage,event,reason,contact,swap,sample,watch,NULL);
++}
++static mach_port_t swipe_registered_main(void);
++static void swipe_capture(struct swipe_channel *c,uint64_t event,unsigned reason,unsigned pid,uint64_t now) {
++    struct thor_main_receipt receipt={0};
++    struct thor_main_receipt *active=NULL;
++    if (!strcmp(c->role,"SpringBoard")) {
++        receipt.port=swipe_registered_main();
++        if (receipt.port) active=&receipt;
++    }
++    bool saved=thor_snapshot_target(c->role,c->boot,event,reason,pid,now,active);
++    swipe_record_with_main(c,saved?"stack-complete":"stack-failed",event,reason,0,0,
++                           capture_event_us(),NULL,saved?active:NULL);
++}
+ static bool swipe_image_line(void *context,const char *line) {
+     struct swipe_channel *c=context;
+     if(c->fd<0) c->fd=thor_stall_open(c->role,c->boot);
+@@ -121,15 +143,16 @@
+     if (!reason) return;
+     uint64_t event=f->state>>focus_pid_bits;
+     unsigned pid=(unsigned)(f->state&focus_pid_mask);
+-    bool saved=thor_snapshot_target(c->role,c->boot,event,reason,pid,now);
+-    swipe_record(c,saved?"stack-complete":"stack-failed",event,reason,0,0,capture_event_us(),NULL);
++    swipe_capture(c,event,reason,pid,now);
+ }
+ static void swipe_save(struct swipe_channel *c,const char *stage,uint64_t event,unsigned reason,uint64_t sample) {
+     swipe_record(c,stage,event,reason,0,0,sample,NULL);
+-    bool saved=thor_swipe_snapshot(c->role,c->boot,event,reason);
+-    swipe_record(c,saved?"stack-complete":"stack-failed",event,reason,0,0,capture_event_us(),NULL);
++    swipe_capture(c,event,reason,0,0);
+ }
+ #include "edge_witness.h"
++static mach_port_t swipe_registered_main(void) {
++    return atomic_load_explicit(&edge_main_port,memory_order_acquire);
++}
+ #include "local_health.h"
+ #include "target_runtime.h"
+ static void swipe_publish(enum swipe_reason reason,const struct swipe_monitor *s,uint64_t observed,void *arg)
+@@ -236,9 +259,7 @@
+             app && app!=last_app) {
+             last_app=app;
+             if (capture_fresh(capture_event_us(),app,12000000)) {
+-                bool saved=thor_swipe_snapshot(c.role,c.boot,app,SWIPE_APP_TRANSITION);
+-                swipe_record(&c,saved?"stack-complete":"stack-failed",app,SWIPE_APP_TRANSITION,
+-                             0,0,capture_event_us(),NULL);
++                swipe_capture(&c,app,SWIPE_APP_TRANSITION,0,0);
+             }
+         }
+         for (unsigned i=0;i<2;++i) target_consume(&c,&targets[i],i);
+--- a/prepare/collector/swipe_stack.h
++++ b/prepare/collector/swipe_stack.h
+@@ -53,7 +53,39 @@
+     return vm_read_overwrite(mach_task_self(), address, bytes,
+                              (vm_address_t)dst, &got) == KERN_SUCCESS && got == bytes;
+ }
+-static bool thor_stack_sample(int fd) {
++/* Captured in the existing thread walk, bounded by the actual thread_get_state
++ * call. The retained main-queue send right identifies the matching Mach port. */
++struct thor_main_receipt {
++    mach_port_t port;
++    char uuid[37];
++    uint64_t slide, tid, before, after, pc, lr, frames[3];
++    unsigned depth;
++};
++static size_t thor_main_suffix(char *out, size_t room,
++                               const struct thor_main_receipt *receipt,
++                               uint64_t event, uint64_t completed) {
++    if (!receipt || !receipt->port || !receipt->tid || !receipt->uuid[0] ||
++        !receipt->pc || !receipt->before || receipt->before < event ||
++        receipt->after < receipt->before || completed < receipt->after ||
++        receipt->depth > 3) return 0;
++    int n = snprintf(out,room," main_v1=%llu/%llu/%llu/%s/%llx/%llx/%llx",
++        (unsigned long long)receipt->tid,(unsigned long long)receipt->before,
++        (unsigned long long)receipt->after,receipt->uuid,(unsigned long long)receipt->slide,
++        (unsigned long long)receipt->pc,(unsigned long long)receipt->lr);
++    if (n <= 0 || (size_t)n+2 > room) return 0;
++    size_t used = (size_t)n;
++    for (unsigned i=0; i<receipt->depth; ++i) {
++        char word[18];
++        int len=snprintf(word,sizeof(word),"/%llx",(unsigned long long)receipt->frames[i]);
++        if (len<=0 || (size_t)len>=sizeof(word) || used+(size_t)len+2>room) break;
++        memcpy(out+used,word,(size_t)len);
++        used+=(size_t)len;
++    }
++    out[used++]='\n';
++    out[used]=0;
++    return used;
++}
++static bool thor_stack_sample(int fd, struct thor_main_receipt *receipt) {
+     /* Read dyld metadata through the task rather than acquiring dyld's lock. */
+     task_dyld_info_data_t di = {0};
+     mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
+@@ -63,6 +95,10 @@
+         thor_stack_read((vm_address_t)di.all_image_info_addr, &dyld, sizeof(dyld))) {
+         char uuid[37];
+         uuid_unparse_upper(dyld.sharedCacheUUID, uuid);
++        if (receipt && receipt->port && !uuid_is_null(dyld.sharedCacheUUID)) {
++            memcpy(receipt->uuid,uuid,sizeof(uuid));
++            receipt->slide=dyld.sharedCacheSlide;
++        }
+         if (!thor_stack_line(fd, "CACHE uuid=%s slide=%llx base=%llx\n", uuid,
+             (unsigned long long)dyld.sharedCacheSlide, (unsigned long long)dyld.sharedCacheBaseAddress)) return false;
+     }
+@@ -82,13 +118,20 @@
+             thread_identifier_info_data_t id = {0};
+             thread_basic_info_data_t info = {0};
+             count = THREAD_IDENTIFIER_INFO_COUNT;
+-            (void)thread_info(threads[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &count);
++            kern_return_t id_kr=thread_info(threads[i],THREAD_IDENTIFIER_INFO,(thread_info_t)&id,&count);
++            const bool valid_id=id_kr==KERN_SUCCESS && count==THREAD_IDENTIFIER_INFO_COUNT && id.thread_id;
+             count = THREAD_BASIC_INFO_COUNT;
+             (void)thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&info, &count);
++            const bool is_main=receipt && threads[i]==receipt->port && valid_id && receipt->uuid[0];
+             count = ARM_THREAD_STATE64_COUNT;
++            if (is_main) receipt->before=capture_event_us();
+             kr = thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &count);
+             uint64_t pc = arm_thread_state64_get_pc(st), lr = arm_thread_state64_get_lr(st);
+             uint64_t sp = arm_thread_state64_get_sp(st), fp = arm_thread_state64_get_fp(st);
++            if (is_main && kr==KERN_SUCCESS && count==ARM_THREAD_STATE64_COUNT) {
++                receipt->after=capture_event_us();
++                receipt->tid=id.thread_id;receipt->pc=pc;receipt->lr=lr;
++            }
+             char chain[400] = {0};
+             size_t used = 0;
+             for (unsigned j = 0; kr == KERN_SUCCESS && j < 20 && fp && !(fp & 15) &&
+@@ -98,6 +141,8 @@
+                 int n = snprintf(chain + used, sizeof(chain)-used, " %llx", (unsigned long long)pair[1]);
+                 if (n <= 0 || (size_t)n >= sizeof(chain)-used) break;
+                 used += (size_t)n;
++                if (is_main && receipt->tid && receipt->depth<3)
++                    receipt->frames[receipt->depth++]=pair[1];
+                 if (pair[0] <= fp) break;
+                 fp = pair[0];
+             }
+@@ -115,7 +160,7 @@
+  * role's single background consumer drives this call. Every prefix is
+  * attributable even if reset occurs before END; all writes are off UI threads. */
+ static bool thor_snapshot_target(const char *role, const char *boot, uint64_t event, unsigned reason,
+-                                 unsigned target_pid, uint64_t sample_us) {
++                                 unsigned target_pid, uint64_t sample_us, struct thor_main_receipt *receipt) {
+     uuid_t parsed;
+     const char *running = getprogname();
+     if (!role || !running || strcmp(running, role) ||
+@@ -150,7 +195,7 @@
+             reason>=10?"EXEC":"FOCUS",target_pid,(unsigned long long)sample_us);
+         if (ok) {
+             (void)thor_loaded_snapshot(thor_stack_image_line,&fd);
+-            ok = thor_stack_sample(fd);
++            ok = thor_stack_sample(fd,receipt);
+         }
+         if (ok) ok = thor_stack_line(fd, "END role=%s boot=%s pid=%d event=%llu reason=%u\n",
+                                      role, boot, getpid(), (unsigned long long)event, reason) && thor_stack_flush(fd);
+@@ -158,7 +203,4 @@
+     close(fd); close(dir);
+     return ok;
+ }
+-static bool thor_swipe_snapshot(const char *role,const char *boot,uint64_t event,unsigned reason) {
+-    return thor_snapshot_target(role,boot,event,reason,0,0);
+-}
+ #endif
+--- a/prepare/collector/target_runtime.h
++++ b/prepare/collector/target_runtime.h
+@@ -39,6 +39,5 @@
+     if (!reason) return;
+     uint64_t event=word>>target_shift;
+     unsigned pid=(unsigned)(word&target_pid_mask);
+-    bool saved=thor_snapshot_target(c->role,c->boot,event,reason,pid,now);
+-    swipe_record(c,saved?"stack-complete":"stack-failed",event,reason,0,0,capture_event_us(),NULL);
++    swipe_capture(c,event,reason,pid,now);
+ }

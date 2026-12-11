@@ -1,0 +1,291 @@
+--- a/drivers/PongPower/QcomSmem.c
++++ b/drivers/PongPower/QcomSmem.c
+@@ -465,3 +465,5 @@
+     return rd(s, p.offset + 12) == uncached && rd(s, p.offset + 16) == cached ?
+            QcomSmemOk : QcomSmemUnstable;
+ }
++
++#include "ThorAdspCold.inc"
+--- a/drivers/PongPower/QcomSmem.h
++++ b/drivers/PongPower/QcomSmem.h
+@@ -43,6 +43,10 @@
+ /* Offset of the item's data from the SMEM base and its size; QcomSmemMissing when the item is not there. */
+ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t *offset, uint32_t *size);
+ int qcom_smem_find_stable(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t id, uint32_t *offset, uint32_t *bytes);
++typedef struct { uint32_t part, items[3]; } QcomAdspColdOwner;
++/* Caller holds the hardware SMEM lock for prepare; edge_state only samples. */
++int qcom_smem_adsp_prepare_cold(const QcomSmem *smem, QcomAdspColdOwner *owner);
++int qcom_smem_adsp_edge_state(const QcomSmem *smem, const QcomAdspColdOwner *owner);
+ /* Allocates an uncached item of size bytes (rounded up to 8). QcomSmemExists if it is there already (not an error for callers that
+  * only need it to exist). Hardware mutex held by the caller. */
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t size);
+--- a/drivers/PongPower/ThorBatterySource.cpp
++++ b/drivers/PongPower/ThorBatterySource.cpp
+@@ -47,6 +47,10 @@
+ 
+ namespace {
+ constexpr uint32_t smemBytes = 0x200000;
++uint32_t prepared, coldReleased;
++QcomAdspColdOwner coldOwner{};
++IOMemoryMap *coldMap;
++QcomSmem coldSmem{};
+ struct Edge {
+     QcomSmem smem{};
+     QcomGlink link{};
+@@ -81,7 +85,7 @@
+     const int idx = qcom_smp2p_find_in(&peer,"slave-kernel");
+     if (idx < 0) return false;
+     edge.peerBits = qcom_smp2p_in_value(&peer,idx);
+-    return (edge.peerBits & 3) == 2; // ready=1, fatal=0
++    return (edge.peerBits & 0x8b) == 2; // READY and no fatal/stop/shutdown ACK
+ }
+ void doorbell(void *) {
+     auto regs = reinterpret_cast<volatile uint32_t *>(edge.ipccMap->getVirtualAddress());
+@@ -132,19 +136,31 @@
+     edge.found = 0;
+     for (unsigned i=0; i<3; ++i)
+         if (item(p,uint16_t(478+i),pos[i],bytes[i])) edge.found |= 1u << i;
+-    if ((edge.found & 5) != 5 || bytes[0] < 16 || bytes[2]!=0x4000 ||
+-        !firstFrame(pos[0],pos[2],bytes[2])) return false;
+-    if (!(edge.found & 2)) {
+-        if (!ensureTx(p,pos[0],pos[2],pos[1])) return false;
+-        bytes[1] = 0x4000;
+-        edge.found |= 2;
+-    }
+-    if (bytes[1]!=0x4000 || !firstFrame(pos[0],pos[2],bytes[2])) return false;
++    uint32_t preparation=__atomic_load_n(&prepared,__ATOMIC_ACQUIRE);
++    if (preparation==1) return false;
++    const bool owned = preparation==2;
++    if (owned) {
++        if (!__atomic_load_n(&coldReleased,__ATOMIC_ACQUIRE) ||
++            (edge.found & 3)!=3 || pos[0]!=coldOwner.items[1] || pos[1]!=coldOwner.items[2] ||
++            qcom_smem_adsp_edge_state(&coldSmem,&coldOwner)!=1 || bytes[0]!=32 ||
++            bytes[1]!=0x4000 || ((edge.found&4) && bytes[2]!=0x4000)) return false;
++        volatile uint32_t *cur=reinterpret_cast<volatile uint32_t *>(edge.smem.base+pos[0]);
++        if (cur[0] || cur[1] || cur[2] || cur[3]>=0x4000 || (cur[3]&7)) return false;
++    } else {
++        if ((edge.found & 5) != 5 || bytes[0] < 16 || bytes[2]!=0x4000 ||
++            !firstFrame(pos[0],pos[2],bytes[2])) return false;
++        if (!(edge.found & 2)) {
++            if (!ensureTx(p,pos[0],pos[2],pos[1])) return false;
++            bytes[1] = 0x4000;
++            edge.found |= 2;
++        }
++        if (bytes[1]!=0x4000 || !firstFrame(pos[0],pos[2],bytes[2])) return false;
++    }
+     edge.ipccMap = map(0xed18000,0x1000);
+     if (!edge.ipccMap) return false;
+     auto desc = reinterpret_cast<volatile uint32_t *>(edge.smem.base + pos[0]);
+     QcomGlinkFifo tx{desc+1,desc,edge.smem.base+pos[1],bytes[1]};
+-    QcomGlinkFifo rx{desc+3,desc+2,edge.smem.base+pos[2],bytes[2]};
++    QcomGlinkFifo rx{desc+3,desc+2,(edge.found&4) ? edge.smem.base+pos[2] : nullptr,bytes[2]};
+     qcom_glink_init(&edge.link,tx,rx,doorbell,nullptr);
+     const QcomGlinkClient client{state,receive};
+     edge.channel = qcom_glink_channel(&edge.link,"PMIC_RTR_ADSP_APPS",1024,4,edge.intents,&client,nullptr,0);
+@@ -185,7 +201,7 @@
+     }
+     return true;
+ }
+-void worker(void *, wait_result_t) {
++void runSession() {
+     edge.smemMap = map(0x80900000,smemBytes);
+     if (!edge.smemMap) { IOLog("THOR BATTERY V226: no SMEM mapping\n"); return; }
+     edge.smem = {reinterpret_cast<volatile uint8_t *>(edge.smemMap->getVirtualAddress()),smemBytes};
+@@ -204,6 +220,13 @@
+     // No transaction ID in this PMIC protocol. After a timeout, close the
+     // session rather than allowing a late response to match a later request.
+     while (connected && !edge.down && inbound(p)) {
++        if (!edge.link.rx.data) {
++            uint32_t rx,bytes;
++            if (item(p,480,rx,bytes)) {
++                if (bytes!=0x4000) { reason="invalid-rx-size"; break; }
++                qcom_glink_set_rx(&edge.link,edge.smem.base+rx,bytes);
++            }
++        }
+         if (qcom_glink_poll(&edge.link)<0) { reason="invalid-frame"; break; }
+         if (edge.down) { reason="channel-closed"; break; }
+         if (edge.channel->up && edge.cycle.cursor == ThorGauge::FieldCount) {
+@@ -229,13 +252,60 @@
+     OSSafeReleaseNULL(edge.ipccMap);
+     OSSafeReleaseNULL(edge.smemMap);
+ }
++uint32_t generations, running;
++void startWorker();
++void worker(void *,wait_result_t) {
++    unsigned generation=__atomic_load_n(&generations,__ATOMIC_ACQUIRE);
++    runSession();
++    bzero(&edge,sizeof(edge));
++    __atomic_store_n(&running,0,__ATOMIC_RELEASE);
++    if (__atomic_load_n(&generations,__ATOMIC_ACQUIRE)!=generation) startWorker();
++}
++void startWorker() {
++    uint32_t expected=0;
++    if (!__atomic_compare_exchange_n(&running,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
++    thread_t thread=nullptr;
++    if (kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS) thread_deallocate(thread);
++    else { __atomic_store_n(&running,0,__ATOMIC_RELEASE); IOLog("THOR BATTERY V226: worker unavailable\n"); }
++}
++void requestWorker() {
++    __atomic_add_fetch(&generations,1,__ATOMIC_ACQ_REL);
++    startWorker();
++}
+ }
+ extern "C" void thor_battery_start() {
+     static uint32_t once;
+     if (__atomic_exchange_n(&once,1,__ATOMIC_ACQ_REL)) return;
+-    char board[16] = {};
+-    if (!PE_parse_boot_argn("arp0",board,sizeof(board)) || strcmp(board,"thor")) return;
+-    thread_t thread = nullptr;
+-    if (kernel_thread_start(worker,nullptr,&thread) == KERN_SUCCESS) thread_deallocate(thread);
+-    else IOLog("THOR BATTERY V226: worker unavailable\n");
+-}
++    char board[16]={};
++    if (PE_parse_boot_argn("arp0",board,sizeof(board)) && !strcmp(board,"thor")) requestWorker();
++}
++extern "C" int pong_thor_adsp_prepare_cold() {
++    uint32_t expected=0;
++    if (!__atomic_compare_exchange_n(&prepared,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return -1;
++    int rc=QcomSmemBadPartition;
++    coldMap=map(0x80900000,smemBytes);
++    IOMemoryMap *lockMap=map(0x1f43000,0x1000);
++    if (coldMap && lockMap) {
++        coldSmem={reinterpret_cast<volatile uint8_t *>(coldMap->getVirtualAddress()),smemBytes};
++        auto mutex=reinterpret_cast<volatile uint32_t *>(lockMap->getVirtualAddress());
++        if (pong_smem_lock(mutex)) {
++            rc=qcom_smem_adsp_prepare_cold(&coldSmem,&coldOwner);
++            if (!rc) rc=qcom_smem_adsp_edge_state(&coldSmem,&coldOwner);
++            pong_smem_unlock(mutex);
++        }
++    }
++    OSSafeReleaseNULL(lockMap);
++    if (rc) OSSafeReleaseNULL(coldMap);
++    __atomic_store_n(&prepared,rc ? 3u : 2u,__ATOMIC_RELEASE);
++    IOLog("THOR BATTERY V226: prepared-cold-edge=%d\n",rc);
++    return rc;
++}
++extern "C" int pong_thor_adsp_edge_state() {
++    if (__atomic_load_n(&prepared,__ATOMIC_ACQUIRE)!=2) return QcomSmemInvalidSignal;
++    return qcom_smem_adsp_edge_state(&coldSmem,&coldOwner);
++}
++extern "C" void pong_thor_adsp_ready_notify() {
++    if (pong_thor_adsp_edge_state()!=1) return;
++    __atomic_store_n(&coldReleased,1,__ATOMIC_RELEASE);
++    requestWorker();
++}
+--- /dev/null
++++ b/drivers/PongPower/ThorAdspCold.inc
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Called with Thor TCSR SMEM lock 3 held on cold preparation. A single
++// free-mark store publishes 429, 478 and 479 together. Never adopt old items.
++static int adsp_partition(const QcomSmem *s, QcomSmemPartition *p)
++{
++    int rc = qcom_smem_partition(s,0,2,p);
++    if (rc) return rc;
++    const uint32_t toc = s->size-0x1000, count = rd(s,toc+8);
++    if (count>(0x1000-TOC_HEADER)/TOC_ENTRY) return QcomSmemNoTable;
++    unsigned matches = 0;
++    for (unsigned i=0;i<count;++i) {
++        uint32_t row=toc+TOC_HEADER+i*TOC_ENTRY;
++        uint32_t at=rd(s,row), size=rd(s,row+4), pair=rd(s,row+12);
++        if (!at || !size) continue;
++        if (pair==2 || pair==(2u<<16)) {
++            if (at!=p->offset || size!=p->size) return QcomSmemBadPartition;
++            ++matches;
++        } else if (at<(uint64_t)p->offset+p->size && p->offset<(uint64_t)at+size)
++            return QcomSmemBadPartition;
++    }
++    return matches==1 ? 0 : QcomSmemBadPartition;
++}
++
++static const uint16_t adsp_ids[3]={429,478,479};
++static const uint32_t adsp_sizes[3]={QCOM_SMP2P_ITEM_BYTES,32,0x4000};
++
++int qcom_smem_adsp_prepare_cold(const QcomSmem *s,QcomAdspColdOwner *owner)
++{
++    if (!owner || owner->part) return QcomSmemInvalidSignal;
++    QcomSmemPartition p;
++    int rc=adsp_partition(s,&p);
++    if (rc) return rc;
++    const uint16_t ids[]={443,480,429,478,479};
++    uint32_t at=0, length=0;
++    for (unsigned i=0;i<5;++i) {
++        rc=qcom_smem_find_stable(s,&p,ids[i],&at,&length);
++        if (rc!=QcomSmemMissing) return rc ? rc : QcomSmemExists;
++    }
++    uint32_t free=rd(s,p.offset+12), cached=rd(s,p.offset+16), needed=0;
++    for (unsigned i=0;i<3;++i) needed+=ENTRY+align_up(adsp_sizes[i],8);
++    if ((free&7) || free<PART_HEADER || free>cached || cached>p.size)
++        return QcomSmemCorrupt;
++    if (needed>cached-free) return QcomSmemNoSpace;
++    QcomAdspColdOwner fresh={p.offset,{0,0,0}};
++    uint32_t next=free;
++    for (unsigned i=0;i<3;++i) {
++        const uint32_t padded=align_up(adsp_sizes[i],8), entry=p.offset+next, data=entry+ENTRY;
++        qcom_smem_write32(s,entry,CANARY|(uint32_t)adsp_ids[i]<<16);
++        qcom_smem_write32(s,entry+4,padded);
++        qcom_smem_write32(s,entry+8,padded-adsp_sizes[i]);
++        qcom_smem_write32(s,entry+12,0);
++        for (unsigned off=0;off<padded;off+=4) qcom_smem_write32(s,data+off,0);
++        fresh.items[i]=data;
++        next+=ENTRY+padded;
++    }
++    const uint32_t out=fresh.items[0];
++    qcom_smem_write32(s,out,QCOM_SMP2P_MAGIC);
++    qcom_smem_write32(s,out+8,2u<<16);
++    qcom_smem_write32(s,out+12,1u<<16|QCOM_SMP2P_MAX_ENTRIES);
++    const char name[16]="master-kernel";
++    for (unsigned i=0;i<16;i+=4) {
++        uint32_t word=0;
++        for (unsigned j=0;j<4;++j) word|=(uint32_t)(uint8_t)name[i+j]<<(8*j);
++        qcom_smem_write32(s,out+20+i,word);
++    }
++    qcom_smem_write32(s,out+4,QCOM_SMP2P_VERSION);
++    qcom_smem_write32(s,p.offset+12,next);
++    *owner=fresh;
++    return 0;
++}
++
++int qcom_smem_adsp_edge_state(const QcomSmem *s,const QcomAdspColdOwner *owner)
++{
++    if (!owner || !owner->part) return QcomSmemInvalidSignal;
++    QcomSmemPartition p;
++    int rc=adsp_partition(s,&p);
++    if (rc) return rc;
++    if (p.offset!=owner->part) return 2;
++    uint32_t at=0,length=0;
++    for (unsigned i=0;i<3;++i) {
++        rc=qcom_smem_find_stable(s,&p,adsp_ids[i],&at,&length);
++        if (rc) return rc==QcomSmemMissing ? 2 : rc;
++        if (at!=owner->items[i] || length!=adsp_sizes[i]) return 2;
++    }
++    const uint32_t out=owner->items[0];
++    if (rd(s,out)!=QCOM_SMP2P_MAGIC || rd(s,out+4)!=QCOM_SMP2P_VERSION ||
++        rd(s,out+8)!=(2u<<16) || rd(s,out+12)!=(1u<<16|QCOM_SMP2P_MAX_ENTRIES) ||
++        !mss_signal_name(s,out+20,"master-kernel") || (rd(s,out+36)&1)) return 2;
++
++    rc=qcom_smem_find_stable(s,&p,443,&at,&length);
++    if (rc==QcomSmemMissing) {
++        rc=qcom_smem_find_stable(s,&p,480,&at,&length);
++        if (rc!=QcomSmemMissing) return rc ? rc : QcomSmemUnpublished;
++        for (unsigned i=0;i<4;++i) if (rd(s,owner->items[1]+4*i)) return 2;
++        return 0;
++    }
++    if (rc) return rc;
++    if (length<20) return QcomSmemInvalidSignal;
++    const uint32_t version=rd(s,at+4),counts=rd(s,at+12);
++    if (!version) return QcomSmemUnpublished;
++    if (rd(s,at)!=QCOM_SMP2P_MAGIC || (version&255)!=1 || rd(s,at+8)!=2 ||
++        (counts&65535)>QCOM_SMP2P_MAX_ENTRIES || (counts>>16)>(counts&65535) ||
++        !fits(20,(counts>>16)*20,length)) return 2;
++    uint32_t bits=0,matches=0;
++    for (unsigned i=0;i<(counts>>16);++i) {
++        const uint32_t name=at+20+i*20;
++        if (mss_signal_name(s,name,"slave-kernel")) { bits=rd(s,name+16); ++matches; }
++    }
++    smem_snapshot_barrier();
++    if (rd(s,at+4)!=version || rd(s,at+12)!=counts) return QcomSmemUnstable;
++    if (!matches) return QcomSmemUnpublished;
++    if (matches!=1 || (bits & ((1u<<0)|(1u<<3)|(1u<<7)))) return 2;
++    return bits & (1u<<1) ? 1 : QcomSmemUnpublished;
++}

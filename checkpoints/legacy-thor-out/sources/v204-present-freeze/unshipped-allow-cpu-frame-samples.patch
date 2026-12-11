@@ -1,0 +1,20 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -4289,7 +4289,7 @@
+ 	// Retain content evidence on long swipe runs after the boot's detailed budget.
+ 	// One presenter owns the timestamp under fLock. Idle and inexact frames
+ 	// neither reserve a slot nor generate a sparse receipt.
+-	const bool sparseCpuReceipt = !fThorRetainedCadence && !budgetedReceipt && !traceWindow &&
++	const bool sparseCpuReceipt = !budgetedReceipt && !traceWindow &&
+ 	    sampleFrame && nativeCpuSample && desktop && !gpuFrame && recentFrameTouch() &&
+ 	    __atomic_load_n(&gCadenceFrameReceipts, __ATOMIC_RELAXED) >= traceLimit &&
+ 	    (!fThorLastCpuFrameReceipt || (drawn >= fThorLastCpuFrameReceipt &&
+@@ -4302,7 +4302,7 @@
+ 	    source[2] == (int32_t) fPanelWidth && source[3] == (int32_t) fPanelHeight &&
+ 	    destination[2] == (int32_t) fPanelWidth && destination[3] == (int32_t) fPanelHeight;
+ 	const bool cadenceReceipt = budgetedReceipt || (sparseCpuReceipt && exactNativeSample);
+-	if (!fThorRetainedCadence && nativeCpuSample && cadenceReceipt) {
++	if (nativeCpuSample && cadenceReceipt) {
+ 		fThorLastCpuFrameReceipt = drawn;
+ 	}
+ 	const uint32_t sampleWidth = fPanelWidth, sampleHeight = fPanelHeight;

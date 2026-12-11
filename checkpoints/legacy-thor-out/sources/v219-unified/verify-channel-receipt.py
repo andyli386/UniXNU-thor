@@ -1,0 +1,425 @@
+"""Validate IPCRTR control events against the same boot's VERSION and PAS4 evidence."""
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+from uuid import UUID
+
+root=Path(__file__).resolve().parent
+out=next(p for p in root.parents if (p/'v209-cellular-version/verify-receipt.py').is_file())
+v209=runpy.run_path(str(out/'v209-cellular-version/verify-receipt.py'))
+prefix='THOR IPCRTR V212: '
+frame_keys='frame op cmd cid tx_head rx_tail'.split()
+final_keys='final established rcid local_ack remote_close close_ack blocked_cmd tx_head tx_tail rx_tail rx_head'.split()
+outcomes={'closed','peer-closed-early','blocked','invalid','epoch','version-unconfirmed','timeout'}
+def parse(s,keys):
+    fields={}
+    for part in s.split():
+        k,sep,v=part.partition('=')
+        if not sep or k not in keys or k in fields:raise ValueError('unknown or duplicate receipt field')
+        if k not in ('op','final','name'):
+            if not re.fullmatch(r'0|[1-9][0-9]{0,9}',v) or int(v)>0xffffffff:raise ValueError('invalid counter')
+            v=int(v)
+        fields[k]=v
+    if fields.keys()!=set(keys):raise ValueError('missing receipt fields')
+    return fields
+
+"""Reads after the AP HELLO require a fresh, peer-requested local intent."""
+class FollowupRx:
+    def __init__(self):
+        self.request = self.credit = self.grant = 0
+        self.used = self.fragments = self.remaining = 0
+        self.done = False
+
+    def step(self, frame, previous, after, tx_head, peer, acknowledged, peer_closed, local_closing):
+        op, cmd, cid = (frame[k] for k in ('op','cmd','cid'))
+        value, count, left = (frame[k] for k in ('value','chunk','left'))
+        change = (op, cmd)
+        if not acknowledged or peer_closed or (local_closing and cmd not in (9,12,6)) or cid != (1 if op=='tx' else peer):
+            raise ValueError('follow-up transfer outside acknowledged, live peer channel')
+        if change not in {('rx',7),('tx',5),('tx',8),('rx',9),('rx',12),('tx',6)}:
+            raise ValueError('invalid follow-up transfer')
+        if cmd not in (9,12) and (count or left):
+            raise ValueError('unexpected control payload')
+        def is_event(other, direction, code):
+            return other.get('followup') and (other.get('op'),other.get('cmd'))==(direction,code)
+        if change==('rx',7):
+            if self.request or not 0<value<=64 or not is_event(after,'tx',5):
+                raise ValueError('follow-up credit request inconsistent with grant')
+            self.request=value
+            return 0,8
+        if change==('tx',5):
+            if not is_event(previous,'rx',7) or self.credit or not self.request or value!=self.request:
+                raise ValueError('follow-up intent advertisement contradicts peer size')
+            self.credit=value
+            return 16,0
+        if change==('tx',8):
+            if not is_event(previous,'tx',5) or not self.credit or self.grant or value!=1:
+                raise ValueError('follow-up intent lacks matching grant acknowledgement')
+            self.grant=tx_head+8
+            return 8,0
+        if change==('tx',6):
+            if (value!=2 or self.done or not self.used or self.remaining or 
+                not (is_event(previous,'rx',9) or is_event(previous,'rx',12))):
+                raise ValueError('follow-up RX_DONE is not for last fragment of local intent 2')
+            self.done=True
+            return 8,0
+        if (not self.grant or self.done or value!=2 or not 0<count<=self.credit-self.used or
+            left>self.credit-self.used-count or self.fragments>=4 or (left and self.fragments==3) or
+            (cmd!=9 if not self.fragments else cmd!=12 or count+left!=self.remaining) or
+            (not left and not is_event(after,'tx',6))):
+            raise ValueError('invalid follow-up QRTR fragment')
+        self.used+=count
+        self.fragments+=1
+        self.remaining=left
+        return 0,16+((count+7)//8)*8
+
+    def check_summary(self, receipt, first_route, local, tx_tail):
+        if ((receipt['credit'],receipt['grant_end'],receipt['fragments'],receipt['bytes'],receipt['complete'])
+            !=(self.credit,self.grant,self.fragments,self.used,int(self.done)) or self.used and tx_tail<self.grant):
+            raise ValueError('follow-up summary contradicts transport')
+        fields=('version','type','length','src_node','src_port','dst_node','dst_port','confirm')
+        if self.used<32 and any(receipt[k] for k in fields) or self.used<36 and receipt['command']:
+            raise ValueError('unread follow-up header exposed')
+        control = (receipt['type'] if self.done and self.used==52 and receipt['version']==1 and receipt['length']==20
+                   and receipt['dst_port'] in (0xffff,0xfffffffe) and receipt['type']==receipt['command']
+                   and 2<=receipt['type']<=11 else 0)
+        if receipt['control']!=control:
+            raise ValueError('unproven follow-up QRTR classification')
+        if control!=4 and any(receipt[k] for k in ('service','instance','node','port')):
+            raise ValueError('unproven follow-up service payload')
+        valid = (control==4 and first_route and first_route['type']==2
+                 and receipt['src_node']==receipt['node']==first_route['src_node']
+                 and receipt['src_port']==receipt['dst_port']==0xfffffffe
+                 and receipt['dst_node'] in (local,0xffffffff) and receipt['confirm']==0 
+                 and receipt['service']!=0 and 0<receipt['port']<0xfffffffe)
+        if receipt['valid_server']!=int(bool(valid)):
+            raise ValueError('unproven peer service announcement')
+
+
+def analyze(lines,version):
+    frames=[];end=None;head=None;intent_head=None;request_head=None
+    route=None
+    reply=None
+    reply_at=None
+    probe=None
+    validated_probe=False
+    followup=None
+    follow_at=None
+    next_rx=FollowupRx()
+    for at,line in lines:
+        if probe and line.startswith('THOR IPCRTR V') and ': frame=' in line:
+            raise ValueError('frame after printed RX summary')
+        if line.startswith('THOR QRTR V219: '):
+            if followup is not None or reply is None or probe is None or end or head or intent_head or request_head:
+                raise ValueError('follow-up summary outside completed HELLO evidence')
+            followup=parse(line.removeprefix('THOR QRTR V219: '),
+                    'credit grant_end fragments bytes complete version type length src_node src_port dst_node dst_port confirm command control service instance node port valid_server'.split())
+            follow_at=at
+            continue
+        if line.startswith('THOR IPCRTR V219: '):
+            if end or head or intent_head or request_head or probe or reply:
+                raise ValueError('late follow-up record')
+            frames.append(dict(at_us=at,followup=True,**parse(line.removeprefix('THOR IPCRTR V219: '),frame_keys+['value','chunk','left'])))
+            continue
+        if line.startswith('THOR QRTR V218: '):
+            if reply is not None or probe is None or end or head or intent_head or request_head:
+                raise ValueError('missing or late HELLO reply summary')
+            reply=parse(line.removeprefix('THOR QRTR V218: '),
+                        'local credit_frame credit_id credit_size tx_end done'.split())
+            reply_at=at
+            continue
+        if line.startswith('THOR IPCRTR V218: '):
+            if end or head or intent_head or request_head or probe or reply:
+                raise ValueError('late HELLO reply event')
+            f=dict(at_us=at,**parse(line.removeprefix('THOR IPCRTR V218: '),frame_keys+['value','chunk','left']))
+            if (f['op'],f['cmd']) not in {('tx',9),('rx',6),('rx',14)}:
+                raise ValueError('unexpected HELLO reply event')
+            frames.append(f)
+            continue
+        if line.startswith('THOR QRTR V217: '):
+            if route is not None or probe is None or end or reply is not None:raise ValueError('route outside received packet')
+            route=parse(line.removeprefix('THOR QRTR V217: '),
+                        'type src_node src_port dst_node service instance node port'.split())
+            continue
+        if line.startswith('THOR QRTR V216: '):
+            if probe or end:raise ValueError('duplicate/late RX summary')
+            probe=parse(line.removeprefix('THOR QRTR V216: '),'credit grant_end fragments bytes complete version type length port command control'.split())
+            continue
+        if line.startswith('THOR IPCRTR V216: '):
+            if end or head or intent_head or request_head or probe:raise ValueError('late QRTR event')
+            f=dict(at_us=at,**parse(line.removeprefix('THOR IPCRTR V216: '),frame_keys+['value','chunk','left']))
+            if (f['op'],f['cmd']) not in {('tx',5),('tx',6),('rx',9),('rx',12)}:raise ValueError('unexpected QRTR event')
+            frames.append(f)
+            continue
+        if line.startswith('THOR IPCRTR V215: '):
+            if end or head or intent_head or request_head:raise ValueError('request after terminal evidence')
+            row=line.removeprefix('THOR IPCRTR V215: ')
+            if row.startswith('request_head '):
+                request_head=dict(at_us=at,**parse(row.removeprefix('request_head '),'cid size available'.split()))
+                if request_head['cid']>65535:raise ValueError('invalid request CID')
+            else:
+                event=dict(at_us=at,**parse(row,frame_keys+['value']))
+                if (event['op'],event['cmd']) not in {('rx',7),('tx',8)}:raise ValueError('invalid request evidence')
+                frames.append(event)
+                if len(frames)>46:raise ValueError('too many frames')
+            continue
+        if request_head and 'THOR IPCRTR V' in line and not line.startswith(prefix+'final='):
+            raise ValueError('frame after blocked request')
+        if line.startswith('THOR IPCRTR V214: '):
+            if end or head or intent_head:raise ValueError('unexpected INTENT data after terminal evidence')
+            row=line.removeprefix('THOR IPCRTR V214: ')
+            if row.startswith('intent_head '):
+                intent_head=dict(at_us=at,**parse(row.removeprefix('intent_head '),'cid count available'.split()))
+                if intent_head['cid']>65535:raise ValueError('invalid blocked channel ID')
+            else:
+                event=dict(at_us=at,**parse(row,frame_keys+['packets','intents']))
+                if event['op']!='retire' or event['cmd']!=5:raise ValueError('unexpected INTENT report')
+                frames.append(event)
+                if len(frames)>46:raise ValueError('too many frames')
+            continue
+        if line.startswith('THOR IPCRTR V213: '):
+            if intent_head:raise ValueError('frame after blocked INTENT')
+            if end:raise ValueError('foreign channel evidence after terminal state')
+            row=line.removeprefix('THOR IPCRTR V213: ')
+            if row.startswith('held_head '):
+                if head:raise ValueError('duplicate blocked OPEN header')
+                head=dict(at_us=at,**parse(row.removeprefix('held_head '),'cid len priority available'.split()))
+                if any(head[k]>65535 for k in ('cid','len','priority')):raise ValueError('oversized field')
+            else:
+                if head:raise ValueError('frame after blocked OPEN')
+                event=dict(at_us=at,**parse(row,frame_keys+['name','len','priority']))
+                if event['op']!='hold' or event['cmd']!=2:raise ValueError('unexpected deferred control')
+                frames.append(event)
+                if len(frames)>46:raise ValueError('too many frames')
+            continue
+        if not line.startswith(prefix):continue
+        if end:raise ValueError('multiple or out-of-order terminal receipts')
+        row=line[len(prefix):]
+        if row.startswith('frame='):
+            frames.append(dict(at_us=at,**parse(row,frame_keys)))
+            if head or intent_head or len(frames)>46 or sum(f['op'] not in ('hold','retire') and f['cmd'] in (2,3,4,11) for f in frames)>8:raise ValueError('unexpected controls')
+        elif row.startswith('final='):end=dict(at_us=at,**parse(row,final_keys))
+        else:raise ValueError('unexpected IPCRTR receipt')
+    if len(frames)>(46 if followup is not None else 38 if reply is not None else 36):raise ValueError('oversized trace')
+    def report(status,established=False,closed=False):
+        detail={}
+        services='unobserved'
+        if validated_probe:
+            detail['one_rx']=probe
+            if reply is not None:
+                detail['hello_reply']=dict(reply,packet_sent=bool(reply['tx_end']),
+                        peer_rx_done=bool(reply['done']),
+                        status='peer-completed' if reply['done'] else 'sent-unconfirmed' if reply['tx_end'] else 'not-sent')
+            if route is not None:
+                detail['route']=route
+                if (route['type']==4 and route['service'] and route['src_node']==route['node']!=0xffffffff
+                    and route['port'] not in (0,0xffff,0xfffffffe,0xffffffff)
+                    and route['src_port'] in (0xffff,0xfffffffe)):
+                    services='one-peer-announcement'
+            if followup is not None:
+                detail['followup_rx']=followup
+                if followup['valid_server']:
+                    services='one-peer-announcement'
+        return dict(**detail,status=status,established=established,clean_close=closed,
+                    qrtr_services=services,sim_and_registration='untested',
+                    frames=frames,final=end,blocked_open=head,blocked_intent=intent_head,blocked_request=request_head)
+    if not end:return report('partial' if frames or head or intent_head or request_head else 'unobserved')
+    state=end['final']
+    if state not in outcomes or end['blocked_cmd']>65535 or (state=='blocked')!=(end['blocked_cmd']!=65535):
+        raise ValueError('invalid terminal state/blocked command')
+    if any(end[k] not in (0,1) for k in ('established','local_ack','remote_close','close_ack')):
+        raise ValueError('invalid terminal flag')
+    if state=='version-unconfirmed':
+        if version.get('version_agreed') or frames or head or intent_head or request_head or any(end[k] for k in final_keys if k not in ('final','blocked_cmd')):
+            raise ValueError('unexpected channel state without agreement')
+        return report(state)
+    if not version.get('version_agreed') or not version.get('pas4',{}).get('auth_confirmed') or not version['pas4'].get('ready_observed'):
+        return report('missing-version-or-pas-evidence')
+    v=version['final']
+    tx,rx=v['tx_head'],v['rx_tail']
+    remote=None;held=set();retired=0;runs=0;refusals=0
+    credit=grant=asked=used=frags=remaining=0
+    done=False
+    reply_end=reply_done=0
+    ackend=openend=closeend=0
+    ack=rc=ca=False
+    last=v['at_us']
+    for n,f in enumerate(frames,1):
+        if n!=f['frame'] or f['at_us']<last:return report('partial')
+        last=f['at_us']
+        cmd,id=f['cmd'],f['cid']
+        if cmd not in (2,3,4,5,6,7,8,9,11,12,14) or not 0<=id<=65535:raise ValueError('unknown command or channel ID')
+        size=16 if cmd==2 else 8
+        if f.get('followup'):
+            if followup is None:
+                raise ValueError('follow-up transfer lacks its summary')
+            dtx,drx=next_rx.step(f,frames[n-2] if n>=2 else {},frames[n] if n<len(frames) else {},
+                                tx,remote,reply_done,rc,closeend)
+            tx+=dtx
+            rx+=drx
+        elif f['op']=='retire':
+            if (cmd!=5 or id!=remote or not ((closeend or probe) and ack and ackend) or rc or
+                not 1<=f.get('packets',0)<=f.get('intents',0)<=64-retired or runs>=8 or
+                (n>1 and frames[n-2]['op']=='retire')):
+                raise ValueError('unproven closing-channel INTENT')
+            rx+=8*(f['packets']+f['intents'])
+            retired+=f['intents'];runs+=1
+        elif f['op']=='hold':
+            if ('name' not in f or cmd!=2 or id in held or id==remote or len(held)>=4 or
+                f['name']=='IPCRTR' or not re.fullmatch(r'[!-~]{1,63}',f['name']) or
+                len(f['name'])+1!=f['len'] or f['priority']>65535):
+                raise ValueError('invalid retained OPEN')
+            held.add(id)
+            rx+=8+((f['len']+7)//8)*8
+        elif f['op']=='tx':
+            tx+=72 if cmd==9 else 16 if cmd==5 else size
+            previous=frames[n-2] if n>=2 else {}
+            if cmd==9:
+                if (not reply or not route or not probe or not done or not ack or not ackend or rc or closeend or
+                    id!=1 or reply_end or f.get('value')!=reply['credit_id'] or f.get('chunk')!=52 or f.get('left')!=0 or
+                    not 0<reply['credit_frame']<n or frames[reply['credit_frame']-1]['op']!='retire' or
+                    reply['credit_size']<52 or route['type']!=2 or probe['control']!=2 or
+                    route['src_port']!=0xfffffffe or probe['port']!=0xfffffffe or
+                    route['src_node'] in (reply['local'],0xfffffffe,0xffffffff) or
+                    route['dst_node'] not in (reply['local'],0xffffffff)):
+                    raise ValueError('HELLO reply lacks peer route, open channel, or advertised receive intent')
+                reply_end=tx
+            elif cmd==5:
+                if (not probe or not ack or not ackend or closeend or rc or credit or id!=1 or
+                    (previous.get('op'),previous.get('cmd'))!=('rx',7) or
+                    f['value']!=asked or not 0<asked<=64 or f['left'] or f['chunk']):raise ValueError('unproven local credit')
+                credit=asked
+            elif cmd==8 and f.get('value')==1:
+                if (not probe or id!=1 or not credit or grant or
+                    (previous.get('op'),previous.get('cmd'))!=('tx',5)):raise ValueError('unproven grant')
+                grant=tx
+            elif cmd==6:
+                if (not probe or id!=1 or done or not used or remaining or
+                    previous.get('cmd') not in (9,12) or previous['op']!='rx' or
+                    f['value']!=1 or f['chunk'] or f['left']):raise ValueError('unproven RX_DONE')
+                done=True
+            elif cmd==8:
+                if (f.get('value')!=0 or id!=1 or n<2 or
+                        (frames[n-2]['op'],frames[n-2]['cmd'])!=('rx',7)):
+                    raise ValueError('invalid intent request refusal')
+                refusals+=1
+            elif cmd==2 and id==1 and not openend and not rc:openend=tx
+            elif cmd==4 and id==remote and not ackend:ackend=tx
+            elif cmd==3 and id==1 and openend and not closeend and (rc or (ack and ackend)):closeend=tx
+            elif cmd==11 and id==remote and rc and n>=2 and frames[n-2]['op']=='rx' and frames[n-2]['cmd']==3:pass
+            else:raise ValueError('invalid local transfer')
+        elif f['op']=='rx':
+            rx+=size
+            if cmd in (6,14):
+                if (not reply or not reply_end or reply_done or rc or id!=remote or
+                    f.get('value')!=reply['credit_id'] or f.get('chunk')!=0 or f.get('left')!=0):
+                    raise ValueError('peer completion does not match the outbound HELLO')
+                reply_done=cmd
+            elif cmd in (9,12):
+                nbytes=f['chunk']; left=f['left']
+                if (not probe or not grant or id!=remote or rc or done or f['value']!=1 or
+                    not 0<nbytes<=credit-used or left>credit-used-nbytes or frags>=4 or
+                    (left and frags+1==4) or (cmd!=9 if not frags else cmd!=12 or nbytes+left!=remaining)):
+                    raise ValueError('invalid GLINK fragment')
+                rx+=8+((nbytes+7)//8)*8
+                used+=nbytes;frags+=1;remaining=left
+                if not left and (n==len(frames) or (frames[n]['op'],frames[n]['cmd'])!=('tx',6)):return report('partial')
+            elif cmd==7 and not closeend:
+                if (not probe or id!=remote or not ack or not ackend or rc or credit or
+                    not 0<f.get('value',0)<=64):raise ValueError('invalid receiver-side request')
+                asked=f['value']
+                if n==len(frames) or (frames[n]['op'],frames[n]['cmd'])!=('tx',5):return report('partial')
+            elif cmd==7:
+                if (not f.get('value') or id!=remote or not (closeend and ack and ackend) or
+                        rc or ca or refusals>=4):
+                    raise ValueError('invalid closing intent request')
+                if n==len(frames) or (frames[n]['op'],frames[n]['cmd'])!=('tx',8):
+                    return report('partial')
+            elif cmd==2 and remote is None and id not in held and not closeend:remote=id
+            elif cmd==4 and id==1 and openend and not ack:ack=True
+            elif cmd==3 and remote==id and not rc:rc=True
+            elif cmd==11 and id==1 and closeend and not ca:ca=True
+            else:raise ValueError('invalid peer transfer')
+            if cmd in (2,3) and (n==len(frames) or
+                 (frames[n]['op'],frames[n]['cmd'],frames[n]['cid'])!=('tx',4 if cmd==2 else 11,id)):
+                return report('partial')
+        else:raise ValueError('invalid transfer direction')
+        if f['tx_head']!=tx or f['rx_tail']!=rx:return report('partial')
+    if probe:
+        if (probe['credit'],probe['grant_end'],probe['fragments'],probe['bytes'],probe['complete'])!=(credit,grant,frags,used,int(done)):
+            raise ValueError('summary contradicts transport')
+        valid=(done and used==52 and probe['version']==1 and probe['length']==20 and
+               probe['port'] in (0xfffffffe,0xffff) and 2<=probe['type']<=11 and probe['type']==probe['command'])
+        if (probe['control']!=(probe['type'] if valid else 0) or
+            (used<32 and any(probe[k] for k in ('version','type','length','port'))) or
+            (used<36 and probe['command'])):raise ValueError('unproven QRTR classification')
+        if route is not None and (not valid or not done or route['type']!=probe['control'] or
+            (route['type']!=4 and any(route[k] for k in ('service','instance','node','port')))):
+            raise ValueError('route has no matching full control message')
+    if reply is not None:
+        if reply['local']!=1 or not last<=reply_at<=end['at_us']:
+            raise ValueError('unproven Thor AP address or time regression')
+        frame=reply['credit_frame']
+        if frame:
+            if frame>len(frames) or frames[frame-1]['op']!='retire' or reply['credit_size']<52:
+                raise ValueError('no prior usable peer receive intent')
+        elif reply['credit_id'] or reply['credit_size']:
+            raise ValueError('credit recorded without a peer intent')
+        if (reply['tx_end'],reply['done'])!=(reply_end,reply_done):
+            raise ValueError('HELLO reply summary contradicts transport')
+        if probe['control'] and route is None:
+            raise ValueError('classified control has no peer route')
+    if end['at_us']<last:raise ValueError('time regression')
+    if (end['tx_head'],end['rx_tail'],end['rcid'],end['local_ack'],end['remote_close'],end['close_ack'])!=(tx,rx,remote if remote is not None else 0,int(ack),int(rc),int(ca)):
+        return report('partial')
+    tail,rx_head=end['tx_tail'],end['rx_head']
+    if (tail|rx_head)&7 or not v['tx_tail']<=tail<=tx<16384 or not max(rx,v['rx_head'])<=rx_head<16384:
+        raise ValueError('inconsistent FIFO positions')
+    if reply_done and tail<reply_end:raise ValueError('peer completion predates HELLO consumption')
+    if used and tail<grant:raise ValueError('data precedes grant consumption')
+    if followup is not None:
+        if not reply_at<=follow_at<=end['at_us']:
+            raise ValueError('follow-up summary outside HELLO and terminal receipts')
+        next_rx.check_summary(followup,route,reply['local'],tail)
+    if ack and tail<openend or ca and tail<closeend:raise ValueError('ACK predates remote consumption')
+    if head and (state!='blocked' or end['blocked_cmd']!=2 or head['available']!=end['rx_head']-rx or
+                 head['available']<8 or not last<=head['at_us']<=end['at_us']):
+        raise ValueError('blocked OPEN metadata inconsistent with RX head')
+    if intent_head and (state!='blocked' or end['blocked_cmd']!=5 or
+            intent_head['available']!=end['rx_head']-rx or intent_head['available']<8 or
+            not last<=intent_head['at_us']<=end['at_us']):
+        raise ValueError('blocked INTENT metadata inconsistent with channel terminal')
+    if request_head and (state!='blocked' or end['blocked_cmd']!=7 or
+            request_head['available']!=end['rx_head']-rx or request_head['available']<8 or
+            not last<=request_head['at_us']<=end['at_us']):
+        raise ValueError('inconsistent blocked intent request header')
+    if refusals and (not end['established'] or tail<closeend):
+        raise ValueError('refusal has no drained local CLOSE')
+    established=bool(end['established'])
+    if retired and not established:raise ValueError('retired INTENT for an unconfirmed channel')
+    if established and not (ack and remote is not None and ackend and tail>=ackend):
+        raise ValueError('open confirmation has no bilateral acknowledgement')
+    if state=='closed' and not (established and rc and ca and tail==tx):
+        raise ValueError('close confirmation has an unfinished half')
+    if state=='peer-closed-early' and (established or not rc or (openend and not ca) or tx!=tail):
+        raise ValueError('early close confirmation inconsistent')
+    validated_probe=probe is not None
+    return report(state,established,state=='closed')
+
+def verify(capture,boot):
+    vr=v209['verify'](capture,boot)
+    clock=v209['clock']
+    lines,latest,later=clock['console'](capture,clock['common']['records_for'](capture),boot)
+    if not latest or set(latest.values())!={boot} or later:raise ValueError('mixed boot evidence')
+    report=analyze(lines,vr)
+    return dict(boot=boot,**report,version=vr['status'],pas4=vr.get('pas4',{}))
+if __name__=='__main__':
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('capture',type=Path);ap.add_argument('boot',type=UUID)
+    a=ap.parse_args()
+    try: out=verify(a.capture,str(a.boot).upper())
+    except (ValueError,OSError,KeyError) as e:out=dict(status='bad-receipt',error=str(e),established=False)
+    print(json.dumps(out,indent=2))
+    raise SystemExit(0 if out.get('clean_close') else 3 if out['status']=='bad-receipt' else 2)

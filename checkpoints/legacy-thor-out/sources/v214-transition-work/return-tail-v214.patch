@@ -1,0 +1,401 @@
+--- a/console-v205.c
++++ b/console-v205.c
+@@ -38,6 +38,7 @@
+ }
+ 
+ #include "swipe_runtime.h"
++#include "return_runtime.h"
+ #include "motion_log_rotation.h"
+ 
+ static bool append_bytes(int file, const char *bytes, size_t count)
+@@ -81,7 +82,8 @@
+     if (file < 0) return NULL;
+ 
+     struct swipe_channel channel;
+-    struct swipe_stream stream = {0};
++    struct swipe_stream stream = {0}, return_stream = {0};
++    struct return_packet terminal = {.channel=&channel};
+     bool monitor = swipe_channel_init(&channel, "runningboardd");
+     if (monitor) swipe_start_record(&channel);
+     struct console_packet packet;
+@@ -128,7 +130,15 @@
+                 dirty = true;
+             }
+             if (packet.start != cursor) {
+-                if (monitor) swipe_discontinuity(&stream);
++                if (monitor) {
++                    swipe_discontinuity(&stream);
++                    swipe_discontinuity(&return_stream);
++                    if (terminal.state.active) {
++                        return_collect("source-gap",&terminal.state,capture_event_us(),&terminal);
++                        return_flush(&terminal);
++                    }
++                    terminal.state=(struct return_tail){0};
++                }
+                 if (dprintf(file, "\nPong console capture GAP expected=%llu start=%llu\n",
+                             (unsigned long long)cursor,
+                             (unsigned long long)packet.start) < 0) goto done;
+@@ -136,8 +146,18 @@
+                 dirty = true;
+             }
+             if (count) {
+-                if (monitor) swipe_bytes(&stream,packet.bytes,count,swipe_publish,&channel);
+-                if (!append_bytes(file, packet.bytes, count)) goto done;
++                if (monitor) {
++                    terminal.now=capture_event_us();
++                    swipe_read_lines(&return_stream,packet.bytes,count,return_received,&terminal);
++                }
++                bool appended=append_bytes(file, packet.bytes, count);
++                if (monitor) {
++                    /* Retire every complete terminal observation from this packet
++                     * before another poll, periodic fsync, or legacy snapshot. */
++                    return_flush(&terminal);
++                    swipe_bytes(&stream,packet.bytes,count,swipe_publish,&channel);
++                }
++                if (!appended) goto done;
+                 at_line_boundary = packet.bytes[count - 1] == '\n';
+                 dirty = true;
+             }
+@@ -146,8 +166,11 @@
+         }
+ 
+         now = monotonic_ms();
+-        if (monitor && caught_up && !read_failed)
++        if (monitor && caught_up && !read_failed) {
++            return_tick(&terminal.state,capture_event_us(),return_collect,&terminal);
++            return_flush(&terminal);
+             swipe_tick(&stream.watch,capture_event_us(),swipe_publish,&channel);
++        }
+         if (caught_up && at_line_boundary && now >= next_status) {
+             if (dprintf(file, "Pong console capture STATUS boot=%s uptime_ms=%llu kernel_clock_us=%llu cursor=%llu\n",
+                         boot, (unsigned long long)now, (unsigned long long)capture_event_us(), (unsigned long long)cursor) < 0) goto done;
+@@ -172,8 +195,8 @@
+         // Follow an ongoing gesture at 8 Hz so its early receipt can reach disk
+         // before the next foreground scheduler or compositor stall.
+         uint64_t us=capture_event_us();
+-        if (monitor && stream.watch.last_input && us>=stream.watch.last_input &&
+-            us-stream.watch.last_input<=4000000) usleep(125000);
++        if (monitor && ((terminal.state.active && (terminal.state.down || !terminal.state.reported_no_down)) || (stream.watch.last_input && us>=stream.watch.last_input &&
++            us-stream.watch.last_input<=4000000))) usleep(125000);
+         else sleep(read_failed && !dirty ? 10 : 1);
+     }
+ 
+--- /dev/null
++++ b/return_runtime.h
+@@ -0,0 +1,56 @@
++#ifndef THOR_RETURN_RUNTIME_H
++#define THOR_RETURN_RUNTIME_H
++#include "return_tail.h"
++struct return_record {
++    struct return_tail sample;
++    const char *stage;
++    uint64_t at;
++};
++struct return_packet {
++    struct return_tail state;
++    struct return_record records[8];
++    unsigned count, omitted;
++    uint64_t now, announced;
++    struct swipe_channel *channel;
++};
++static void return_collect(const char *stage,const struct return_tail *s,uint64_t at,void *arg) {
++    struct return_packet *p=arg;
++    unsigned i=p->count;
++    if (i && p->records[i-1].sample.background==s->background) --i;
++    else if (i<sizeof(p->records)/sizeof(p->records[0])) ++p->count;
++    else { --i; ++p->omitted; }
++    p->records[i]=(struct return_record){*s,stage,at};
++}
++static void return_received(const char *line,void *arg) {
++    struct return_packet *p=arg;
++    return_line(&p->state,line,p->now,return_collect,p);
++}
++static void return_flush(struct return_packet *p) {
++    struct swipe_channel *c=p->channel;
++    for (unsigned i=0;i<p->count;i++) {
++        const struct return_record *r=&p->records[i];
++        const struct return_tail *s=&r->sample;
++        if (s->down && p->announced!=s->down && return_subscribe(c) &&
++            notify_set_state(c->return_token,s->down)==NOTIFY_STATUS_OK) {
++            p->announced=s->down;
++            (void)notify_post(c->key);
++        }
++        char line[thor_line_max+1];
++        int n=snprintf(line,sizeof(line),
++            "thor-return-v214 stage=%s event_us=%llu bg_us=%llu src=%u/%s down_us=%llu up_us=%llu contact=%llu "
++            "finger=%llu move=%u/%u done_us=%llu swap=%llu fg_us=%llu role_seen=%u/%s evicted=%u skipped=%u\n",
++            r->stage,(unsigned long long)r->at,(unsigned long long)s->background,s->app_pid,s->app_name,
++            (unsigned long long)s->down,(unsigned long long)s->up,(unsigned long long)s->contact,
++            (unsigned long long)s->finger,s->dx,s->dy,(unsigned long long)s->frame_at,
++            (unsigned long long)s->swap,(unsigned long long)s->next_at,s->next_pid,
++            s->next_name[0]?s->next_name:"-",s->evicted_frames,p->omitted);
++        if (n>0 && (size_t)n<sizeof(line) && !swipe_image_line(c,line)) {
++            /* Retain the current evidence through a transient write failure. */
++            p->count-=i;
++            memmove(p->records,p->records+i,p->count*sizeof(p->records[0]));
++            return;
++        }
++    }
++    p->count=p->omitted=0;
++}
++#endif
+--- /dev/null
++++ b/return_tail.h
+@@ -0,0 +1,160 @@
++#ifndef THOR_RETURN_TAIL_H
++#define THOR_RETURN_TAIL_H
++
++/* All times are mach_absolute_time converted to microseconds. The named
++ * foreground role is an independently observed transition, never an icon ID. */
++struct return_frame_candidate { uint64_t touch, done, swap; };
++struct return_tail {
++    uint64_t background, down, up, contact, finger, frame_at, swap, next_at;
++    uint64_t last_role;
++    struct return_frame_candidate pending_frames[8];
++    unsigned evicted_frames;
++    uint64_t early_up, early_contact, early_finger, early_fg;
++    unsigned app_pid, next_pid, dx, dy, early_dx, early_dy, early_pid;
++    char app_name[32], next_name[32], early_name[32];
++    bool active, reported_no_down;
++};
++typedef void (*return_emit)(const char *,const struct return_tail *,uint64_t,void *);
++static bool return_fresh(uint64_t now,uint64_t at) {
++    return at && now>=at && now-at<=5000000;
++}
++static bool return_within(const struct return_tail *s,uint64_t at) {
++    uint64_t base=s->down?s->down:s->background;
++    return s->active && at>=base && (!s->down || at-base<=2000000u);
++}
++static void return_tick(struct return_tail *s,uint64_t now,return_emit emit,void *arg) {
++    uint64_t base=s->down?s->down:s->background;
++    if (s->active && !s->down && s->early_fg && now>=s->early_fg && now-s->early_fg>=2000000) {
++        emit("foreground-before-tap",s,s->early_fg,arg);
++        s->active=false;
++    } else if (s->active && !s->down && !s->reported_no_down && now>=base && now-base>=5000000) {
++        s->reported_no_down=true;
++        emit("awaiting-input",s,now,arg);
++    } else if (s->active && now>=base && !return_within(s,now)) {
++        emit("window-end",s,now,arg);
++        s->active=false;
++    }
++}
++static bool return_name(char dest[32],const char *tag) {
++    const char *name=strstr(tag," name=");
++    if (!name) return false;
++    name+=6;
++    size_t len=strcspn(name,"\r\n");
++    if (!len || len>=32) return false;
++    for (size_t i=0;i<len;i++) {
++        unsigned char b=(unsigned char)name[i];
++        dest[i]=b>=33 && b<=126?(char)b:'_';
++    }
++    dest[len]=0;
++    return true;
++}
++static void return_match_frame(struct return_tail *s,uint64_t touch,return_emit emit,void *arg) {
++    if (s->frame_at) return;
++    for (size_t i=0;i<sizeof(s->pending_frames)/sizeof(s->pending_frames[0]);i++) {
++        const struct return_frame_candidate *f=&s->pending_frames[i];
++        if (f->touch==touch && return_within(s,f->done)) {
++            s->frame_at=f->done; s->swap=f->swap;
++            emit("frame",s,f->done,arg);
++            return;
++        }
++    }
++}
++static void return_keep_frame(struct return_tail *s,uint64_t touch,uint64_t done,uint64_t swap) {
++    size_t first=0;
++    for (size_t i=0;i<sizeof(s->pending_frames)/sizeof(s->pending_frames[0]);i++) {
++        struct return_frame_candidate *f=&s->pending_frames[i];
++        if (f->touch==touch) {
++            if (f->done>done) {f->done=done; f->swap=swap;}
++            return;
++        }
++        if (!f->touch) {first=i; break;}
++        if (f->done<s->pending_frames[first].done) first=i;
++    }
++    if (s->pending_frames[first].touch) ++s->evicted_frames;
++    s->pending_frames[first]=(struct return_frame_candidate){touch,done,swap};
++}
++static void return_up(struct return_tail *s,uint64_t at,unsigned dx,unsigned dy,return_emit emit,void *arg) {
++    s->up=at; s->dx=dx; s->dy=dy;
++    emit("up",s,at,arg);
++    return_match_frame(s,at,emit,arg);
++}
++static void return_line(struct return_tail *s,const char *line,uint64_t now,return_emit emit,void *arg) {
++    uint64_t at,pid,fg;
++    const char *tag=strstr(line,"THOR APP ROLE V205: ");
++    if (tag) {
++        char name[32];
++        if (!swipe_field(tag," at_us=",&at) || !return_fresh(now,at) || at<=s->last_role ||
++            !swipe_field(tag," pid=",&pid) || !pid || pid>INT32_MAX ||
++            !swipe_field(tag," foreground=",&fg) || fg>1 || !return_name(name,tag)) return;
++        s->last_role=at;
++        if (!fg) {
++            if (s->active && s->app_pid==pid && !s->next_pid) return;
++            if (s->active) emit("superseded",s,at,arg);
++            *s=(struct return_tail){.background=at,.last_role=at,.app_pid=(unsigned)pid,.active=true};
++            memcpy(s->app_name,name,strlen(name)+1);
++            emit("background",s,at,arg);
++        } else if (s->active && at>=s->background) {
++            if (!s->down) {
++                /* The input bridge and task-role observer may publish in either order. */
++                if (!s->early_fg) {
++                    s->early_fg=at; s->early_pid=(unsigned)pid;
++                    memcpy(s->early_name,name,strlen(name)+1);
++                    emit("role-before-input",s,at,arg);
++                }
++            } else if (!return_within(s,at) || at<s->down) {
++                emit("foreground-before-tap",s,at,arg);
++                s->active=false;
++            } else if (!s->next_at) {
++                s->next_at=at;
++                s->next_pid=(unsigned)pid;
++                memcpy(s->next_name,name,strlen(name)+1);
++                emit("foreground",s,at,arg);
++            }
++        }
++        return;
++    }
++    if (!s->active) return;
++    if (strstr(line,"PONG INPUT[") && strstr(line,"Pong Touch: edge ")) {
++        uint64_t type,id,finger,sent,x,y,dx,dy;
++        if (!swipe_field(line," event_us=",&at) || !return_fresh(now,at) ||
++            !return_within(s,at) || !swipe_field(line," type=",&type) ||
++            !swipe_field(line," contact=",&id) || !id || !swipe_field(line," finger=",&finger) ||
++            finger>=16 || !swipe_field(line," sent=",&sent) || sent!=1 ||
++            !swipe_field(line," x=",&x) || !swipe_field(line," y=",&y) || x>65535 || y>65535) return;
++        if (type==1 && !s->down && at>s->background && (!s->early_fg || at<s->early_fg)) {
++            s->down=at; s->contact=id; s->finger=finger;
++            emit("down",s,at,arg);
++            return_match_frame(s,at,emit,arg);
++            if (s->early_fg && return_within(s,s->early_fg)) {
++                s->next_at=s->early_fg; s->next_pid=s->early_pid;
++                memcpy(s->next_name,s->early_name,strlen(s->early_name)+1);
++                emit("foreground",s,s->next_at,arg);
++            }
++            if (s->early_up>at && return_within(s,s->early_up) &&
++                s->early_contact==id && s->early_finger==finger)
++                return_up(s,s->early_up,s->early_dx,s->early_dy,emit,arg);
++        } else if (type==3 && !s->up && swipe_field(line," max_dx=",&dx) &&
++            swipe_field(line," max_dy=",&dy) && dx<=65535 && dy<=65535) {
++            if (s->down && at>s->down && id==s->contact && finger==s->finger)
++                return_up(s,at,(unsigned)dx,(unsigned)dy,emit,arg);
++            else if (!s->down && (!s->early_up || at>s->early_up)) {
++                s->early_up=at; s->early_contact=id; s->early_finger=finger;
++                s->early_dx=(unsigned)dx; s->early_dy=(unsigned)dy;
++            }
++        }
++        return;
++    }
++    if (s->frame_at || (!strstr(line,"PONG TOUCH FRAME: ") && !strstr(line,"PONG TOUCH FRAME GAP: "))) return;
++    uint64_t touch,enq,ready,swap;
++    if (!swipe_field(line," touch_us=",&touch) || !swipe_field(line," done_us=",&at) ||
++        !return_fresh(now,at) || !return_within(s,at) || !swipe_field(line," enqueue_us=",&enq) ||
++        !swipe_field(line," ready_us=",&ready) || !swipe_field(line," swap=",&swap) ||
++        touch<=s->background || (s->down && touch<s->down) || enq<touch || ready<enq || at<ready) return;
++    if (s->down && (touch==s->down || (s->up && touch==s->up))) {
++        s->frame_at=at; s->swap=swap;
++        emit("frame",s,at,arg);
++    } else if (!s->up) {
++        return_keep_frame(s,touch,at,swap);
++    }
++}
++#endif
+--- a/swipe_runtime.h
++++ b/swipe_runtime.h
+@@ -9,8 +9,8 @@
+ #include "swipe_stack.h"
+ 
+ struct swipe_channel {
+-    int token, app_token, focus_token, fd;
+-    char boot[64], key[100], app_key[100], focus_key[100];
++    int token, app_token, focus_token, return_token, fd;
++    char boot[64], key[100], app_key[100], focus_key[100], return_key[100];
+     int target_token[2];
+     char target_key[2][100];
+     bool target_read[2];
+@@ -53,16 +53,35 @@
+ }
+ static bool swipe_channel_init(struct swipe_channel *c,const char *role)
+ {
+-    *c=(struct swipe_channel){.target_token={-1,-1},.target_read={true,true},.token=-1,.app_token=-1,.focus_token=-1,.fd=-1,.role=role};
++    *c=(struct swipe_channel){.target_token={-1,-1},.target_read={true,true},.token=-1,.app_token=-1,.focus_token=-1,.return_token=-1,.fd=-1,.role=role};
+     size_t n=sizeof(c->boot);
+     if (sysctlbyname("kern.bootsessionuuid",c->boot,&n,NULL,0)!=0 || n==0 || n>sizeof(c->boot)) return false;
+     c->boot[sizeof(c->boot)-1]=0;
+     if (strlen(c->boot)!=36) return false;
+     for (unsigned i=0;i<2;++i) snprintf(c->target_key[i],sizeof(c->target_key[i]),"com.pong.thor.target-v210.%u.%s",i,c->boot);
++    snprintf(c->return_key,sizeof(c->return_key),"com.pong.thor.return-v214.%s",c->boot);
+     snprintf(c->focus_key,sizeof(c->focus_key),"com.pong.thor.focus-v208.%s",c->boot);
+     snprintf(c->app_key,sizeof(c->app_key),"com.pong.thor.app-v205.%s",c->boot);
+     snprintf(c->key,sizeof(c->key),"com.pong.thor.swipe-v205.%s",c->boot);
+     return true;
++}
++static bool return_subscribe(struct swipe_channel *c) {
++    if (c->return_token>=0) return true;
++    int token;
++    if (notify_register_check(c->return_key,&token)!=NOTIFY_STATUS_OK) return false;
++    c->return_token=token;
++    return true;
++}
++static void return_witness(struct swipe_channel *c,uint64_t *last) {
++    uint64_t down=0;
++    if (!return_subscribe(c) || notify_get_state(c->return_token,&down)!=NOTIFY_STATUS_OK ||
++        !down || down<=*last) return;
++    uint64_t now=capture_event_us();
++    if (now<down || now-down>5000000) return;
++    char line[160];
++    int n=snprintf(line,sizeof(line),"thor-return-v214 stage=worker-alive down_us=%llu sample_us=%llu role=%s\n",
++        (unsigned long long)down,(unsigned long long)now,c->role);
++    if (n>0 && (size_t)n<sizeof(line) && swipe_image_line(c,line)) *last=down;
+ }
+ static bool swipe_subscribe(struct swipe_channel *c)
+ {
+@@ -181,7 +200,7 @@
+     if (!swipe_channel_init(&c,role)) return NULL;
+     swipe_start_record(&c);
+     int wake_fd=-1;
+-    uint64_t last=0,last_app=0;
++    uint64_t last=0,last_app=0,last_return=0;
+     static struct local_health health;
+     struct thor_loaded_state images={0};
+     bool board=!strcmp(role,"backboardd");
+@@ -200,6 +219,7 @@
+                 wake_fd=fd;
+             }
+         }
++        return_witness(&c,&last_return);
+         uint64_t state=0;
+         if (swipe_subscribe(&c) && notify_get_state(c.token,&state)==NOTIFY_STATUS_OK && state && state!=last) {
+             last=state;
+--- a/swipe_watch.h
++++ b/swipe_watch.h
+@@ -217,11 +217,11 @@
+     memset(s,0,sizeof(*s));
+     s->skip=true;
+ }
+-static void swipe_bytes(struct swipe_stream *s,const char *p,size_t n,swipe_emit emit,void *arg)
++static void swipe_read_lines(struct swipe_stream *s,const char *p,size_t n,void (*receive)(const char *,void *),void *arg)
+ {
+     for (size_t i=0;i<n;i++) {
+         if (p[i]=='\n') {
+-            if (!s->skip) {s->line[s->used]=0;swipe_line(&s->watch,s->line,emit,arg);}
++            if (!s->skip) {s->line[s->used]=0;receive(s->line,arg);}
+             s->used=0;s->skip=false;
+         } else if (!s->skip) {
+             if (s->used+1>=sizeof(s->line) || p[i]=='\0') {s->used=0;s->skip=true;}
+@@ -229,4 +229,13 @@
+         }
+     }
+ }
++struct swipe_handler { struct swipe_monitor *watch; swipe_emit emit; void *arg; };
++static void swipe_received(const char *line,void *arg) {
++    struct swipe_handler *h=arg;
++    swipe_line(h->watch,line,h->emit,h->arg);
++}
++static void swipe_bytes(struct swipe_stream *s,const char *p,size_t n,swipe_emit emit,void *arg) {
++    struct swipe_handler h={&s->watch,emit,arg};
++    swipe_read_lines(s,p,n,swipe_received,&h);
++}
+ #endif

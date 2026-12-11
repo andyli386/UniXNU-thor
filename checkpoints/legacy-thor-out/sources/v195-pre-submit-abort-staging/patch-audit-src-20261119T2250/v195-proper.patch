@@ -1,0 +1,25 @@
+--- /__THOR_ARCHIVE__/THOR_OUT/v191-metal-build-20261119/src/NativeBridgeMetalFrontend.mm	2026-11-19 20:48:19
++++ /__THOR_ARCHIVE__/THOR_OUT/v195-pre-submit-abort-staging/patch-audit-src-20261119T2250/PongMetal/NativeBridgeMetalFrontend.mm	2026-11-19 22:46:07
+@@ -1850,12 +1850,21 @@
+  [self tracePhase:3];
+  if(!self.failedLocally && self.status==MTLCommandBufferStatusCompleted)captureFrameSurfaces(self);
+  const bool failed=self.completionSyncFailed || (!self.failedLocally && self.status!=MTLCommandBufferStatusCompleted);
++ // A submit can fail before the runtime delivers didSchedule (for example,
++ // NativeAdreno submit returns kIOReturnNoResources). In that case the GPU
++ // never owned the IOSurface, so marking it gpuFailed permanently would turn
++ // a transient resource failure into a sticky CPU/GPU handoff failure. Only
++ // poison after the runtime has acknowledged scheduling, where DMA may have
++ // started and retaining the conservative lifetime is required.
++ bool scheduled=false;
++ @synchronized(self){scheduled=_schedulingDelivered;}
++ const bool poison=failed && scheduled;
+  if(failed)reportProducerFailure(_handle,self.commitIndex,runtimeStatus,displayHandoffs,syncFailure);
+  // Only instrument commands already late enough to miss a 120 Hz display deadline.
+  // The kernel accepts records only during its bounded compositor capture.
+  const bool sample=callbackUs && !displayHandoffs.empty() && nowUs()-self.committedUs>=12000;
+  pongsurface::ReleaseSamples releaseSamples;
+- const auto release=pongsurface::complete(displayHandoffs,failed,sample?&releaseSamples:nullptr,nowUs);
++ const auto release=pongsurface::complete(displayHandoffs,poison,sample?&releaseSamples:nullptr,nowUs);
+  if(release.count)reportProducerFailure(_handle,self.commitIndex,runtimeStatus,displayHandoffs,syncFailure,release);
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.

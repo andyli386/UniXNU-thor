@@ -1,0 +1,78 @@
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
+@@ -712,6 +712,31 @@
+ /* Fence waits as the callers see them (int-147; method 6's own statistics count every poll): [0] waits, [1] us waited in total, [2] pauses
+  * taken outside the connection lock, [3] the longest wait in us. */
+ 
++extern "C" volatile uint64_t native_adreno_vm_phase_us[2][8];
++
++// Read both endpoints inside the same g.lock acquisition. Startup VM maps
++// have finished before publication; all live client BO maps share this gate.
++struct BoMapPhases {
++    uint64_t count, bytes, tables, handoff, preflight;
++
++    static BoMapPhases read()
++    {
++        const volatile uint64_t *row=native_adreno_vm_phase_us[0];
++        return {row[0],row[7],row[3],row[2],row[5]};
++    }
++    bool finish(IOReturn status,uint64_t expectedBytes)
++    {
++        const BoMapPhases end=read();
++        if(status || end.count<=count || end.count-count!=1 ||
++           end.bytes<bytes || end.bytes-bytes!=expectedBytes ||
++           end.tables<tables || end.handoff<handoff || end.preflight<preflight)return false;
++        tables=end.tables-tables;
++        handoff=end.handoff-handoff;
++        preflight=end.preflight-preflight;
++        return true;
++    }
++};
++
+ /* memlog also enables bounded diagnostics for the native memory selectors.
+  * Take elapsed and lock timestamps on the GPU clock, and emit after unlock. */
+ struct BoTiming {
+@@ -721,6 +746,8 @@
+     uint64_t start=0, acquired=0, held=0, waited=0, prep=0, bytes=0;
+     uint64_t drain=0, unwire=0;
+     unsigned drain_passes=0, drain_wake_rechecks=0;
++    BoMapPhases mapPhases{};
++    bool largeMap=false, mapPhaseValid=false;
+     bool unmapped_system=false,deferred_unwire=false;
+     size_t spans=0;
+ 
+@@ -778,11 +805,21 @@
+            (!(status || elapsed>=4000) || !take(receipts->slow,12)))return;
+         char caller[20]={};
+         proc_selfname(caller,sizeof caller);
+-        IOLog("PONG GPU MEM: %s %s pid=%d bytes=%llu spans=%zu elapsed_us=%llu lock_wait_us=%llu lock_hold_us=%llu prep_us=%llu status=0x%x\n",
++        char phaseText[128];
++        const char *suffix="";
++        if(largeMap) {
++            if(mapPhaseValid) {
++                snprintf(phaseText,sizeof phaseText," map_phase_valid=1 tables_us=%llu handoff_us=%llu preflight_us=%llu",
++                    (unsigned long long)mapPhases.tables,(unsigned long long)mapPhases.handoff,
++                    (unsigned long long)mapPhases.preflight);
++                suffix=phaseText;
++            } else suffix=" map_phase_valid=0";
++        }
++        IOLog("PONG GPU MEM: %s %s pid=%d bytes=%llu spans=%zu elapsed_us=%llu lock_wait_us=%llu lock_hold_us=%llu prep_us=%llu status=0x%x%s\n",
+             operation,caller,proc_selfpid(),(unsigned long long)bytes,spans,
+             (unsigned long long)elapsed,(unsigned long long)waited,
+             (unsigned long long)held,(unsigned long long)prep,
+-            static_cast<unsigned>(status));
++            static_cast<unsigned>(status),suffix);
+         if(!strcmp(operation,"free"))
+             IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u bofree_v177_rechecks=%u\n",
+                 proc_selfpid(),(unsigned long long)bytes,(unsigned long long)drain,drain_passes,
+@@ -1251,7 +1288,10 @@
+                 timing.extent(connection->core_,input);
+             connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
+             if(method==NativeAdrenoMethodBoFree)connection->core_->collectFreedPages(&freed);
++            timing.largeMap=method==NativeAdrenoMethodBoMap && timing.bytes>=32u*1024u*1024u;
++            if(timing.largeMap)timing.mapPhases=BoMapPhases::read();
+             status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
++            if(timing.largeMap)timing.mapPhaseValid=timing.mapPhases.finish(status,timing.bytes);
+             connection->core_->offerSystemPages(nullptr);
+             connection->core_->collectFreedPages(nullptr);
+             if(allocating && !status)timing.extent(connection->core_,output);

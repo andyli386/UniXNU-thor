@@ -1,0 +1,105 @@
+--- a/QcomScm.h
++++ b/QcomScm.h
+@@ -7,6 +7,9 @@
+ #include <stdint.h>
+ 
+ #define QCOM_SCM_SVC_PIL 0x02u
++#define QCOM_SCM_SVC_INFO 0x06u
++#define QCOM_SCM_INFO_IS_CALL_AVAIL 0x01u
++#define QCOM_SCM_SMC64 (1u << 30)
+ #define QCOM_SCM_PAS_INIT_IMAGE 0x01u
+ #define QCOM_SCM_PAS_MEM_SETUP 0x02u
+ #define QCOM_SCM_PAS_AUTH_AND_RESET 0x05u
+@@ -20,7 +23,7 @@
+ 
+ static inline uint32_t qcom_scm_fn(uint32_t svc, uint32_t cmd)
+ {
+-    return (1u << 30) /* SMC64 */ | (2u << 24) /* SiP */ | ((svc & 0xff) << 8) | (cmd & 0xff);
++    return QCOM_SCM_SMC64 | (2u << 24) /* SiP */ | ((svc & 0xff) << 8) | (cmd & 0xff);
+ }
+ /* Argument count in bits 3:0, the type of argument i in bits 5+2i:4+2i. */
+ static inline uint32_t qcom_scm_args(unsigned count, unsigned t0, unsigned t1, unsigned t2)
+--- a/PongPlatformResources.cpp
++++ b/PongPlatformResources.cpp
+@@ -6,6 +6,7 @@
+ #include <kern/clock.h>
+ #include "PongLowDma.h"
+ #include "PongPlatformResources.h"
++#include "QcomScm.h"
+ #include "QcomSmem.h"
+ 
+ namespace {
+@@ -122,6 +123,65 @@
+     case QcomSmemUnstable: state = "unstable-snapshot"; break;
+     }
+     IOLog("THOR MODEM V159: observation-only state=%s item=435 status=%d\n", state, status);
++}
++
++namespace {
++struct ThorPas4ScmResult {
++    int64_t status;
++    uint64_t value;
++};
++
++/* Only one value argument is needed. Keep the Qualcomm A6 resume token
++ * across an interrupted call and report other transport results directly. */
++ThorPas4ScmResult thorPas4ScmQuery(uint32_t function, uint32_t argument)
++{
++    const uint64_t began = now();
++    uint64_t next = function, session = 0;
++    for (unsigned resumes = 0; ; ++resumes) {
++        register uint64_t x0 __asm__("x0") = next;
++        register uint64_t x1 __asm__("x1") = qcom_scm_args(1, QCOM_SCM_VAL, 0, 0);
++        register uint64_t x2 __asm__("x2") = argument, x3 __asm__("x3") = 0;
++        register uint64_t x4 __asm__("x4") = 0, x5 __asm__("x5") = 0;
++        register uint64_t x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
++        __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
++            "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++            :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++        if (x0 != QCOM_SCM_INTERRUPTED || resumes == 9999 || now() - began >= 1000) {
++            return {static_cast<int64_t>(x0), x1};
++        }
++        next = QCOM_SCM_INTERRUPTED;
++        session = x6;
++    }
++}
++
++void thorPas4Probe()
++{
++    if (!pong_scm_call_lock()) {
++        IOLog("THOR PAS4 V163: state=lock-unavailable\n");
++        return;
++    }
++    const uint32_t supportFn = qcom_scm_fn(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED);
++    /* INFO queries the SiP owner plus service/function identifier, excluding
++     * the SMCCC width bit that belongs to the actual call. */
++    const auto availability =
++        thorPas4ScmQuery(qcom_scm_fn(QCOM_SCM_SVC_INFO, QCOM_SCM_INFO_IS_CALL_AVAIL),
++            supportFn & ~QCOM_SCM_SMC64);
++    const bool available = availability.status == 0 && availability.value != 0;
++    ThorPas4ScmResult probe{};
++    if (available) {
++        probe = thorPas4ScmQuery(supportFn, 4);
++    }
++    pong_scm_call_unlock();
++
++    IOLog("THOR PAS4 V163: phase=availability x0=%lld x1=%llu state=%s\n",
++        static_cast<long long>(availability.status), static_cast<unsigned long long>(availability.value),
++        availability.status ? "transport-error" : available ? "available" : "unavailable");
++    if (available) {
++        IOLog("THOR PAS4 V163: phase=support x0=%lld x1=%llu state=%s\n",
++            static_cast<long long>(probe.status), static_cast<unsigned long long>(probe.value),
++            probe.status ? "transport-error" : probe.value ? "supported" : "unsupported");
++    }
++}
+ }
+ 
+ extern "C" int pong_ufs_factory_nv(unsigned, uint64_t, void *, uint32_t, uint64_t *)
+@@ -189,6 +249,7 @@
+     IOFreeData(scratch, blockBytes);
+     if (complete == sizeof(expected) / sizeof(expected[0])) {
+         IOLog("THOR RMTFS V162: state=read-only-preflight-pass slots=%u\n", complete);
++        thorPas4Probe();
+     }
+ }
+ 

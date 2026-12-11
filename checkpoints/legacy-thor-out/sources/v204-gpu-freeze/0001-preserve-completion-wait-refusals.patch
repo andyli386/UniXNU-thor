@@ -1,0 +1,55 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -183,6 +183,23 @@
+ // The wait takes a strong snapshot of already-committed buffers; new commits require the
+ // caller's usual resource synchronization. Storage dependency checks are in the runtime.
+ static NSMutableSet *gInFlight;
++// Client handlers can run on a caller-provided GCD queue outside the Rust
++// callback context. Keep the set of nested completions on this thread so an
++// inner handler cannot wait for an outer handler to return.
++namespace {
++struct NBDeliveringCompletion {
++ const void *command;
++ NBDeliveringCompletion *previous;
++ static thread_local NBDeliveringCompletion *current;
++ explicit NBDeliveringCompletion(const void *object):command(object),previous(current){current=this;}
++ ~NBDeliveringCompletion(){current=previous;}
++ static bool contains(const void *object){
++  for(auto p=current;p;p=p->previous)if(p->command==object)return true;
++  return false;
++ }
++};
++thread_local NBDeliveringCompletion *NBDeliveringCompletion::current=nullptr;
++}
+ // The resource SPI waits for GPU/host ownership retirement. Its caller may be
+ // running on the very serial queue needed by public command-buffer handlers.
+ static pthread_mutex_t gResourceHandoffMutex=PTHREAD_MUTEX_INITIALIZER;
+@@ -1885,6 +1902,7 @@
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
+  void (^run)(void)=^{
++  NBDeliveringCompletion delivering((__bridge const void *)self);
+   for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);
+   dispatch_group_leave(self->_handlers);
+  };
+@@ -1960,7 +1978,19 @@
+ - (void)waitUntilCompleted {
+  if(!self.committed)return;
+  const uint64_t began=nowUs();
+- if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
++ // Our own GCD-dispatched handler is part of _handlers. The runtime may
++ // already be done, but the group cannot finish until this call returns.
++ if(NBDeliveringCompletion::contains((__bridge const void *)self)){
++  NBLOG(@"native-metal: waitUntilCompleted refused inside its own completed handler");
++  return;
++ }
++ // A runtime refusal (own handler, dependency cycle, thread cap or process
++ // exit) means this thread cannot make the requested wait safely. Waiting
++ // again on the frontend group would reintroduce the rejected deadlock.
++ if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0){
++  NBLOG(@"native-metal: waitUntilCompleted refused: %@",lastError());
++  return;
++ }
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
+  gTimeWaitCompleted.add(began);
+ }

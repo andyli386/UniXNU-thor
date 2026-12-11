@@ -1,0 +1,125 @@
+--- a/drivers/PongPower/QcomSmem.c
++++ b/drivers/PongPower/QcomSmem.c
+@@ -159,6 +159,28 @@
+ #if defined(__aarch64__) && defined(KERNEL)
+     __asm__ volatile("dmb oshld" ::: "memory");
+ #endif
++}
++
++/* Read only a single consistent, bounded allocation-directory epoch. */
++int qcom_smem_find_stable(const QcomSmem *s, const QcomSmemPartition *p, uint16_t id,
++                         uint32_t *offset, uint32_t *bytes)
++{
++    if (!s || !s->base || !p || !offset || !bytes || (p->offset & 3) ||
++        !fits(p->offset, p->size, s->size) || p->size < PART_HEADER ||
++        !p->cacheline || (p->cacheline & (p->cacheline-1)) || p->cacheline > p->size)
++        return QcomSmemBadPartition;
++    const uint32_t uncached = rd(s,p->offset+12), cached = rd(s,p->offset+16);
++    if (uncached < PART_HEADER || uncached > cached || cached > p->size) return QcomSmemCorrupt;
++    smem_snapshot_barrier();
++    uint32_t at = 0, length = 0;
++    int rc = find_mss_uncached(s,p,uncached,id,&at,&length);
++    if (rc == QcomSmemMissing) rc = find_mss_cached(s,p,cached,id,&at,&length);
++    smem_snapshot_barrier();
++    if (rd(s,p->offset+12) != uncached || rd(s,p->offset+16) != cached) return QcomSmemUnstable;
++    if (rc) return rc;
++    *offset = at;
++    *bytes = length;
++    return QcomSmemOk;
+ }
+ 
+ /* Read the 16-byte name with aligned MMIO accesses. Bytes after the NUL
+--- a/drivers/PongPower/QcomSmem.h
++++ b/drivers/PongPower/QcomSmem.h
+@@ -42,6 +42,7 @@
+ int qcom_smem_partition(const QcomSmem *smem, uint16_t host, uint16_t remote, QcomSmemPartition *out);
+ /* Offset of the item's data from the SMEM base and its size; QcomSmemMissing when the item is not there. */
+ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t *offset, uint32_t *size);
++int qcom_smem_find_stable(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t id, uint32_t *offset, uint32_t *bytes);
+ /* Allocates an uncached item of size bytes (rounded up to 8). QcomSmemExists if it is there already (not an error for callers that
+  * only need it to exist). Hardware mutex held by the caller. */
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t size);
+--- a/drivers/PongPower/ThorBatterySource.cpp
++++ b/drivers/PongPower/ThorBatterySource.cpp
+@@ -11,6 +11,7 @@
+ #include <libkern/OSKextLib.h>
+ #include <mach/kmod.h>
+ #include <pexpert/pexpert.h>
++#include "PongPlatformResources.h"
+ #include "QcomGlink.h"
+ #include "QcomScm.h"
+ #include "QcomSmem.h"
+@@ -67,7 +68,7 @@
+     return result;
+ }
+ bool item(const QcomSmemPartition &p, uint16_t id, uint32_t &offset, uint32_t &bytes) {
+-    if (qcom_smem_find(&edge.smem, &p, id, &offset, &bytes)) return false;
++    if (qcom_smem_find_stable(&edge.smem, &p, id, &offset, &bytes)) return false;
+     return !(offset & 3) && offset >= p.offset && offset < smemBytes &&
+         bytes <= smemBytes-offset && offset-p.offset <= p.size && bytes <= p.size-(offset-p.offset);
+ }
+@@ -90,19 +91,58 @@
+ void state(void *, QcomGlinkChannel *, int up) { if (!up) edge.down = true; }
+ void receive(void *, QcomGlinkChannel *, const uint8_t *p, uint32_t bytes) { edge.cycle.answer(p,bytes); }
+ 
++bool firstFrame(uint32_t descAt, uint32_t rxAt, uint32_t rxBytes) {
++    volatile uint32_t *words = reinterpret_cast<volatile uint32_t *>(edge.smem.base+descAt);
++    const uint32_t d[4] = {words[0],words[1],words[2],words[3]};
++    __asm__ volatile("dmb oshld" ::: "memory");
++    return ThorGauge::initialVersion(d,0x4000,rxBytes,qcom_smem_read32(&edge.smem,rxAt));
++}
++// The descriptor and inbound FIFO are established by the ready peer on
++// some boots. The outbound 16 KiB FIFO is AP-owned. Allocate only when the
++// remote has actually offered a fresh VERSION and no AP indices are in use.
++bool ensureTx(const QcomSmemPartition &p, uint32_t descAt, uint32_t rxAt, uint32_t &txAt) {
++    IOMemoryMap *lockMap = map(0x1f43000,0x1000); // Thor TCSR mutex 3
++    if (!lockMap) return false;
++    auto mutex = reinterpret_cast<volatile uint32_t *>(lockMap->getVirtualAddress());
++    uint32_t bytes = 0;
++    bool ok = false;
++    if (pong_smem_lock(mutex)) {
++        QcomSmemPartition locked{};
++        uint32_t desc = 0, rx = 0, descBytes = 0, rxBytes = 0;
++        const bool same = !qcom_smem_partition(&edge.smem,0,2,&locked) &&
++            locked.offset == p.offset && locked.size == p.size && inbound(locked) &&
++            item(locked,478,desc,descBytes) && desc == descAt && descBytes >= 16 &&
++            item(locked,480,rx,rxBytes) && rx == rxAt && rxBytes == 0x4000 &&
++            firstFrame(desc,rx,rxBytes);
++        if (same) {
++            int rc = qcom_smem_find_stable(&edge.smem,&locked,479,&txAt,&bytes);
++            if (rc == QcomSmemMissing)
++                rc = qcom_smem_alloc(&edge.smem,&locked,479,0x4000);
++            if (!rc || rc == QcomSmemExists)
++                ok = item(locked,479,txAt,bytes) && bytes == 0x4000;
++        }
++        pong_smem_unlock(mutex);
++    }
++    lockMap->release();
++    return ok;
++}
+ bool connect(const QcomSmemPartition &p) {
+     uint32_t pos[3] = {}, bytes[3] = {};
+     edge.checkedGlink = true;
+     edge.found = 0;
+     for (unsigned i=0; i<3; ++i)
+-        if (item(p,478+i,pos[i],bytes[i])) edge.found |= 1u << i;
+-    if (edge.found != 7 || bytes[0] < 16 || bytes[1]!=0x4000 || bytes[2]!=0x4000) return false;
+-    auto desc = reinterpret_cast<volatile uint32_t *>(edge.smem.base + pos[0]);
+-    uint32_t d[4] = {desc[0],desc[1],desc[2],desc[3]};
+-    __asm__ volatile("dmb oshld" ::: "memory");
+-    if (!ThorGauge::initialVersion(d,bytes[1],bytes[2],qcom_smem_read32(&edge.smem,pos[2]))) return false;
++        if (item(p,uint16_t(478+i),pos[i],bytes[i])) edge.found |= 1u << i;
++    if ((edge.found & 5) != 5 || bytes[0] < 16 || bytes[2]!=0x4000 ||
++        !firstFrame(pos[0],pos[2],bytes[2])) return false;
++    if (!(edge.found & 2)) {
++        if (!ensureTx(p,pos[0],pos[2],pos[1])) return false;
++        bytes[1] = 0x4000;
++        edge.found |= 2;
++    }
++    if (bytes[1]!=0x4000 || !firstFrame(pos[0],pos[2],bytes[2])) return false;
+     edge.ipccMap = map(0xed18000,0x1000);
+     if (!edge.ipccMap) return false;
++    auto desc = reinterpret_cast<volatile uint32_t *>(edge.smem.base + pos[0]);
+     QcomGlinkFifo tx{desc+1,desc,edge.smem.base+pos[1],bytes[1]};
+     QcomGlinkFifo rx{desc+3,desc+2,edge.smem.base+pos[2],bytes[2]};
+     qcom_glink_init(&edge.link,tx,rx,doorbell,nullptr);

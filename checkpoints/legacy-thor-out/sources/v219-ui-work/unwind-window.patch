@@ -1,0 +1,46 @@
+--- a/prepare/collector/swipe_stack.h
++++ b/prepare/collector/swipe_stack.h
+@@ -53,6 +53,30 @@
+     return vm_read_overwrite(mach_task_self(), address, bytes,
+                              (vm_address_t)dst, &got) == KERN_SUCCESS && got == bytes;
+ }
++/* A frame pointer is sixteen-byte aligned. Limit each look-ahead to its
++ * 4 KiB subpage, and re-read an individual record if the wider read fails.
++ * Each sampled thread owns this short-lived window. */
++struct thor_unwind_window {
++    uintptr_t start;
++    size_t bytes;
++    uint64_t words[32];
++};
++static bool thor_unwind_pair(struct thor_unwind_window *window, uintptr_t address,
++                             uint64_t pair[2])
++{
++    if (address < window->start || address - window->start >= window->bytes) {
++        const size_t subpage_left = 4096 - (address & 4095);
++        const size_t bytes = subpage_left < sizeof(window->words) ? subpage_left : sizeof(window->words);
++        window->bytes = 0;
++        if (!thor_stack_read((vm_address_t)address, window->words, bytes)) {
++            return thor_stack_read((vm_address_t)address, pair, 2 * sizeof(*pair));
++        }
++        window->start = address;
++        window->bytes = bytes;
++    }
++    memcpy(pair, (const unsigned char *)window->words + (address - window->start), 2 * sizeof(*pair));
++    return true;
++}
+ static bool thor_stack_sample(int fd) {
+     /* Read dyld metadata through the task rather than acquiring dyld's lock. */
+     task_dyld_info_data_t di = {0};
+@@ -91,10 +115,11 @@
+             uint64_t sp = arm_thread_state64_get_sp(st), fp = arm_thread_state64_get_fp(st);
+             char chain[400] = {0};
+             size_t used = 0;
++            struct thor_unwind_window window = {.bytes=0};
+             for (unsigned j = 0; kr == KERN_SUCCESS && j < 20 && fp && !(fp & 15) &&
+                                   fp >= sp && fp - sp < 8 * 1024 * 1024; ++j) {
+                 uint64_t pair[2];
+-                if (!thor_stack_read((vm_address_t)fp, pair, sizeof(pair))) break;
++                if (!thor_unwind_pair(&window, fp, pair)) break;
+                 int n = snprintf(chain + used, sizeof(chain)-used, " %llx", (unsigned long long)pair[1]);
+                 if (n <= 0 || (size_t)n >= sizeof(chain)-used) break;
+                 used += (size_t)n;

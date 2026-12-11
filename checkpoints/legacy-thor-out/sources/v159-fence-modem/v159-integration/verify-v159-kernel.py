@@ -1,0 +1,45 @@
+import json
+import mmap
+import sys
+from pathlib import Path
+
+
+out, reference = map(Path, sys.argv[1:3])
+tag = sys.argv[3]
+installer = Path(sys.argv[4])
+report = json.loads((out / 'PONG_BUILD_RESULT.json').read_text())
+old = json.loads((reference / 'PONG_BUILD_RESULT.json').read_text())
+if not report['build_complete'] or any(report[key] != old[key] for key in ('settings', 'reference_commits')):
+    raise SystemExit('v159 did not build with the proven v158 settings and exact source refs')
+obj = out / 'build-tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_PONG'
+work = out / 'build-tree/.cache/xnu-work'
+for subsystem, relative in (
+    ('iokit', 'iokit/Kernel/MiniIOMobileFramebuffer.cpp'),
+    ('iokit', 'iokit/Kernel/IOStartIOKit.cpp'),
+    ('osfmk', 'osfmk/arm/arm_init.c'),
+):
+    path = Path(relative)
+    suffix = 'o.json' if path.suffix == '.c' else 'cpo.json'
+    metadata = obj / subsystem / 'DEVELOPMENT' / f'{path.stem}.{suffix}'
+    record = json.JSONDecoder().raw_decode(metadata.read_text().lstrip())[0]
+    if (Path(record['directory']) / record['file']).resolve() != work / relative:
+        raise SystemExit(f'Incorrect compiler source for {relative}')
+    print(f'Verified compiler provenance for {relative}', flush=True)
+
+extra_markers = (out / 'kernel-markers.txt').read_text().splitlines()
+markers = [
+    b'PONG SWITCHER V158 PRODUCER SUMMARY:',
+    b'THOR MODEM V158: prereqs=fdt-verified',
+    f'/private/var/pong/libpong-ui-{tag}.dylib'.encode(),
+    (out / 'runtime/PongMetalBridge.dylib').read_bytes(),
+    (out / 'runtime/libpong-ui.dylib').read_bytes(),
+    installer.read_bytes(),
+] + [marker.encode() for marker in extra_markers if marker]
+if len(extra_markers) < 2:
+    raise SystemExit('Expected both v159 component markers')
+for name in ('mach.development.pong', 'kernel-ipados18-thor.macho'):
+    path = out / 'kernel' / name
+    with path.open('rb') as fp, mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        if image[:4] != b'\xcf\xfa\xed\xfe' or any(image.find(marker) == -1 for marker in markers):
+            raise SystemExit(f'Failed v159 linkage check: {name}')
+    print(f'Verified v159 linkage in {name} ({path.stat().st_size} bytes)', flush=True)

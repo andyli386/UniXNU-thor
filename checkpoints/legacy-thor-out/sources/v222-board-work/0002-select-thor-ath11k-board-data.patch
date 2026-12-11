@@ -1,0 +1,59 @@
+--- a/device/scripts/build-pong-ath11k.py
++++ b/device/scripts/build-pong-ath11k.py
+@@ -24,6 +24,7 @@
+     p.add_argument('--linux', type=Path, required=True)
+     p.add_argument('--shared', type=Path, default=pong_paths.sheng_root()/'drivers/Ath12kWifi')
+     p.add_argument('--output-dir', type=Path, required=True)
++    p.add_argument('--board-profile', choices=('pong', 'thor'), default='pong')
+     p.add_argument('--jobs', type=int, default=4)
+     a = p.parse_args(); linux = a.linux.resolve(); shared = a.shared.resolve(); out = a.output_dir.resolve()
+     out.mkdir(parents=True, exist_ok=True)
+@@ -69,7 +70,21 @@
+     }
+ """ + needle
+     if core.count(needle) != 1: raise RuntimeError('ath11k BDF request ABI differs')
+-    (gen / 'core.c').unlink(); (gen / 'core.c').write_text(core.replace(needle, replacement))
++    if a.board_profile == 'thor':
++        # Stock Thor requests individual ELF/regdb files. An API2 fallback or
++        # a generic regulatory database must not silently override that choice.
++        first = 'int ath11k_core_fetch_bdf('
++        last = 'static void ath11k_core_stop('
++        if core.count(first) != 1 or core.count(last) != 1:
++            raise RuntimeError('Thor ath11k board-file entry points changed')
++        begin, end = core.index(first), core.index(last)
++        if 'int ath11k_core_fetch_regdb(' not in core[begin:end]:
++            raise RuntimeError('Thor ath11k regulatory database entry point changed')
++        selected = (ROOT / 'drivers/PongWifi/ath11k/ThorBoardData.inc').read_text()
++        core = core[:begin] + selected + '\n' + core[end:]
++    else:
++        core = core.replace(needle, replacement)
++    (gen / 'core.c').unlink(); (gen / 'core.c').write_text(core)
+     mac = (shared / 'src/nw_mac80211.c').read_text()
+     mac += r"""
+ /* Linux ath11k still uses these mac80211 APIs; the shared station has one
+--- /dev/null
++++ b/device/drivers/PongWifi/ath11k/ThorBoardData.inc
+@@ -0,0 +1,23 @@
++/* Xiaomi Thor (L1/L1A), from the CNSS ELF and REGDB selection rules.
++ * QMI TARGET_CAP supplies the chip and board IDs. A successful reply without
++ * a board-info TLV is recorded as 0xff by ath11k_qmi_request_target_cap(). */
++int ath11k_core_fetch_bdf(struct ath11k_base *ab, struct ath11k_board_data *bd)
++{
++    u32 board = ab->qmi.target.board_id;
++    bool gf = (ab->qmi.target.chip_id & 0x10) != 0;
++    char name[sizeof("bdwlanff.eff")];
++
++    if (board == 0xff)
++        return ath11k_core_fetch_board_data_api_1(ab, bd, gf ? "bd_l1gf.elf" : "bd_l1.elf");
++
++    if (board < 0xff)
++        snprintf(name, sizeof(name), gf ? "bdwlang.e%02x" : "bdwlan.e%02x", board);
++    else
++        snprintf(name, sizeof(name), "bdwlan%02x.e%02x", (board >> 8) & 0xff, board & 0xff);
++    return ath11k_core_fetch_board_data_api_1(ab, bd, name);
++}
++
++int ath11k_core_fetch_regdb(struct ath11k_base *ab, struct ath11k_board_data *bd)
++{
++    return ath11k_core_fetch_board_data_api_1(ab, bd, "regdb_xiaomi.bin");
++}

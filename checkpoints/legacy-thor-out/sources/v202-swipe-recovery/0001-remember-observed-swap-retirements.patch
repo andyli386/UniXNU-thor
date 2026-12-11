@@ -1,0 +1,180 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -2611,7 +2611,7 @@
+ 	uint32_t        fRefreshHz;             /* software cadence shared with the user client */
+ 	MiniIOSurface * fDefaultSurface;
+ 	IORegistryEntry * fStartingDisplayNode; /* retained only until startup commits */
+-	uint32_t        fSwapID;
++	uint64_t        fSwapSequence;          /* next wire ID is allocated under fSwapLock */
+ 	uint32_t        fSwapsShown;
+ 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
+ 	bool            fGraphics;              /* the text console has been told to stop */
+@@ -2642,7 +2642,19 @@
+ 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
+ 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+ 	unsigned        fSwapFirst, fSwapsWaiting;
+-	struct {uint32_t id;IOReturn result;} fRetired[64];
++	struct {uint64_t ticket; IOReturn result;} fRetired[64];
++	uint64_t fSwapTicket[SWAP_QUEUE];       /* generation observed when each swap was enqueued */
++	bool fSwapArchive[SWAP_QUEUE];          /* only locally issued IDs extend the history */
++	uint32_t fZeroSequence;                 /* pending entry identity when SwapEnd supplied zero */
++	/* Store only adjacent, individually observed retirements with the same result.
++	 * Lookup is newest first, so a second retirement of one ID supersedes the first. */
++	struct RetiredRun { uint32_t first, last; IOReturn result; };
++	static constexpr unsigned kRetiredRuns = 16;
++	RetiredRun fRetiredRuns[kRetiredRuns];
++	unsigned fNewestRun, fRunCount;
++	uint32_t beginSwap();
++	void recordRetired(uint64_t ticket, IOReturn result, bool archive);
++	bool lookupRetired(uint64_t ticket, IOReturn &result, bool &history) const;
+ 	/* THOR v73: the real swap submitter, captured in present() which runs
+ 	 * in the client thread of the SwapEnd user call - v72 logged the
+ 	 * presenter workloop (kernel_task pid=0), which answers nothing. */
+@@ -3592,6 +3604,16 @@
+ 	memcpy(fSwap[slot], swap, SWAP_SIZE);
+ 	memcpy(fSwapSurfaces[slot], surfaces, sizeof(surfaces));
+ 	fSwapEnqueued[slot] = mach_absolute_time();
++	const uint32_t wireID = swapWord(swap, SWAP_ID);
++	fSwapArchive[slot] = wireID && wireID <= fSwapSequence && fSwapSequence <= UINT32_MAX;
++	if (wireID) {
++		fSwapTicket[slot] = (fSwapSequence & ~uint64_t(UINT32_MAX)) | wireID;
++	} else {
++		/* SwapEnd accepts raw caller-supplied IDs. For zero the wait ABI
++		 * selects this queue entry, even if other zero-ID swaps were retired. */
++		if (++fZeroSequence == 0) ++fZeroSequence;
++		fSwapTicket[slot] = uint64_t(fZeroSequence) << 32;
++	}
+ #if XNU_PONG_ADRENO_PLATFORM
+ 	if (fThorRetainedCadence && fSwapSurfaces[slot][0] && strcmp(fSwapWho[slot], "backboardd") == 0) {
+ 		__atomic_fetch_add(&gThorFrameEnqueues, 1, __ATOMIC_RELAXED);
+@@ -3601,6 +3623,63 @@
+ 	IOLockWakeup(fSwapLock, fSwap, true);
+ 	IOLockUnlock(fSwapLock);
+ 	return kIOReturnSuccess;
++}
++
++/* Hardware/userspace expose a 32-bit ID, with zero reserved for "last queued".
++ * Keep its generation internally so a reused low word never matches an older slot. */
++uint32_t IOMobileFramebuffer::beginSwap()
++{
++    IOLockLock(fSwapLock);
++    if (uint32_t(++fSwapSequence) == 0) {
++        ++fSwapSequence;
++        fRunCount = 0;
++    }
++    const uint32_t id = uint32_t(fSwapSequence);
++    IOLockUnlock(fSwapLock);
++    return id;
++}
++
++/* Caller holds fSwapLock. Preserve the direct lookup for all retirements, including
++ * errors. Only extend history for IDs actually issued before the first wire wrap;
++ * across reuse the caller cannot express a generation in a new explicit query. */
++void IOMobileFramebuffer::recordRetired(uint64_t ticket, IOReturn result, bool archive)
++{
++    if (!ticket) return;
++    const uint32_t id = uint32_t(ticket);
++    fRetired[id % 64] = {ticket, result};
++    if (!archive || fSwapSequence > UINT32_MAX) return;
++
++    if (fRunCount) {
++        RetiredRun &last = fRetiredRuns[fNewestRun];
++        if (last.result == result && last.last != UINT32_MAX && last.last + 1 == id) {
++            last.last = id;
++            return;
++        }
++        fNewestRun = (fNewestRun + 1) % kRetiredRuns;
++    }
++    if (fRunCount < kRetiredRuns) ++fRunCount;
++    fRetiredRuns[fNewestRun] = {id, id, result};
++}
++
++bool IOMobileFramebuffer::lookupRetired(uint64_t ticket, IOReturn &result, bool &history) const
++{
++    if (!ticket) return false;
++    const uint32_t id = uint32_t(ticket);
++    const auto &slot = fRetired[id % 64];
++    if (slot.ticket == ticket) {
++        result = slot.result;
++        return true;
++    }
++    if (fSwapSequence > UINT32_MAX || ticket > fSwapSequence) return false;
++    for (unsigned i = 0; i < fRunCount; ++i) {
++        const RetiredRun &run = fRetiredRuns[(fNewestRun + kRetiredRuns - i) % kRetiredRuns];
++        if (run.first <= id && id <= run.last) {
++            result = run.result;
++            history = true;
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ /* 22H374 IOMFBDisplay::is_ready/update_power_state use ID zero before
+@@ -3617,34 +3696,40 @@
+     clock_interval_to_deadline((uint32_t)(timeout && timeout<1000?timeout:1000),kMillisecondScale,&deadline);
+     IOReturn result = kIOReturnSuccess;
+     IOLockLock(fSwapLock);
++    bool history = false;
++    uint64_t ticket = (fSwapSequence & ~uint64_t(UINT32_MAX)) | id;
+     const bool hasTarget = id != 0 || fSwapsWaiting != 0;
+     if (!id && hasTarget) {
+         const unsigned last=(fSwapFirst+fSwapsWaiting-1)%SWAP_QUEUE;
+-        id=swapWord(fSwap[last],SWAP_ID);
++        ticket=fSwapTicket[last];
++        id=uint32_t(ticket);
+     }
+     if (hasTarget) {
+-        while (fRetired[id%64].id != id) {
++        while (!lookupRetired(ticket, result, history)) {
+             if (flags & 0x80000000u) {
+                 result = kIOReturnBusy;
+                 break;
+             }
+             /* The presenter can retire this ID before sleep reacquires fSwapLock. */
+             if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED &&
+-                fRetired[id%64].id != id) {
++                !lookupRetired(ticket, result, history)) {
+                 result = kIOReturnTimeout;
+                 break;
+             }
+         }
+-        if (result == kIOReturnSuccess) {
+-            result = fRetired[id%64].result;
+-        }
+     }
+ #if XNU_PONG_ADRENO_PLATFORM
+-    const uint32_t slotID = fRetired[id%64].id;
++    const uint32_t slotID = uint32_t(fRetired[id%64].ticket);
+     const unsigned queued = fSwapsWaiting;
+ #endif
+     IOLockUnlock(fSwapLock);
+ #if XNU_PONG_ADRENO_PLATFORM
++    if (history) {
++        static unsigned reports;
++        if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 8)
++            IOLog("THOR SWAP HISTORY: requested=%u id=%u slot_id=%u flags=%#x result=%#x\n",
++                requested, id, slotID, flags, static_cast<unsigned>(result));
++    }
+     const uint64_t elapsed = micros(mach_absolute_time() - began);
+     if (elapsed >= kSlowDisplayUs &&
+         __atomic_fetch_add(&gSlowSwapWaitReceipts, 1, __ATOMIC_RELAXED) < kDisplayReceiptLimit) {
+@@ -3791,8 +3876,7 @@
+ 		thorPresentStage(ThorPresentPhase::Retire);
+ #endif
+         IOLockLock(fSwapLock);
+-        const uint32_t id=swapWord(swap,SWAP_ID);
+-        fRetired[id%64]={id,result};
++        recordRetired(fSwapTicket[fSwapFirst], result, fSwapArchive[fSwapFirst]);
+         fSwapFirst=(fSwapFirst+1)%SWAP_QUEUE;--fSwapsWaiting;
+         IOLockWakeup(fSwapLock,&fSwapsWaiting,false);
+         IOLockUnlock(fSwapLock);
+@@ -4649,7 +4733,7 @@
+ 		if (args->scalarOutputCount < 1) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		out[0] = OSIncrementAtomic(&fOwner->fSwapID) + 1;
++		out[0] = fOwner->beginSwap();
+ 		args->scalarOutputCount = 1;
+ 		return kIOReturnSuccess;
+ 

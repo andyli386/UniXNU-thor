@@ -1,0 +1,23 @@
+--- a/edge_main.h
++++ b/edge_main.h
+@@ -17,7 +17,7 @@
+         return 0;
+     }
+     tag=strstr(line,"Pong Touch: edge ");
+-    if (!tag || !swipe_field(tag," event_us=",&at) || !at || at>now || now-at>1000000 ||
++    if (!tag || !swipe_field(tag," event_us=",&at) || !at || at>now ||
+         !swipe_field(tag," type=",&type) || !swipe_field(tag," contact=",&id) || !id ||
+         !swipe_field(tag," finger=",&finger) || finger>=16 ||
+         !swipe_field(tag," x=",&x) || x>65535 || !swipe_field(tag," y=",&y) || y>65535 ||
+@@ -33,7 +33,10 @@
+     struct edge_down down=*d;
+     *d=(struct edge_down){0};
+     int dy=(int)down.y-(int)y, dx=(int)x-(int)down.x;
+-    if (at-down.at>1000000 || dy<1024 || dy<abs(dx)) return 0;
++    /* Console packets may contain both endpoints after one idle poll. Freshness of
++     * the release controls whether sampling is still useful; the paired contact
++     * itself must independently fit the accepted one-second gesture interval. */
++    if (now-at>1000000 || at-down.at>1000000 || dy<1024 || dy<abs(dx)) return 0;
+     struct focus_target origin={.at=at,.pid=down.pid};
+     return focus_word(&origin);
+ }

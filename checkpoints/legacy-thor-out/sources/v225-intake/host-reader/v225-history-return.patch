@@ -1,0 +1,14 @@
+--- a/v225-history-work/prepare.py
++++ b/v225-history-work/prepare.py
+@@ -25,6 +25,11 @@
+             f'"/ThorSwipeStack-", "/ThorSwipeStack-v220-") for s in {names}]')
+ 
+ revise("capture-reconnect.py", [
++    ("        freeze_files = [", """        # Settings' durable return journal has its own single fixed path and size limit.
++        manifest['volumes'][region]['files'] += probe(container, volume,
++            ['mobile/Library/Logs/ThorSettingsReturn-v225.bin'], 'Data',
++            lambda name, ino: ino.is_reg and ino.size <= 65536)
++        freeze_files = ["""),
+     ("        manifest['volumes'][region]['freeze_schema'] = 210",
+      "        " + add_paths("freeze_files") + "\n        manifest['volumes'][region]['freeze_schema'] = 220"),
+     ("set(session_info['candidates']) | set(session_info['trace_only_candidates'])",

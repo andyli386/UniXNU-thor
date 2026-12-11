@@ -1,0 +1,21 @@
+--- a/device/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.c
++++ b/device/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.c
+@@ -451,9 +451,15 @@
+     if(map && changed>a->config.leaf_budget-leaves)return ArmSmmu4KBudget;
+     if(map && (any_conflicting_alias(a,changes,change_count,changes,change_count) ||
+         (!exclusive && any_conflicting_alias(a,changes,change_count,before,count))))return ArmSmmu4KOverlap;
+-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+-        uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
+-        if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
++    /* Native BO unmap passes its range array as both the old software description
++     * and the change set. The checked, sorted and disjoint ranges above then
++     * describe themselves. The actual old page-table entries are still verified
++     * below before any store, including on this path. */
++    if(map || before!=changes || count!=change_count) {
++        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
++            uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
++            if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
++        }
+     }
+     /* The context image and faults are observed around the stores of the whole-verification update only, and remembered there; the
+      * caller observes its routes on its own schedule. After it the bank stays the caller's exclusively owned one; each of these

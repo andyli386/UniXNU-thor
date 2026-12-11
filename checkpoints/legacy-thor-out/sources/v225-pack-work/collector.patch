@@ -1,0 +1,17 @@
+--- a/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
++++ b/build-tree/.cache/xnu-work/bsd/kern/kern_exec.c
+@@ -6500,12 +6500,12 @@
+ 	error = vnode_lookup("/private/var", VNODE_LOOKUP_NOFOLLOW_ANY, &data, context);
+ 	if (!error) error = thor_stage_check_directory(data, 0, 0, 0);
+ 	if (!error) {
+-		error = thor_stage_ensure_directory(data, "thor-console-v224", 0, 0, 0755, &directory);
++		error = thor_stage_ensure_directory(data, "thor-console-v225", 0, 0, 0755, &directory);
+ 	}
+ 	if (directory) vnode_put(directory);
+ 	if (data) vnode_put(data);
+ 	if (!error) {
+-		error = thor_stage_data_payload(p, "/private/var/thor-console-v224", THOR_CONSOLE_V172_STAGE_PATH,
++		error = thor_stage_data_payload(p, "/private/var/thor-console-v225", THOR_CONSOLE_V172_STAGE_PATH,
+ 		    thor_console_v172_payload, sizeof(thor_console_v172_payload), true);
+ 	}
+ #endif

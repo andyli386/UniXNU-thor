@@ -1,0 +1,123 @@
+--- a/bsd/dev/pong_fts.c
++++ b/bsd/dev/pong_fts.c
+@@ -709,6 +709,7 @@
+ #define FTS_EVENT_MOTION        0x23
+ #define FTS_EVENT_LEAVE         0x33
+ #define FTS_EVENT_ERROR         0xf3
++#define SALIXP_TOUCH_TYPE_HOVER  5
+ #define FTS_MAX_TOUCHES         10
+ #define FTS_MAX_READ            256
+ 
+@@ -881,6 +882,15 @@
+ 	bool down;
+ 	uint32_t x, y;
+ } contact[FTS_MAX_TOUCHES];
++
++/* SALIXP FIFO entries have no hardware timestamps. Track when the AP observed
++ * each slot so long presses can be compared with the queued HID edges. */
++struct salixp_contact_trace {
++	uint64_t down_us, last_us, max_gap_us;
++	uint32_t first_poll, first_empty, reports, enters, kinds;
++};
++static struct salixp_contact_trace salixp_trace[FTS_MAX_TOUCHES];
++static uint32_t salixp_empty_reads;
+ 
+ static bool
+ fts_has_contact(void)
+@@ -918,7 +928,7 @@
+ 
+ /* Local to one FIFO read/dispatch. The controller reports no edge time here. */
+ struct salixp_poll_timing {
+-	uint64_t read_us;
++	uint64_t read_us, observed_us;
+ 	unsigned events;
+ 	uint32_t down_mask;
+ 	uint32_t paired_mask;
+@@ -935,6 +945,36 @@
+ }
+ 
+ static void
++salixp_contact_report(uint32_t id, uint8_t type, uint8_t kind, uint64_t now_us, bool ending)
++{
++	struct salixp_contact_trace *trace = &salixp_trace[id];
++	if (!contact[id].down) {
++		if (ending || kind < 1 || kind > 3) {
++			return;
++		}
++		*trace = (struct salixp_contact_trace){
++			.down_us = now_us, .last_us = now_us,
++			.first_poll = seen.polls, .first_empty = salixp_empty_reads
++		};
++	}
++	const uint64_t gap_us = now_us - trace->last_us;
++	if (gap_us > trace->max_gap_us) {
++		trace->max_gap_us = gap_us;
++	}
++	trace->reports++;
++	trace->enters += type == FTS_EVENT_ENTER;
++	trace->kinds |= 1u << kind;
++	if (ending && (kind == SALIXP_TOUCH_TYPE_HOVER || now_us - trace->down_us >= 300000)) {
++		printf("Pong FTS CONTACT V184: slot=%u down_us=%llu prior_us=%llu end_us=%llu "
++		    "max_gap_us=%llu reports=%u enters=%u kinds=%#x event=%#x end_kind=%u polls=%u empty=%u\n",
++		    id, trace->down_us, trace->last_us, now_us, trace->max_gap_us, trace->reports,
++		    trace->enters, trace->kinds, type, kind, seen.polls - trace->first_poll,
++		    salixp_empty_reads - trace->first_empty);
++	}
++	trace->last_us = now_us;
++}
++
++static void
+ fts_touch(const uint8_t *e, uint8_t type, struct salixp_poll_timing *timing)
+ {
+ 	static unsigned shown;
+@@ -944,11 +984,18 @@
+ 	if (id >= FTS_MAX_TOUCHES) {
+ 		return;
+ 	}
+-	if (type == FTS_EVENT_LEAVE) {
++	/* A SALIXP hover stays in range but no longer touches the glass. The
++	 * virtual touchscreen only exposes contacts, so end a held slot once. */
++	const bool ends_contact = type == FTS_EVENT_LEAVE ||
++	    (thor_salixp && kind == SALIXP_TOUCH_TYPE_HOVER);
++	if (ends_contact) {
+ 		if (contact[id].down) {
+-			contact[id].down = false;
+ 			seen.releases++;
+ 			touch_post(PONG_TOUCH_UP, id, contact[id].x, contact[id].y);
++			if (thor_salixp && timing) {
++				salixp_contact_report(id, type, kind, timing->observed_us, true);
++			}
++			contact[id].down = false;
+ 			if (timing) {
+ 				const uint32_t bit = 1u << id;
+ 				timing->paired_mask |= timing->down_mask & bit;
+@@ -957,7 +1004,10 @@
+ 		}
+ 		return;
+ 	}
+-	if (kind < 1 || kind > 3) {             /* 0 hover; 1 finger, 2 glove, 3 large */
++	if (thor_salixp && timing) {
++		salixp_contact_report(id, type, kind, timing->observed_us, false);
++	}
++	if (kind < 1 || kind > 3) {             /* retain the supported contact types */
+ 		return;
+ 	}
+ 	if (tx >= max_x) {
+@@ -1057,6 +1107,7 @@
+ 	const bool first_read = fts_read_event(events[0]);
+ 
+ 	timing->empty = first_read && events[0][0] == 0;
++	salixp_empty_reads += timing->empty;
+ 	if (!first_read || timing->empty) {
+ 		timing->read_us = fts_monotonic_us() - read_start_us;
+ 		return first_read;
+@@ -1064,7 +1115,8 @@
+ 	const unsigned remaining = events[0][7] & SALIXP_EVENTS_REMAINING;
+ 	const bool read_all = !remaining ||
+ 	    fts_read(SALIXP_OP_FIFO, 0, 0, events[1], remaining * FTS_EVENT_SIZE);
+-	timing->read_us = fts_monotonic_us() - read_start_us;
++	timing->observed_us = fts_monotonic_us();
++	timing->read_us = timing->observed_us - read_start_us;
+ 	/* The first read consumed its event even if the burst failed. */
+ 	const unsigned available = read_all ? remaining + 1 : 1;
+ 	for (unsigned index = 0; index < available && events[index][0]; index++) {

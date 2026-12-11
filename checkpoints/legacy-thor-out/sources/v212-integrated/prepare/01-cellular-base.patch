@@ -1,0 +1,736 @@
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -26,6 +26,7 @@
+ static void thorModemRequestLoadState(ThorAossPrerequisite);
+ IOLock *aossLock;
+ IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
++uint32_t pasFreshStop, pasMethodsAvailable;
+ ThorModemArc modemArc{};
+ ThorModemCmdDb modemArcInputs{};
+ // The modem ICC paths share APSS BCM/TCS state with other consumers. Until
+@@ -716,6 +717,9 @@
+                     *send = qcom_ipcc_id(2, QCOM_IPCC_SIGNAL_SMP2P);
+                     __asm__ volatile("dsb oshst" ::: "memory");
+                     state = "published-and-notified";
++                    uint32_t location = 0;
++                    if (!qcom_smem_mss_owned_stop(&smem, &location, -1))
++                        __atomic_store_n(&pasFreshStop, location, __ATOMIC_RELEASE);
+                 }
+             }
+             pong_smem_unlock(mutex);
+@@ -901,6 +905,7 @@
+     for (unsigned i = 0; i < checked; ++i) {
+         allMethods = allMethods && thorPasQueryTrue(commandResults[i]);
+     }
++    __atomic_store_n(&pasMethodsAvailable, unsigned(allMethods), __ATOMIC_RELEASE);
+     IOLog("THOR PAS V174: pas=4 support-indicator=%s pas13-control=%s "
+         "methods=%s auth=not-attempted\n",
+         checkSupport ? thorPasQueryState(modem, "bit-set", "bit-clear") : "unqueried",
+--- a/drivers/PongPower/QcomSmem.c
++++ b/drivers/PongPower/QcomSmem.c
+@@ -180,7 +180,7 @@
+ }
+ 
+ static int snapshot_mss_signal(const QcomSmem *smem, uint16_t item,
+-    uint32_t expected_pids, const char *name, uint32_t *signal)
++    uint32_t expected_pids, const char *name, uint32_t *signal, uint32_t *location)
+ {
+     if (!signal) {
+         return QcomSmemInvalidSignal;
+@@ -230,11 +230,12 @@
+         return QcomSmemInvalidSignal;
+     }
+ 
+-    uint32_t matches = 0, value = 0;
++    uint32_t matches = 0, value = 0, word_offset = 0;
+     for (uint32_t i = 0; i < valid; ++i) {
+         const uint32_t at = data + header_bytes + i * entry_bytes;
+         if (mss_signal_name(smem, at, name)) {
+-            value = rd(smem, at + 16);
++            word_offset = at + 16;
++            value = rd(smem, word_offset);
+             ++matches;
+         }
+     }
+@@ -246,13 +247,14 @@
+     if (matches != 1) {
+         return matches ? QcomSmemInvalidSignal : QcomSmemNoSignal;
+     }
++    if (location) *location = word_offset;
+     *signal = value;
+     return QcomSmemOk;
+ }
+ 
+ int qcom_smem_mss_inbound(const QcomSmem *smem, uint32_t *word)
+ {
+-    return snapshot_mss_signal(smem, 435, 1, "slave-kernel", word);
++    return snapshot_mss_signal(smem, 435, 1, "slave-kernel", word, 0);
+ }
+ 
+ int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready)
+@@ -264,9 +266,29 @@
+ 
+ int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop)
+ {
+-    int rc = snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", stop);
++    int rc = snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", stop, 0);
+     if (rc == QcomSmemOk) *stop &= 1u;
+     return rc;
++}
++
++/* Caller owns the AP entry it published this boot and holds the SMEM mutex.
++ * Bind mutations to the same checked entry address and preserve other signals. */
++int qcom_smem_mss_owned_stop(const QcomSmem *smem, uint32_t *location, int requested)
++{
++    if (!location || requested < -1 || requested > 1) return QcomSmemInvalidSignal;
++    uint32_t at = 0, word = 0;
++    int rc = snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", &word, &at);
++    if (rc) return rc;
++    if (requested == -1) {
++        if (*location || (word & 1u)) return QcomSmemInvalidSignal;
++        *location = at;
++        return QcomSmemOk;
++    }
++    if (!*location || *location != at || (word & 1u) == (unsigned)requested)
++        return QcomSmemInvalidSignal;
++    const uint32_t updated = (word & ~1u) | (unsigned)requested;
++    qcom_smem_write32(smem, at, updated);
++    return rd(smem, at) == updated ? QcomSmemOk : QcomSmemUnstable;
+ }
+ 
+ /* The remote discovers uncached entries through the free mark. Build the
+@@ -355,3 +377,68 @@
+     qcom_smem_write32(smem, p->offset + 12, at + need);
+     return QcomSmemOk;
+ }
++
++/* One read-only AP/MSS sample. Keep a directory epoch for all three items.
++ * Preserve missing items independently. Never touch a FIFO cursor. */
++int qcom_smem_mss_glink_snapshot(const QcomSmem *s, QcomMssGlinkSample *out)
++{
++    if (!out) return QcomSmemInvalidSignal;
++    *out = (QcomMssGlinkSample){0};
++    QcomSmemPartition p;
++    int rc = qcom_smem_partition(s, QCOM_SMEM_HOST_APPS, 1, &p);
++    if (rc) return rc;
++    const uint32_t uncached = rd(s, p.offset + 12), cached = rd(s, p.offset + 16);
++    if (uncached < PART_HEADER || uncached > cached || cached > p.size) return QcomSmemCorrupt;
++    smem_snapshot_barrier();
++    uint32_t offset[3] = {0};
++    for (unsigned n = 0; n < 3; ++n) {
++        const uint16_t id = (uint16_t)(478 + n);
++        rc = find_mss_uncached(s, &p, uncached, id, &offset[n], &out->size[n]);
++        if (rc == QcomSmemMissing) rc = find_mss_cached(s, &p, cached, id, &offset[n], &out->size[n]);
++        if (rc == QcomSmemMissing) continue;
++        if (rc) return rc;
++        out->present |= 1u << n;
++    }
++    out->part_offset = p.offset; out->part_size = p.size;
++    out->desc_offset = offset[0]; out->tx_offset = offset[1]; out->rx_offset = offset[2];
++    if (out->present & 1u) {
++        if (out->size[0] != 32 || (offset[0] & 3)) return QcomSmemCorrupt;
++        for (unsigned i = 0; i < 4; ++i) out->cursor[i] = rd(s, offset[0] + 4*i);
++        smem_snapshot_barrier();
++        if (out->present & 4u) {
++            const uint32_t len = out->size[2], tail = out->cursor[2], head = out->cursor[3];
++            if ((len | tail | head | offset[2]) & 7u || len < 16 || head >= len || tail >= len)
++                return QcomSmemCorrupt;
++            uint32_t position = tail, avail = head >= tail ? head - tail : len - tail + head;
++            /* Inspect only complete control records from the first unread byte.
++             * Stop at any other command; never search through a data payload. */
++            for (unsigned i = 0; i < 4 && avail >= 8; ++i) {
++                const uint32_t cmd = rd(s, offset[2] + position);
++                const uint32_t param = rd(s, offset[2] + position + 4);
++                position = (position + 8) % len;
++                avail -= 8;
++                if ((cmd & 0xffffu) <= 1 && (cmd >> 16)) {
++                    if ((cmd & 0xffffu) == 0) {
++                        out->version_seen = 1; out->version = cmd >> 16; out->features = param;
++                    }
++                    continue;
++                }
++                if ((cmd & 0xffffu) == 2 && (cmd >> 16) && param == 7 && avail >= 8) {
++                    uint32_t lo = rd(s, offset[2] + position), hi = rd(s, offset[2] + position + 4);
++                    /* "IPCRTR\0" little endian; the final alignment byte is unspecified. */
++                    if (lo == 0x52435049 && (hi & 0xffffffu) == 0x5254) {
++                        out->ipcrtr_open_request = 1;
++                        out->remote_cid = cmd >> 16;
++                    }
++                }
++                break;
++            }
++        }
++        smem_snapshot_barrier();
++        for (unsigned i = 0; i < 4; ++i)
++            if (rd(s, offset[0] + 4*i) != out->cursor[i]) return QcomSmemUnstable;
++    }
++    smem_snapshot_barrier();
++    return rd(s, p.offset + 12) == uncached && rd(s, p.offset + 16) == cached ?
++           QcomSmemOk : QcomSmemUnstable;
++}
+--- a/drivers/PongPower/QcomSmem.h
++++ b/drivers/PongPower/QcomSmem.h
+@@ -46,6 +46,15 @@
+  * only need it to exist). Hardware mutex held by the caller. */
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t size);
+ 
++/* AP/MSS private items 478, 479 and 480. A successful sample may have
++ * no published items. Only a returned QcomSmemOk makes fields usable. */
++typedef struct {
++    uint32_t present, size[3], cursor[4];
++    uint32_t part_offset, part_size, desc_offset, tx_offset, rx_offset;
++    uint32_t version_seen, version, features, ipcrtr_open_request, remote_cid;
++} QcomMssGlinkSample;
++int qcom_smem_mss_glink_snapshot(const QcomSmem *smem, QcomMssGlinkSample *out);
++
+ /* Inbound item 435, slave-kernel. These bits share one aligned 32-bit load.
+  * Thor FDT /soc/remoteproc-mss@04080000 supplies the signal assignments. */
+ enum {
+@@ -64,6 +73,9 @@
+ /* Called under the AP-local and TCSR SMEM locks. Publishes a new AP-owned
+  * item only after the entire master-kernel entry is initialized. */
+ int qcom_smem_mss_publish_stop(const QcomSmem *smem);
++/* Must hold SMEM mutex. requested=-1 captures this boot's newly published
++ * AP entry; 1 and 0 assert/clear STOP only at the captured address. */
++int qcom_smem_mss_owned_stop(const QcomSmem *smem, uint32_t *location, int requested);
+ 
+ uint32_t qcom_smem_read32(const QcomSmem *smem, uint32_t offset);
+ void qcom_smem_write32(const QcomSmem *smem, uint32_t offset, uint32_t value);
+--- /dev/null
++++ b/drivers/PongPower/ThorMssGlinkObserve.inc
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The one-shot PAS owner has a separate worker for sampling. The owner's
++// READY/STOP/SHUTDOWN path only publishes a phase and never waits for it.
++enum class GlinkPhase : unsigned { BeforeReady, Ready, StopRequested, Shutdown };
++struct GlinkObservation {
++    uint64_t ticks;
++    GlinkPhase phase;
++    int rc;
++    QcomMssGlinkSample data;
++};
++static GlinkObservation glinkCold, glinkLive[2];
++static unsigned glinkPublished;
++static unsigned glinkObservedPhase;
++static bool glinkWorkerStarted;
++
++static void pasGlinkPhase(GlinkPhase stage)
++{
++    __atomic_store_n(&glinkObservedPhase,unsigned(stage),__ATOMIC_RELEASE);
++}
++static GlinkPhase pasReadGlinkPhase()
++{
++    return static_cast<GlinkPhase>(__atomic_load_n(&glinkObservedPhase,__ATOMIC_ACQUIRE));
++}
++static GlinkObservation pasGlinkTake(IOMemoryMap *map,GlinkPhase stage)
++{
++    GlinkObservation record{};
++    record.phase = stage;
++    record.ticks = mach_absolute_time();
++    const QcomSmem s{reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()),0x200000};
++    record.rc = qcom_smem_mss_glink_snapshot(&s,&record.data);
++    return record;
++}
++static void pasGlinkObserve(void *arg,wait_result_t)
++{
++    auto map = static_cast<IOMemoryMap *>(arg);
++    uint64_t deadline;
++    clock_interval_to_deadline(10,NSEC_PER_SEC,&deadline);
++    unsigned captured = 0;
++    while (captured < 2 && mach_absolute_time() < deadline) {
++        const auto stage = pasReadGlinkPhase();
++        if (stage == GlinkPhase::Shutdown) break;
++        if (stage != GlinkPhase::BeforeReady) {
++            auto record = pasGlinkTake(map,stage);
++            if (stage == pasReadGlinkPhase()) {
++                glinkLive[captured++] = record;
++                __atomic_store_n(&glinkPublished,captured,__ATOMIC_RELEASE);
++            }
++        }
++        if (captured < 2) IOSleep(5);
++    }
++    map->release();
++}
++static void pasGlinkBegin(IOMemoryMap *map)
++{
++    glinkCold = pasGlinkTake(map,GlinkPhase::BeforeReady);
++    map->retain();
++    thread_t thread;
++    glinkWorkerStarted = kernel_thread_start(pasGlinkObserve,map,&thread) == KERN_SUCCESS;
++    if (glinkWorkerStarted) thread_deallocate(thread);
++    else map->release();
++}
++static void pasGlinkLog(const GlinkObservation &o)
++{
++    const auto &x = o.data;
++    const char *phase = o.phase == GlinkPhase::Ready ? "ready" :
++                        o.phase == GlinkPhase::StopRequested ? "stop-path" : "pre-auth";
++    if (o.rc) {
++        IOLog("THOR MSS GLINK OBS: phase=%s ticks=%llu rc=%d\n",phase,o.ticks,o.rc);
++        return;
++    }
++    IOLog("THOR MSS GLINK OBS: phase=%s ticks=%llu rc=0 present=%#x sizes=%u/%u/%u "
++          "part_off=%#x part_size=%u desc_off=%#x rx_off=%#x tx_tail=%u tx_head=%u rx_tail=%u rx_head=%u "
++          "version_seen=%u version=%u features=%#x "
++          "ipcrtr_open_request=%u remote_cid=%u\n",phase,o.ticks,x.present,
++          x.size[0],x.size[1],x.size[2],x.part_offset,x.part_size,x.desc_offset,x.rx_offset,x.cursor[0],x.cursor[1],x.cursor[2],x.cursor[3],
++          x.version_seen,x.version,x.features,x.ipcrtr_open_request,x.remote_cid);
++}
++static void pasGlinkReport()
++{
++    pasGlinkPhase(GlinkPhase::Shutdown);
++    const unsigned count = __atomic_load_n(&glinkPublished,__ATOMIC_ACQUIRE);
++    pasGlinkLog(glinkCold);
++    for (unsigned i=0; i<count; ++i) pasGlinkLog(glinkLive[i]);
++    IOLog("THOR MSS GLINK OBS: worker=%u live_samples=%u\n",unsigned(glinkWorkerStarted),count);
++}
+--- /dev/null
++++ b/drivers/PongPower/ThorMssVersion.h
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "QcomSmem.h"
++
++namespace ThorMssVersion {
++enum class State { Wait, Agreed, Epoch, Blocked, Unsupported, NoCold, Missing, Budget, Timeout };
++struct Frame { bool tx; uint32_t cmd, version, features, txHead, rxTail; };
++struct Session {
++    QcomMssGlinkSample cold{}, ring{};
++    uint32_t txHead{}, rxTail{}, previousTxTail{}, previousRxHead{}, lastOfferHead{};
++    uint32_t offers{}, peerVersion{}, peerFeatures{}, sentAck{}, matchingAck{};
++    uint32_t frames{}, blockedCmd{65535};
++    bool bound{};
++    Frame log[16]{};
++    void record(bool tx,uint32_t cmd,uint32_t version,uint32_t features) {
++        log[frames++] = {tx,cmd,version,features,txHead,rxTail};
++    }
++};
++inline bool inside(uint32_t addr,uint32_t n,const QcomMssGlinkSample &s) {
++    const uint64_t end=uint64_t(s.part_offset)+s.part_size;
++    return !(addr&7u) && s.part_size<=0x200000 && end<=0x200000 &&
++           addr>=uint64_t(s.part_offset)+32 && uint64_t(addr)+n<=end;
++}
++inline bool separate(uint32_t a,uint32_t n,uint32_t b,uint32_t m) {
++    return uint64_t(a)+n<=b || uint64_t(b)+m<=a;
++}
++inline bool coldOk(const QcomMssGlinkSample &c) {
++    return c.present==3 && c.size[0]==32 && c.size[1]==16384 && !c.size[2] &&
++           inside(c.desc_offset,32,c) && inside(c.tx_offset,16384,c) &&
++           separate(c.desc_offset,32,c.tx_offset,16384) && !c.rx_offset &&
++           !(c.cursor[0]|c.cursor[1]|c.cursor[2]|c.cursor[3]);
++}
++inline bool sameLocal(const QcomMssGlinkSample &a,const QcomMssGlinkSample &b) {
++    return a.part_offset==b.part_offset && a.part_size==b.part_size &&
++           a.desc_offset==b.desc_offset && a.tx_offset==b.tx_offset &&
++           a.size[0]==b.size[0] && a.size[1]==b.size[1];
++}
++inline bool sameSample(const QcomMssGlinkSample &a,const QcomMssGlinkSample &b) {
++    if (!sameLocal(a,b) || a.present!=b.present || a.rx_offset!=b.rx_offset || a.size[2]!=b.size[2]) return false;
++    for (unsigned i=0;i<4;++i) if (a.cursor[i]!=b.cursor[i]) return false;
++    return true;
++}
++template<class Port> State step(Session &s,Port &port) {
++    if (!coldOk(s.cold)) return State::NoCold;
++    if (!port.live()) return State::Epoch;
++    QcomMssGlinkSample r{};
++    int rc=port.snapshot(r);
++    if (rc==QcomSmemUnstable) return State::Wait;
++    if (rc || !sameLocal(s.cold,r)) return State::Epoch;
++    if (r.present==3 && !s.bound) return State::Wait;
++    if (r.present!=7 || r.size[2]!=16384 || !inside(r.rx_offset,r.size[2],r) ||
++        !separate(r.rx_offset,r.size[2],r.desc_offset,32) ||
++        !separate(r.rx_offset,r.size[2],r.tx_offset,r.size[1])) return State::Epoch;
++    if (s.bound && r.rx_offset!=s.ring.rx_offset) return State::Epoch;
++    const uint32_t txTail=r.cursor[0],txHead=r.cursor[1],rxTail=r.cursor[2],rxHead=r.cursor[3];
++    if ((txTail|txHead|rxTail|rxHead)&7u || txHead>=r.size[1] || rxHead>=r.size[2] ||
++        txHead!=s.txHead || rxTail!=s.rxTail || txTail>txHead || rxHead<rxTail ||
++        txTail<s.previousTxTail || rxHead<s.previousRxHead) return State::Epoch;
++    s.previousTxTail=txTail; s.previousRxHead=rxHead;
++    if (s.offers && s.peerVersion==1 && s.sentAck && s.matchingAck) {
++        if (txTail!=txHead) return State::Wait;
++        if (!port.inTime()) return State::Timeout;
++        return port.live() ? State::Agreed : State::Epoch;
++    }
++    if (rxTail==rxHead) return State::Wait;
++    const auto a=port.read(r.rx_offset+rxTail), features=port.read(r.rx_offset+rxTail+4);
++    const uint32_t cmd=a&0xffff, version=a>>16;
++    // A fresh baseline plus exactly one unsolicited peer VERSION excludes
++    // any pre-existing ACK from satisfying our own offer.
++    if (!s.bound && (rxTail || rxHead!=8 || cmd || version!=1)) return State::Missing;
++    if (cmd>1) { s.blockedCmd=cmd; return State::Blocked; }
++    if (version!=1) return State::Unsupported;
++    const bool initial=!s.bound;
++    const bool peerOffer=!initial && cmd==0;
++    if (cmd==1 && txTail<s.lastOfferHead) return State::Wait;
++    const bool counter=!initial && cmd==1 && features;
++    const bool tx=initial || peerOffer || counter;
++    const uint32_t txCmd=peerOffer ? 1u : 0u;
++    if ((!initial && !peerOffer && s.matchingAck) || (counter && s.offers>=3) ||
++        (peerOffer && s.sentAck>=3) || s.frames+unsigned(!initial)+unsigned(tx)>16) return State::Budget;
++    // All cursors start at zero. At most sixteen 8-byte control records
++    // are permitted, so no local producer or consumer can wrap this FIFO.
++    if (tx && (r.size[1]-(txHead-txTail)<24 || txHead+8>=r.size[1])) return State::Wait;
++    QcomMssGlinkSample checked{};
++    rc=port.snapshot(checked);
++    if (rc==QcomSmemUnstable) return State::Wait;
++    if (rc || !sameLocal(r,checked) || checked.present!=7 ||
++        checked.rx_offset!=r.rx_offset || checked.size[2]!=r.size[2] ||
++        checked.cursor[1]!=txHead || checked.cursor[2]!=rxTail ||
++        checked.cursor[0]<txTail || checked.cursor[3]<rxHead || !port.live()) return State::Epoch;
++    if (!sameSample(r,checked)) return State::Wait;
++    if (port.read(r.rx_offset+rxTail)!=a || port.read(r.rx_offset+rxTail+4)!=features) return State::Epoch;
++    if (!port.inTime()) return State::Timeout;
++    if (initial) { s.bound=true; s.ring=r; }
++    if (!initial) {
++        port.beforeConsume();
++        port.write(r.desc_offset+8,rxTail+8);
++        s.rxTail+=8;
++        s.record(false,cmd,version,features);
++        if (peerOffer) { s.peerVersion=version; s.peerFeatures=features; }
++        else if (!features) s.matchingAck=1;
++    }
++    // Publish RX consumption and TX payload before advertising a new TX
++    // head. The doorbell follows publication and never rewinds a cursor.
++    if (tx) {
++        port.write(r.tx_offset+txHead,(1u<<16)|txCmd);
++        port.write(r.tx_offset+txHead+4,0);
++        port.beforePublish();
++        port.write(r.desc_offset+4,txHead+8);
++        s.txHead+=8;
++        s.record(true,txCmd,1,0);
++        if (txCmd) ++s.sentAck; else { ++s.offers; s.lastOfferHead=s.txHead; }
++        port.kick();
++    }
++    return State::Wait;
++}
++}
+--- /dev/null
++++ b/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Included by Thor's PAS4 worker. No other worker writes these rings.
++static unsigned glinkVersionClaimed;
++static bool pasVersionSelected()
++{
++    IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
++    auto data=chosen ? OSDynamicCast(OSData,chosen->getProperty("thor-glink-version")) : nullptr;
++    uint32_t value=0;
++    if (data && data->getLength()==sizeof(value)) memcpy(&value,data->getBytesNoCopy(),sizeof(value));
++    if (chosen) chosen->release();
++    return value==1;
++}
++struct PasVersionPort {
++    QcomSmem smem;
++    volatile uint32_t *doorbell;
++    uint64_t deadline;
++    bool live() const {
++        uint32_t stop=0,word=0;
++        return !qcom_smem_mss_host_stop(&smem,&stop) && !stop &&
++               !qcom_smem_mss_inbound(&smem,&word) && (word&QcomMssReady) &&
++               !(word&(QcomMssFatal|QcomMssStopAck|QcomMssShutdownAck));
++    }
++    bool inTime() const { return mach_absolute_time()<deadline; }
++    int snapshot(QcomMssGlinkSample &s) const { return qcom_smem_mss_glink_snapshot(&smem,&s); }
++    uint32_t read(uint32_t at) const { return qcom_smem_read32(&smem,at); }
++    void write(uint32_t at,uint32_t v) const { qcom_smem_write32(&smem,at,v); }
++    void beforeConsume() const { __asm__ volatile("dmb osh" ::: "memory"); }
++    void beforePublish() const { __asm__ volatile("dmb oshst" ::: "memory"); }
++    void kick() const {
++        __asm__ volatile("dsb oshst" ::: "memory");
++        *doorbell=qcom_ipcc_id(2,QCOM_IPCC_SIGNAL_GLINK_QMP);
++        __asm__ volatile("dsb oshst" ::: "memory");
++    }
++};
++struct PasVersionTrial {
++    bool enabled{};
++    ThorMssVersion::Session session{};
++    ThorMssVersion::State final=ThorMssVersion::State::Missing;
++    bool run(IOMemoryMap *smem,IOMemoryMap *ipcc) {
++        using namespace ThorMssVersion;
++        PasVersionPort port{{reinterpret_cast<volatile uint8_t *>(smem->getVirtualAddress()),0x200000},
++            reinterpret_cast<volatile uint32_t *>(ipcc->getVirtualAddress()+QCOM_IPCC_SEND),0};
++        unsigned was=0;
++        if (!__atomic_compare_exchange_n(&glinkVersionClaimed,&was,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++            final=State::Epoch;
++            return port.live();
++        }
++        if (glinkCold.rc || !coldOk(glinkCold.data)) {
++            final=State::NoCold;
++            return port.live();
++        }
++        session.cold=glinkCold.data;
++        // A separate, explicitly selected trial keeps the remote started
++        // only for this bounded interval. Every exit rejoins PAS teardown.
++        clock_interval_to_deadline(250,NSEC_PER_MSEC,&port.deadline);
++        final=State::Timeout;
++        for (unsigned polls=0; polls<128 && port.inTime(); ++polls) {
++            const auto next=step(session,port);
++            if (next!=State::Wait) { final=next; break; }
++            if (port.inTime()) IOSleep(2);
++        }
++        return port.live();
++    }
++    void report() const {
++        if (!enabled) return;
++        const auto &s=session;
++        using State=ThorMssVersion::State;
++        const char *name=final==State::Agreed ? "agreed" : final==State::Epoch ? "epoch" :
++            final==State::Blocked ? "blocked" : final==State::Unsupported ? "unsupported" :
++            final==State::NoCold ? "no-cold" : final==State::Missing ? "evidence-missing" :
++            final==State::Budget ? "budget" : "timeout";
++        for (unsigned i=0;i<s.frames;++i) {
++            const auto &f=s.log[i];
++            IOLog("THOR GLINK V209: frame=%u op=%s cmd=%u version=%u features=%#x tx_head=%u rx_tail=%u\n",
++                  i+1,f.tx?"tx":"rx",f.cmd,f.version,f.features,f.txHead,f.rxTail);
++        }
++        IOLog("THOR GLINK V209: final=%s offer=%u peer_version=%u peer_features=%#x sent_ack=%u matching_ack=%u "
++              "frames=%u managed=%u tx_head=%u rx_tail=%u blocked_cmd=%u tx_tail=%u rx_head=%u\n",name,s.offers,s.peerVersion,
++              s.peerFeatures,s.sentAck,s.matchingAck,s.frames,unsigned(s.bound),s.txHead,s.rxTail,s.blockedCmd,s.previousTxTail,s.previousRxHead);
++    }
++};
+--- a/drivers/PongPower/ThorPas4Kernel.inc
++++ b/drivers/PongPower/ThorPas4Kernel.inc
+@@ -5,6 +5,8 @@
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include "ThorPas4Session.h"
++#include "ThorPasProbe.h"
++#include "ThorMssVersion.h"
+ 
+ extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+ using ThorPas4Write = bool (*)(void *, uint64_t, const uint8_t *, uint32_t);
+@@ -94,17 +96,27 @@
+     return ok;
+ }
+ 
+-static bool pasCommand(uint32_t cmd, Args args)
++static Result pasCommandResult(uint32_t cmd, Args args, bool &direct)
+ {
+     // Retain the v187 stage marker for release provenance; the V188 suffix is
+     // reserved for the new bounded-wait and admission states below.
+     IOLog("THOR PAS4 V187: state=submit cmd=%u\n",cmd);
+-    const auto r = ThorPas4::transact(args, pasInvoke, pasWait, pasSignal, [] { IOSleep(30); });
++    const auto r = ThorPas4::transact(args, [&](Args current) {
++        direct = current.function == args.function;
++        return pasInvoke(current);
++    }, pasWait, pasSignal, [] { IOSleep(30); });
+     IOLog("THOR PAS4 V187: cmd=%u smc=%lld service=%lld accepted=%u\n",cmd,(long long)r.status,
+           (long long)r.value,unsigned(!r.status && !r.value));
+-    if (r.status < -2000)
++    if (r.status <= -2001 && r.status >= -2006)
+         IOLog("THOR PAS4 V188: state=protocol-stopped ctx=%#llx a6=%#llx\n",
+               (unsigned long long)r.token,(unsigned long long)r.a6);
++    return r;
++}
++
++static bool pasCommand(uint32_t cmd, Args args)
++{
++    bool direct = false;
++    const auto r = pasCommandResult(cmd,args,direct);
+     return !r.status && !r.value;
+ }
+ 
+@@ -183,6 +195,130 @@
+           state, (unsigned long long)(elapsed / 1000000), samples);
+     return accepted;
+ }
++static bool pasProbeRequested()
++{
++    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++    auto p = chosen ? OSDynamicCast(OSData, chosen->getProperty("thor-pas4-probe")) : nullptr;
++    uint32_t value = 0;
++    if (p && p->getLength() == sizeof(value)) memcpy(&value,p->getBytesNoCopy(),sizeof(value));
++    if (chosen) chosen->release();
++    int arg = 0;
++    if (PE_parse_boot_argn("pas4trial", &arg, sizeof(arg))) return arg == 1;
++    return value == 1;
++}
++
++// No ownership is released after a failed or indeterminate secure call.
++// The dedicated test image never restarts the remote or registers a consumer.
++#include "ThorMssGlinkObserve.inc"
++#include "ThorMssVersionKernel.inc"
++
++struct PasProbeOps {
++    IOMemoryMap *smemMap, *mutexMap, *ipccMap;
++    uint32_t stopOffset;
++    PasVersionTrial version{};
++
++    bool changeStop(bool set) {
++        QcomSmem smem{reinterpret_cast<volatile uint8_t *>(smemMap->getVirtualAddress()),0x200000};
++        auto *mutex = reinterpret_cast<volatile uint32_t *>(mutexMap->getVirtualAddress());
++        int rc = QcomSmemUnstable;
++        if (pong_smem_lock(mutex)) {
++            uint32_t word = 0;
++            rc = set ? qcom_smem_mss_inbound(&smem,&word) : QcomSmemOk;
++            if (!rc && set && (word & (QcomMssStopAck | QcomMssShutdownAck | QcomMssFatal))) rc = QcomSmemInvalidSignal;
++            if (!rc) rc = qcom_smem_mss_owned_stop(&smem,&stopOffset,set ? 1 : 0);
++            if (!rc) {
++                auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
++                __asm__ volatile("dsb oshst" ::: "memory");
++                *send = qcom_ipcc_id(2, QCOM_IPCC_SIGNAL_SMP2P);
++                __asm__ volatile("dsb oshst" ::: "memory");
++            }
++            pong_smem_unlock(mutex);
++        }
++        IOLog("THOR PAS4 PROBE: stop=%s rc=%d\n",set?"assert":"clear",rc);
++        return rc == QcomSmemOk;
++    }
++    bool authenticate() { return pasCommand(QCOM_SCM_PAS_AUTH_AND_RESET,ThorPas4::authAndReset(4)); }
++    bool observeReady() {
++        const bool ready = pasWaitReady();
++        if (ready) pasGlinkPhase(GlinkPhase::Ready);
++        return ready && (!version.enabled || version.run(smemMap,ipccMap));
++    }
++    bool requestStop() { pasGlinkPhase(GlinkPhase::StopRequested); return changeStop(true); }
++    bool clearStop() { return changeStop(false); }
++    void waitStopAck() {
++        uint64_t deadline = 0; clock_interval_to_deadline(5,NSEC_PER_SEC,&deadline);
++        int host, remote; uint32_t stop, word;
++        do {
++            thorReadMssWords(smemMap,host,stop,remote,word);
++            if (host != QcomSmemOk || !stop || remote != QcomSmemOk || (word & (QcomMssFatal|QcomMssStopAck))) break;
++            IOSleep(20);
++        } while (mach_absolute_time() < deadline);
++        pasLogMss("probe-stop",host,stop,remote,word);
++    }
++    bool shutdown() {
++        pasGlinkPhase(GlinkPhase::Shutdown);
++        const Args args{qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_SHUTDOWN),
++                        qcom_scm_args(1,QCOM_SCM_VAL,0,0),4,0,0};
++        return ThorPasProbe::stopOwned([&](unsigned attempt) {
++            bool direct = false;
++            const auto r = pasCommandResult(QCOM_SCM_PAS_SHUTDOWN,args,direct);
++            const auto classification = ThorPasProbe::classifyShutdown(direct,r.status,r.value);
++            IOLog("THOR PAS4 STOP V207: attempt=%u direct=%u x0=%#llx x1=%#llx result=%s\n",
++                  attempt,unsigned(direct),(unsigned long long)r.status,(unsigned long long)r.value,
++                  classification == ThorPasProbe::StopResult::Confirmed ? "confirmed" :
++                  classification == ThorPasProbe::StopResult::ReturnedRefusal ? "returned-refusal" : "unknown");
++            return classification;
++        }, [](unsigned ms) { IOSleep(ms); });
++    }
++    bool loadOff() {
++        constexpr char off[64] = "{class: image, res: load_state, name: modem, val: off}";
++        bool published = false;
++        auto failure = thorAossRequest(off, published);
++        IOLog("THOR PAS4 PROBE: aoss-off=%s published=%u\n",failure ? failure : "acked",unsigned(published));
++        return !failure && published;
++    }
++};
++
++static void pasRunProbe()
++{
++    auto r = thorModemIccSnapshot();
++    const auto offset = __atomic_load_n(&pasFreshStop,__ATOMIC_ACQUIRE);
++    bool rails = false;
++    if (powerLock) {
++        IOLockLock(powerLock);
++        rails = true;
++        for (const auto &v : modemArc.votes)
++            rails = rails && v.known && v.retainedFloor && v.ack >= v.retainedFloor;
++        IOLockUnlock(powerLock);
++    }
++    const bool absent = r.diagnosticOnly && !r.authAllowed && r.baselineSources == 0 &&
++                        !__atomic_load_n(&modemIccHeld,__ATOMIC_ACQUIRE);
++    ThorPasProbe::Admission admission{true, bool(__atomic_load_n(&pasMethodsAvailable,__ATOMIC_ACQUIRE)), bool(offset),
++        r.description == ThorIccDescriptionState::Complete && r.validatedPlans == 3, rails, absent};
++    IOLog("THOR PAS4 PROBE: methods=%u fresh_stop=%u routes=%u rails=%u provider_absent=%u\n",
++          unsigned(admission.methods),unsigned(admission.newOutbound),unsigned(admission.routes),unsigned(rails),unsigned(absent));
++    if (!admission.allowed()) return;
++    auto smem = thorMapModemRange(0x80900000,0x200000);
++    auto mutex = smem ? thorMapModemRange(0x1f43000,0x1000) : nullptr;
++    auto ipcc = mutex ? thorMapModemRange(0x0ed18000,0x1000) : nullptr;
++    if (ipcc && pasCheckColdMss("probe-pre-auth")) {
++        PasProbeOps ops{smem,mutex,ipcc,offset};
++        ops.version.enabled=pasVersionSelected();
++        pasGlinkBegin(smem);
++        auto outcome = ThorPasProbe::run(ops);
++        pasGlinkReport();
++        ops.version.report();
++        IOLog("THOR PAS4 PROBE: final=%s rails=boot-retained carveout=boot-retained auth-retry=none shutdown-policy=cape-bounded\n",
++              outcome == ThorPasProbe::End::Stopped ? "shutdown-accepted-load-off" :
++              outcome == ThorPasProbe::End::AuthUnknown ? "auth-not-confirmed" :
++              outcome == ThorPasProbe::End::ShutdownUnknown ? "shutdown-not-confirmed" :
++              outcome == ThorPasProbe::End::StopBitUnconfirmed ? "shutdown-accepted-stop-bit-unconfirmed" : "shutdown-accepted-load-off-unconfirmed");
++    } else IOLog("THOR PAS4 PROBE: state=stop-transport-or-cold-owner-unavailable\n");
++    if (ipcc) ipcc->release();
++    if (mutex) mutex->release();
++    if (smem) smem->release();
++}
++
+ struct PasWindow {
+     IOMemoryMap *map;
+     uint64_t offset, bytes, file, zero;
+@@ -291,6 +427,11 @@
+     IOLog("THOR PAS4 V188: state=segments-loaded-owned file=%llu zero=%llu rc=0 "
+           "icc=deferred-no-inherited-baseline\n",
+         (unsigned long long)window.file,(unsigned long long)window.zero);
++    if (pasProbeRequested()) {
++        thorLogStagedBcm();
++        pasRunProbe();
++        return;
++    }
+     if (!thorModemIccHeld()) {
+         // Do not authenticate a modem while the shared APSS ICC baseline is
+         // unknown. Keep the PAS session, metadata and carveout owned for this
+--- /dev/null
++++ b/drivers/PongPower/ThorPasProbe.h
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++namespace ThorPasProbe {
++// Successful local characterization of the six resource paths is distinct
++// from registering an ICC writer. Only this one-shot diagnostic can use
++// Cape's absent-provider path and it requests no BCM transactions.
++struct Admission {
++    bool requested, methods, newOutbound, routes, railsHeld, noProvider;
++    bool allowed() const { return requested && methods && newOutbound && routes && railsHeld && noProvider; }
++};
++
++enum class End { AuthUnknown, ShutdownUnknown, OffUnknown, StopBitUnconfirmed, Stopped };
++template<class Ops> End run(Ops &ops)
++{
++    // Missing ACK or FATAL cannot invalidate ownership established by a
++    // successful AUTH. Always issue one owned SHUTDOWN on that path.
++    if (!ops.authenticate()) return End::AuthUnknown;
++    bool ready = ops.observeReady();
++    bool stopSent = ready && ops.requestStop();
++    bool cleared = true;
++    if (stopSent) { ops.waitStopAck(); cleared = ops.clearStop(); }
++    bool shut = ops.shutdown();
++    if (!shut) return End::ShutdownUnknown;
++    if (!ops.loadOff()) return End::OffUnknown;
++    return cleared ? End::Stopped : End::StopBitUnconfirmed;
++}
++}
++
++namespace ThorPasProbe {
++enum class StopResult { Confirmed, ReturnedRefusal, Unknown };
++
++// Cape sets free_after_auth_reset, which selects 100 ms x 50 shutdown
++// retries in its downstream remoteproc driver. This probe uses that policy
++// only for the completed shutdown response reproduced on this board.
++template<class Submit, class Delay>
++bool stopOwned(Submit submit, Delay delay)
++{
++    constexpr unsigned retryLimit = 50;
++    for (unsigned attempt = 1; attempt <= 1 + retryLimit; ++attempt) {
++        const auto state = submit(attempt);
++        if (state == StopResult::Confirmed) return true;
++        if (state != StopResult::ReturnedRefusal || attempt == 1 + retryLimit) return false;
++        delay(100);
++    }
++    return false;
++}
++
++inline StopResult classifyShutdown(bool direct, int64_t raw, uint64_t service)
++{
++    if (raw == 0 && service == 0) return StopResult::Confirmed;
++    constexpr int32_t observed = -3145800; // observed PAS SHUTDOWN x0 low 32 = 0xffcfffb8.
++    if (direct && !service && (raw == observed || raw == int64_t(uint32_t(observed))))
++        return StopResult::ReturnedRefusal;
++    return StopResult::Unknown;
++}
++}

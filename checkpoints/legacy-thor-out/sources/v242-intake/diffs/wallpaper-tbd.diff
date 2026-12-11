@@ -1,0 +1,11 @@
+--- v241-unified/prepare/wallpaper/stubs/MobileGestalt.framework/MobileGestalt.tbd	2026-11-27 01:25:40
++++ v242-unified/prepare/wallpaper/stubs/MobileGestalt.framework/MobileGestalt.tbd	2026-11-27 10:37:40
+@@ -1,7 +1,7 @@
+ --- !tapi-tbd
+ tbd-version:     4
+ targets:         [ arm64-ios, arm64e-ios ]
+-install-name:    '/System/Library/PrivateFrameworks/MobileGestalt.framework/MobileGestalt'
++install-name:    '/usr/lib/libMobileGestalt.dylib'
+ current-version: 1
+ compatibility-version: 1
+ exports:

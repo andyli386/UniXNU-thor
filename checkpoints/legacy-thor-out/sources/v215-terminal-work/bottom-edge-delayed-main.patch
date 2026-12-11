@@ -1,0 +1,263 @@
+--- a/console-v205.c
++++ b/console-v205.c
+@@ -83,7 +83,7 @@
+ 
+     struct swipe_channel channel;
+     struct swipe_stream stream = {0}, return_stream = {0};
+-    struct return_packet terminal = {.channel=&channel};
++    struct return_packet terminal = {.channel=&channel,.edge_token=-1};
+     bool monitor = swipe_channel_init(&channel, "runningboardd");
+     if (monitor) swipe_start_record(&channel);
+     struct console_packet packet;
+@@ -138,6 +138,7 @@
+                         return_flush(&terminal);
+                     }
+                     terminal.state=(struct return_tail){0};
++                    terminal.edge=(struct edge_source){0};
+                 }
+                 if (dprintf(file, "\nPong console capture GAP expected=%llu start=%llu\n",
+                             (unsigned long long)cursor,
+--- /dev/null
++++ b/edge_main.h
+@@ -0,0 +1,40 @@
++#ifndef THOR_EDGE_MAIN_H
++#define THOR_EDGE_MAIN_H
++/* Input is the same ordered, complete-line kernel console stream as swipe_watch.
++ * A completed bottom-edge contact is an observation, not a completed Home action. */
++struct edge_down { uint64_t at,id,x,y; unsigned pid; };
++struct edge_source {
++    struct focus_target foreground;
++    struct edge_down finger[16];
++};
++static uint64_t edge_line(struct edge_source *s,const char *line,uint64_t now) {
++    uint64_t at,pid,fg,type,id,finger,x,y,bits,sent;
++    const char *tag=strstr(line,"THOR APP ROLE V205: ");
++    if (tag) {
++        if (swipe_field(tag," at_us=",&at) && swipe_field(tag," pid=",&pid) &&
++            pid<=focus_pid_mask && swipe_field(tag," foreground=",&fg) && fg<=1)
++            (void)focus_target_update(&s->foreground,at,(unsigned)pid,(int)fg);
++        return 0;
++    }
++    tag=strstr(line,"Pong Touch: edge ");
++    if (!tag || !swipe_field(tag," event_us=",&at) || !at || at>now || now-at>1000000 ||
++        !swipe_field(tag," type=",&type) || !swipe_field(tag," contact=",&id) || !id ||
++        !swipe_field(tag," finger=",&finger) || finger>=16 ||
++        !swipe_field(tag," x=",&x) || x>65535 || !swipe_field(tag," y=",&y) || y>65535 ||
++        !swipe_field(tag," edge_bits=",&bits) || !swipe_field(tag," sent=",&sent) || sent!=1) return 0;
++    struct edge_down *d=&s->finger[finger];
++    if (type==1) {
++        *d=(struct edge_down){0};
++        if ((bits&8) && y>=61440 && s->foreground.pid && s->foreground.at<=at)
++            *d=(struct edge_down){at,id,x,y,s->foreground.pid};
++        return 0;
++    }
++    if (type!=3 || d->id!=id || at<=d->at) return 0;
++    struct edge_down down=*d;
++    *d=(struct edge_down){0};
++    int dy=(int)down.y-(int)y, dx=(int)x-(int)down.x;
++    if (at-down.at>1000000 || dy<1024 || dy<abs(dx)) return 0;
++    struct focus_target origin={.at=at,.pid=down.pid};
++    return focus_word(&origin);
++}
++#endif
+--- /dev/null
++++ b/edge_witness.h
+@@ -0,0 +1,138 @@
++#ifndef THOR_EDGE_WITNESS_H
++#define THOR_EDGE_WITNESS_H
++#include <dispatch/dispatch.h>
++#include <stdatomic.h>
++
++static atomic_uint edge_main_port;
++static void edge_register_main(void) {
++    if (!atomic_load_explicit(&edge_main_port,memory_order_relaxed)) {
++        /* Only called on the dispatch main queue. Hold one send right for this process lifetime. */
++        atomic_store_explicit(&edge_main_port,mach_thread_self(),memory_order_release);
++    }
++}
++static void edge_precache(void *unused) {
++    (void)unused;
++    edge_register_main();
++}
++struct edge_pc { uint64_t pc,lr; int kr; };
++static struct edge_pc edge_read_main(void) {
++    struct edge_pc sample={.kr=KERN_INVALID_NAME};
++    mach_port_t main=atomic_load_explicit(&edge_main_port,memory_order_acquire);
++    if (!main) return sample;
++    arm_thread_state64_t st={0};
++    mach_msg_type_number_t n=ARM_THREAD_STATE64_COUNT;
++    sample.kr=thread_get_state(main,ARM_THREAD_STATE64,(thread_state_t)&st,&n);
++    if (sample.kr==KERN_SUCCESS) {
++        sample.pc=arm_thread_state64_get_pc(st);
++        sample.lr=arm_thread_state64_get_lr(st);
++    }
++    return sample;
++}
++
++struct edge_probe {
++    uint64_t window, next, ping, first, for_word, retry;
++    bool pending,reported;
++    struct edge_pc first_pc;
++    atomic_bool acknowledged;
++};
++static void edge_ack(void *ctx) {
++    struct edge_probe *s=ctx;
++    edge_register_main();
++    atomic_store_explicit(&s->acknowledged,true,memory_order_release);
++}
++static void edge_accept(struct edge_probe *s,uint64_t word,uint64_t now) {
++    uint64_t up=word>>focus_pid_bits;
++    if (!(word&focus_pid_mask) || !up || word<=s->window || now<up || now-up>1000000) return;
++    s->window=word; s->next=now;
++}
++/* One outstanding callback, including after a timeout. Old acks cannot clear a new probe.
++ * The window rechecks through one second so an early successful callback does not mask a later stall. */
++static void edge_tick(struct edge_probe *s,uint64_t now,int journal) {
++    if (s->pending && atomic_load_explicit(&s->acknowledged,memory_order_acquire))
++        s->pending=false;
++    if (!s->pending && s->window && now>=s->next && now>=(s->window>>focus_pid_bits) &&
++        now-(s->window>>focus_pid_bits)<=1000000 && (!s->reported || s->for_word!=s->window)) {
++        s->pending=true; s->reported=false; s->first=0; s->retry=0; s->for_word=s->window;
++        s->next=now+150000;
++        atomic_store_explicit(&s->acknowledged,false,memory_order_relaxed);
++        dispatch_async_f(dispatch_get_main_queue(),s,edge_ack);
++        s->ping=capture_event_us();
++        return;
++    }
++    if (!s->pending || s->reported || now<s->ping || now-s->ping<100000) return;
++    if (!s->first) {
++        struct edge_pc first=edge_read_main();
++        if (atomic_load_explicit(&s->acknowledged,memory_order_acquire)) return;
++        s->first_pc=first; s->first=capture_event_us();
++        return;
++    }
++    if (now<s->first || now-s->first<100000 || now<s->retry) return;
++    struct edge_pc second=edge_read_main();
++    uint64_t sample=capture_event_us();
++    if (atomic_load_explicit(&s->acknowledged,memory_order_acquire)) return;
++    char line[thor_line_max+1];
++    int n=snprintf(line,sizeof(line),"thor-edge-main stage=queue-delayed up_us=%llu app_pid=%u ping_us=%llu first_us=%llu sample_us=%llu kr=%d/%d pc=%llx/%llx lr=%llx/%llx\n",
++        (unsigned long long)(s->for_word>>focus_pid_bits),(unsigned)(s->for_word&focus_pid_mask),
++        (unsigned long long)s->ping,(unsigned long long)s->first,(unsigned long long)sample,
++        s->first_pc.kr,second.kr,(unsigned long long)s->first_pc.pc,(unsigned long long)second.pc,
++        (unsigned long long)s->first_pc.lr,(unsigned long long)second.lr);
++    if (n>0 && (size_t)n<sizeof(line))
++        s->reported=thor_stall_write(journal,line,(size_t)n);
++    /* A transient storage failure retries at bounded intervals. */
++    if (!s->reported) s->retry=sample+250000;
++}
++/* Wake for the next measurement, not once per display frame. A reported
++ * unacknowledged probe stays resident until a later gesture or notification. */
++static int edge_timeout(const struct edge_probe *s,uint64_t now) {
++    uint64_t deadline;
++    if (s->pending && !s->reported) {
++        deadline=(s->first?s->first:s->ping)+100000;
++        if (deadline<s->retry) deadline=s->retry;
++    } else {
++        uint64_t up=s->window>>focus_pid_bits;
++        if (!up || now<up || now-up>1000000 || (s->reported && s->for_word==s->window))
++            return -1;
++        deadline=s->pending?now+100000:s->next;
++        if (deadline>up+1000000) return -1;
++    }
++    if (deadline<=now) return 0;
++    return (int)((deadline-now+999)/1000);
++}
++struct edge_worker { int journal; char key[100]; };
++static void *edge_consume(void *ctx) {
++    struct edge_worker *w=ctx;
++    static struct edge_probe probe;
++    for (;;) {
++        int token=-1,fd=-1;
++        if (notify_register_file_descriptor(w->key,&fd,0,&token)!=NOTIFY_STATUS_OK) { sleep(1); continue; }
++        for (;;) {
++            uint64_t now=capture_event_us(),word=0;
++            if (notify_get_state(token,&word)==NOTIFY_STATUS_OK) edge_accept(&probe,word,now);
++            edge_tick(&probe,now,w->journal);
++            int timeout=edge_timeout(&probe,capture_event_us());
++            struct pollfd watched={.fd=fd,.events=POLLIN};
++            int rc=poll(&watched,1,timeout);
++            if (!rc || (rc<0 && errno==EINTR)) continue;
++            uint32_t wake;
++            if (rc>0 && (watched.revents&POLLIN) && read(fd,&wake,sizeof(wake))==sizeof(wake)) continue;
++            notify_cancel(token);
++            break;
++        }
++    }
++    return NULL;
++}
++static void edge_key(char key[100],const char *boot) {
++    snprintf(key,100,"com.pong.thor.edge-main.%s",boot);
++}
++static bool edge_start(int journal,const char *boot) {
++    static struct edge_worker w;
++    if (journal<0) return false;
++    w.journal=journal;
++    edge_key(w.key,boot);
++    pthread_t thread;
++    if (pthread_create(&thread,NULL,edge_consume,&w)) return false;
++    pthread_detach(thread);
++    dispatch_async_f(dispatch_get_main_queue(),NULL,edge_precache);
++    return true;
++}
++#endif
+--- a/return_runtime.h
++++ b/return_runtime.h
+@@ -1,6 +1,7 @@
+ #ifndef THOR_RETURN_RUNTIME_H
+ #define THOR_RETURN_RUNTIME_H
+ #include "return_tail.h"
++#include "edge_main.h"
+ struct return_record {
+     struct return_tail sample;
+     const char *stage;
+@@ -8,6 +9,8 @@
+ };
+ struct return_packet {
+     struct return_tail state;
++    struct edge_source edge;
++    int edge_token;
+     struct return_record records[8];
+     unsigned count, omitted;
+     uint64_t now, announced;
+@@ -23,6 +26,17 @@
+ }
+ static void return_received(const char *line,void *arg) {
+     struct return_packet *p=arg;
++    uint64_t word=edge_line(&p->edge,line,p->now);
++    if (word) {
++        char key[100];
++        edge_key(key,p->channel->boot);
++        if (p->edge_token<0) {
++            int token;
++            if (notify_register_check(key,&token)==NOTIFY_STATUS_OK) p->edge_token=token;
++        }
++        if (p->edge_token>=0 && notify_set_state(p->edge_token,word)==NOTIFY_STATUS_OK)
++            (void)notify_post(key);
++    }
+     return_line(&p->state,line,p->now,return_collect,p);
+ }
+ static void return_flush(struct return_packet *p) {
+--- a/swipe_runtime.h
++++ b/swipe_runtime.h
+@@ -129,6 +129,7 @@
+     bool saved=thor_swipe_snapshot(c->role,c->boot,event,reason);
+     swipe_record(c,saved?"stack-complete":"stack-failed",event,reason,0,0,capture_event_us(),NULL);
+ }
++#include "edge_witness.h"
+ #include "local_health.h"
+ #include "target_runtime.h"
+ static void swipe_publish(enum swipe_reason reason,const struct swipe_monitor *s,uint64_t observed,void *arg)
+@@ -204,10 +205,11 @@
+     static struct local_health health;
+     struct thor_loaded_state images={0};
+     bool board=!strcmp(role,"backboardd");
+-    bool started=false,check_focus=true;
++    bool started=false,check_focus=true,edge_started=false;
+     struct focus_followup focus={0};
+     struct target_schedule targets[2]={0};
+     for (;;) {
++        if (!edge_started) edge_started=edge_start(c.fd,c.boot);
+         if (!started) {
+             void (*start_snapshot)(const char *)=dlsym(RTLD_DEFAULT,"pong_boot_snapshot_start");
+             if (start_snapshot) {start_snapshot(role); started=true;}

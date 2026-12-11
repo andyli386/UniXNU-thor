@@ -1,0 +1,48 @@
+--- a/device/drivers/NativeUfs/ModemFirmwareAccess.h
++++ b/device/drivers/NativeUfs/ModemFirmwareAccess.h
+@@ -384,6 +384,33 @@
+   return result;
+ }
+ 
++// Sample only the always-on GCC block. Reading PARF, DBI or endpoint BARs
++// before the PCIe power/clock sequence is complete can fault the interconnect.
++static void thorWifiObservePcieClocks()
++{
++  constexpr uint64_t gccPcie0Page = 0x0017b000;
++  constexpr unsigned pageBytes = 4096;
++  IODeviceMemory *memory = IODeviceMemory::withRange(gccPcie0Page, pageBytes);
++  IOMemoryMap *map = memory ?
++      memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
++  if (memory) memory->release();
++  const auto address = map && map->getLength() == pageBytes ? map->getVirtualAddress() : 0;
++  if (address) {
++    const auto *registers = reinterpret_cast<const volatile uint32_t *>(address);
++    // GCC base 0x100000, PCIe0 GDSCR 0x7b004 and the four CBCR halt registers.
++    const uint32_t gdsc = registers[0x04 / 4];
++    const uint32_t ahb = registers[0x30 / 4];
++    const uint32_t master = registers[0x28 / 4];
++    const uint32_t slave = registers[0x20 / 4];
++    const uint32_t pipe = registers[0x3c / 4];
++    IOLog("THOR WLAN V221: pcie0=gcc-observed gdsc=0x%x cfg-ahb=0x%x master-axi=0x%x slave-axi=0x%x pipe=0x%x\n",
++          gdsc, ahb, master, slave, pipe);
++  } else {
++    IOLog("THOR WLAN V221: pcie0=gcc-map-unavailable\n");
++  }
++  if (map) map->release();
++}
++
+ // Use the existing verified, read-only GPT lease on the low-priority worker.
+ // No additional GPT owner or kernel-resident copy of the firmware is needed.
+ static void thorWifiFirmwareVerify(ModemFirmwareProbe &probe)
+@@ -448,8 +475,10 @@
+           'a' + slot, state, static_cast<unsigned long long>(metadataPhysical),
+           metadataPhysical ? sizeof(probe->metadata.mdt) : size_t(0));
+   }
+-  if (gptAdmitted)
++  if (gptAdmitted) {
++    thorWifiObservePcieClocks();
+     thorWifiFirmwareVerify(*probe);
++  }
+   modemFirmwareFinish(probe);
+   // Staging sets its output address only after readback of the whole image.
+   if (metadataPhysical) {

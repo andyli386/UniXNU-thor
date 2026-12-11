@@ -1,0 +1,265 @@
+--- a/build-settings-trace.sh
++++ b/build-settings-trace.sh
+@@ -7,7 +7,7 @@
+ trap 'rm -rf "$tmp"' EXIT
+ xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -Os -dynamiclib -Wall -Wextra -Werror \
+   -Wl,-no_fixup_chains -install_name /pong/libpong-settings-v185.dylib \
+-  -lobjc -framework UIKit -framework Foundation -fblocks settings_trace18.c navigation_completion185.m general_prefetch223.m -o "$tmp/libpong-settings-v185.dylib"
++  -lobjc -framework UIKit -framework Foundation -fblocks settings_trace18.c navigation_completion185.m general_prefetch223.m window_cpu223.m -o "$tmp/libpong-settings-v185.dylib"
+ codesign --force --sign - --pagesize 4096 "$tmp/libpong-settings-v185.dylib"
+ codesign --verify --strict "$tmp/libpong-settings-v185.dylib"
+ xcrun dyld_info -validate_only "$tmp/libpong-settings-v185.dylib"
+--- a/settings_trace18.c
++++ b/settings_trace18.c
+@@ -5,6 +5,7 @@
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include "navigation_completion185.h"
++#include "window_cpu223.h"
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
+ #include <objc/runtime.h>
+@@ -91,6 +92,8 @@
+     bool owns_thread;
+     thread_t source_thread;
+     uint64_t nav_started_us, nav_native_end_us;
++    struct window_cpu_receipt window_cpu;
++    bool window_cpu_reported; /* trace_queue only */
+     _Atomic(uint64_t) nav_result;
+     unsigned nav_printed; /* accessed only by trace_queue */
+     _Atomic(bool) watchdog_ran;
+@@ -106,6 +109,7 @@
+ {
+     return (uint64_t)((__uint128_t)mach_absolute_time() * timebase.numer / timebase.denom / 1000);
+ }
++uint64_t settings_trace_uptime223(void) { return uptime_us(); }
+ static dispatch_queue_t trace_queue;
+ static struct trace_span spans[TRACE_SPANS];
+ static _Atomic(unsigned) nav_used, data_used;
+@@ -236,6 +240,16 @@
+         span->sequence, span->method == NAV_PUSH ? "push" : "pop", span->nav_started_us,
+         span->nav_native_end_us, result >> 3, names[outcome], span->thread_id, span->target_class);
+     report(line, n);
++    if (span->window_cpu.touch_us && !span->window_cpu_reported) {
++        const struct window_cpu_receipt *r=&span->window_cpu;
++        span->window_cpu_reported=true;
++        n=snprintf(line,sizeof(line),TRACE_PREFIX
++            "windowcpu223 id=%u tid=%" PRIu64 " ui_touch_us=%" PRIu64 " window_us=%" PRIu64
++            " push_us=%" PRIu64 " main_cpu_us=%" PRId64 " send_wall_us=%" PRId64
++            " send_cpu_us=%" PRId64 " in_window=%u", span->sequence,span->thread_id,
++            r->touch_us,r->window_us,span->nav_started_us,r->cpu_us,r->send_wall_us,r->send_cpu_us,r->in_window);
++        report(line,n);
++    }
+ }
+ 
+ static void navigation_finished(void *context, enum navigation_outcome outcome)
+@@ -302,8 +316,11 @@
+         span->thread_id = main_tid;
+     else
+         (void)pthread_threadid_np(NULL, &span->thread_id);
+-    if (navigation)
++    if (navigation) {
+         span->nav_started_us = uptime_us();
++        if(method==NAV_PUSH)match_window_cpu223(span->nav_started_us,&span->window_cpu);
++        if(slot+1==TRACE_NAV_SPANS)stop_window_cpu223();
++    }
+     span->started_ms = monotonic_ms();
+     span->main = on_main;
+     span->source_thread = on_main ? main_thread : mach_thread_self();
+@@ -466,6 +483,21 @@
+         dispatch_async_f(trace_queue, (void *)added, installed_report);
+ }
+ 
++static void window_status223(void *context)
++{
++    char line[256];
++    int n=snprintf(line,sizeof(line),TRACE_PREFIX "windowcpu223 observer=%s budget=32",
++                   context?"armed":"unavailable");
++    report(line,n);
++}
++
++static void install_window223(void *unused)
++{
++    (void)unused;
++    bool armed=install_window_cpu223();
++    dispatch_async_f(trace_queue,armed?(void *)(uintptr_t)1:NULL,window_status223);
++}
++
+ static void image_added(const struct mach_header *header, intptr_t slide)
+ {
+     (void)slide;
+@@ -484,6 +516,8 @@
+                 if (memcmp(identity->uuid, images[j].uuid, sizeof(identity->uuid)))
+                     continue;
+                 atomic_store_explicit(&qualified[j], true, memory_order_release);
++                if (j == UIKIT_IMAGE)
++                    dispatch_async_f(dispatch_get_main_queue(), NULL, install_window223);
+                 if (j == ABOUT_IMAGE && (header->flags & MH_DYLIB_IN_CACHE))
+                     prepare_general_when_active(header);
+                 install_methods(NULL);
+--- /dev/null
++++ b/window_cpu223.h
+@@ -0,0 +1,15 @@
++#ifndef THOR_WINDOW_CPU223_H
++#define THOR_WINDOW_CPU223_H
++#include <stdint.h>
++#include <stdbool.h>
++#define THOR_WINDOW_LOCAL __attribute__((visibility("hidden")))
++struct window_cpu_receipt {
++    uint64_t touch_us, window_us;
++    int64_t cpu_us, send_wall_us, send_cpu_us;
++    unsigned in_window;
++};
++THOR_WINDOW_LOCAL bool install_window_cpu223(void);
++THOR_WINDOW_LOCAL void match_window_cpu223(uint64_t push_us, struct window_cpu_receipt *result);
++THOR_WINDOW_LOCAL void stop_window_cpu223(void);
++THOR_WINDOW_LOCAL uint64_t settings_trace_uptime223(void);
++#endif
+--- /dev/null
++++ b/window_cpu223.m
+@@ -0,0 +1,145 @@
++#include "window_cpu223.h"
++#ifndef THOR_WINDOW_HOST
++#import <UIKit/UIKit.h>
++#else
++#import <Foundation/Foundation.h>
++typedef long UIEventType,UITouchPhase;
++enum { UIEventTypeTouches=0, UITouchPhaseEnded=3 };
++@class UIWindow, UIEvent;
++@interface UITouch:NSObject
++@property(nonatomic,assign) UIWindow *window;
++@property(nonatomic,assign) UITouchPhase phase;
++@property(nonatomic,assign) NSTimeInterval timestamp;
++@end
++@interface UIEvent:NSObject
++@property(nonatomic,assign) UIEventType type;
++@property(nonatomic,retain) NSSet *allTouches;
++@end
++@interface UIWindow:NSObject
++-(void)sendEvent:(UIEvent *)event;
++@end
++#endif
++#import <objc/runtime.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++enum { WindowBudget=32 };
++static const uint64_t MaxAgeUs=500000;
++typedef void (*WindowSend)(UIWindow *,SEL,UIEvent *);
++static _Atomic(WindowSend) previousWindow;
++static unsigned accepted,depth;
++static bool stopped;
++static uint64_t lastTimestamp;
++static struct {
++    uint64_t timestamp,start,cpu,end,end_cpu;
++} pending;
++
++#ifndef THOR_WINDOW_HOST
++static uint64_t cpu_clock(void)
++{
++    struct timespec ts;
++    if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)!=0 || ts.tv_sec<0 ||
++       ts.tv_nsec<0 || ts.tv_nsec>=1000000000L) return UINT64_MAX;
++    return (uint64_t)ts.tv_sec*1000000+(uint64_t)ts.tv_nsec/1000;
++}
++#else
++static uint64_t cpu_clock(void);
++#endif
++
++static int64_t delta_us(uint64_t a,uint64_t b)
++{
++    return a==UINT64_MAX || b==UINT64_MAX || b<a || b-a>INT64_MAX ? -1:(int64_t)(b-a);
++}
++
++static void observe_window(UIWindow *window,SEL selector,UIEvent *event)
++{
++    WindowSend send=atomic_load_explicit(&previousWindow,memory_order_acquire);
++    if(!pthread_main_np() || stopped || !event || event.type!=UIEventTypeTouches) {
++        send(window,selector,event);
++        return;
++    }
++    // Any intervening touch invalidates the previous association, including
++    // a nested dispatch, a second finger or delivery to another window.
++    pending.start=0;
++    if(accepted>=WindowBudget) {
++        send(window,selector,event);
++        return;
++    }
++    uint64_t stamp=0;
++    if(!depth) {
++        NSSet *touches=event.allTouches;
++        UITouch *touch=touches.count==1?touches.anyObject:nil;
++        if(touch && touch.window==window && touch.phase==UITouchPhaseEnded) {
++            double t=touch.timestamp;
++            if(t>0 && t<315360000)stamp=(uint64_t)(t*1000000);
++            if(stamp && stamp>lastTimestamp) {
++                lastTimestamp=stamp;
++                ++accepted;
++                pending.timestamp=stamp;
++                pending.start=settings_trace_uptime223();
++                pending.cpu=cpu_clock();
++                pending.end=0;
++                pending.end_cpu=UINT64_MAX;
++            } else stamp=0;
++        }
++    }
++    ++depth;
++    bool returned=false;
++    @try {
++        send(window,selector,event);
++        returned=true;
++    } @finally {
++        --depth;
++        if(!returned)pending.start=0;
++        if(returned && stamp && pending.start && pending.timestamp==stamp) {
++            pending.end_cpu=cpu_clock();
++            pending.end=settings_trace_uptime223();
++        }
++    }
++}
++
++void match_window_cpu223(uint64_t push_us,struct window_cpu_receipt *out)
++{
++    if(!pthread_main_np() || !out || !pending.start) return;
++    uint64_t start=pending.start;
++    pending.start=0;
++    if(depth>1 || push_us<start || push_us-start>MaxAgeUs) return;
++    uint64_t now=cpu_clock();
++    out->touch_us=pending.timestamp;
++    out->window_us=start;
++    out->cpu_us=delta_us(pending.cpu,now);
++    bool ended=pending.end>=start && pending.end<=push_us && !depth;
++    out->send_wall_us=ended?(int64_t)(pending.end-start):-1;
++    out->send_cpu_us=ended?delta_us(pending.cpu,pending.end_cpu):-1;
++    out->in_window=depth!=0;
++}
++void stop_window_cpu223(void)
++{
++    if(pthread_main_np()) {stopped=true;pending.start=0;}
++}
++
++bool install_window_cpu223(void)
++{
++    if(!pthread_main_np()) return false;
++    if(atomic_load_explicit(&previousWindow,memory_order_acquire)) return true;
++    Class cls=objc_lookUpClass("UIWindow");
++    SEL sel=@selector(sendEvent:);
++    Method method=cls?class_getInstanceMethod(cls,sel):NULL;
++    if(!method || method==class_getInstanceMethod(class_getSuperclass(cls),sel) ||
++       method_getNumberOfArguments(method)!=3) return false;
++    char ret[8]={0},arg[8]={0};
++    method_getReturnType(method,ret,sizeof ret);
++    method_getArgumentType(method,2,arg,sizeof arg);
++    if(ret[0]!='v' || arg[0]!='@')return false;
++    // Installation and qualifying deliveries take place on the main thread.
++    // The old Settings observer wraps UIApplication; this hook stays on its window.
++    WindowSend previous=(WindowSend)method_getImplementation(method);
++    if(!previous || (IMP)previous==(IMP)observe_window)return false;
++    atomic_store_explicit(&previousWindow,previous,memory_order_release);
++    (void)method_setImplementation(method,(IMP)observe_window);
++    return true;
++}

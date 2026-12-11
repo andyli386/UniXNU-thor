@@ -1,0 +1,96 @@
+--- a/drivers/PongPower/ThorActiveTcs.h
++++ b/drivers/PongPower/ThorActiveTcs.h
+@@ -12,9 +12,9 @@
+     uint32_t version = 0, caps = 0, irqMask = 0, pending = 0;
+     unsigned idleMask = 0, enabledMask = 0, armedMask = 0;
+     bool retained = false;
+-    // Only a read can leave an entry here. Do not reuse its slot or target
+-    // after an ambiguous response. ACTIVE0 stays available to GPU/board votes.
+-    uint32_t pendingRead[3]{};
++    // An ADSP command can leave an entry here. Do not reuse its slot or
++    // resource after an ambiguous result. GPU/board votes retain ACTIVE0.
++    uint32_t pendingArc[3]{};
+     int selected = -1;
+ 
+     template<class Io>
+@@ -24,8 +24,9 @@
+     }
+ 
+     template<class Io>
+-    const char *transfer(Io &io, uint32_t address, uint32_t value, uint32_t *response)
++    const char *transfer(Io &io, uint32_t address, uint32_t value, uint32_t *response, bool adspWrite = false)
+     {
++        const bool scoped = response || adspWrite;
+         selected = -1;
+         if (retained) return "prior-transaction-retained";
+         caps = io.read(0xc);
+@@ -35,8 +36,8 @@
+         if (major == 0 || major >= 3 || ((caps >> 12) & 63) < 8 || !commands || commands > 16)
+             return "layout-unverified";
+ 
+-        if (address && (pendingRead[1] == address || pendingRead[2] == address))
+-            return "prior-read-address-quarantined";
++        if (address && (pendingArc[1] == address || pendingArc[2] == address))
++            return "prior-arc-address-quarantined";
+         pending = io.read(irqStatus);
+         irqMask = io.read(irqEnable);
+         idleMask = enabledMask = armedMask = 0;
+@@ -48,12 +49,12 @@
+             if (idle) idleMask |= 1u << id;
+             if (enabled) enabledMask |= 1u << id;
+             if (ctl & ~mode) armedMask |= 1u << id;
+-            if (enabled >> commands || (!idle && !enabled && !pendingRead[id])) return "active-state-unverified";
++            if (enabled >> commands || (!idle && !enabled && !pendingArc[id])) return "active-state-unverified";
+             for (unsigned i = 0; i < commands; ++i) {
+                 if ((enabled & (1u << i)) && io.read(b + 0x34 + 20 * i) == address)
+                     return "active-address-in-use";
+             }
+-            if (selected < 0 && !pendingRead[id] && (!response || id != 0) && idle && !enabled && !(pending & (1u << id)) && !(ctl & ~mode))
++            if (selected < 0 && !pendingArc[id] && (!scoped || id != 0) && idle && !enabled && !(pending & (1u << id)) && !(ctl & ~mode))
+                 selected = int(id);
+         }
+         if (selected < 0) return "no-empty-active-slot";
+@@ -63,14 +64,14 @@
+             return "active-slot-changed";
+         const unsigned oldWait = io.read(b + 0x10);
+         const bool irqWasEnabled = (io.read(irqEnable) & bit) != 0;
+-        // A failed write can have changed a rail. Preserve the write sender's
+-        // original fail-closed policy. A read cannot change the rail: quarantine
+-        // only its slot and target. Never abort or reuse an unfinished command.
+-        if (response) pendingRead[selected] = address;
++        // ADSP uses distinct cmd-db resources. A scoped failure retains its
++        // slot and target, including any unconfirmed change to that rail.
++        // Legacy writes keep their original sender-wide uncertain state.
++        if (scoped) pendingArc[selected] = address;
+         else retained = true;
+-        unsigned readDelays = 0;
++        unsigned arcDelays = 0;
+         auto pause = [&]() {
+-            if (response && readDelays++ >= 200) return false;
++            if (scoped && arcDelays++ >= 200) return false;
+             io.delay();
+             return true;
+         };
+@@ -100,7 +101,7 @@
+             const unsigned status = io.read(b + 0x3c);
+             const bool idle = io.read(b + 0x18) != 0;
+             if (!idle || (status & completed) != completed) progressed = true;
+-            else if ((!response && progressed) || (io.read(irqStatus) & bit)) {
++            else if ((!scoped && progressed) || (io.read(irqStatus) & bit)) {
+                 // An ARC baseline must come from this read's IRQ and completed
+                 // command. Capture slot zero before retiring it, and publish
+                 // nothing to the caller until retirement also succeeds.
+@@ -114,10 +115,9 @@
+                     io.write(irqEnable, io.read(irqEnable) | bit);
+                     if (!(io.read(irqEnable) & bit)) return "irq-restore-unconfirmed";
+                 }
+-                if (response) {
+-                    pendingRead[selected] = 0;
+-                    *response = word;
+-                } else retained = false;
++                if (scoped) pendingArc[selected] = 0;
++                else retained = false;
++                if (response) *response = word;
+                 return nullptr;
+             }
+             if (!pause()) break;

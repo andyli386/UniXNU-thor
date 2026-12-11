@@ -1,0 +1,240 @@
+--- a/device/drivers/NativeUfs/ModemFirmwareAccess.h
++++ b/device/drivers/NativeUfs/ModemFirmwareAccess.h
+@@ -3,6 +3,7 @@
+ 
+ #include "ModemFirmwareFat.h"
+ #include "ModemFirmwareGpt.h"
++#include "ThorWifiFirmware.h"
+ #include "ModemFirmwareMetadata.h"
+ 
+ #if __has_include("ThorModemSlot.h")
+@@ -256,7 +257,7 @@
+ static uint32_t gModemFirmwareLoading;
+ 
+ static const char *modemFirmwareTransfer(ModemFirmwareProbe &probe,
+-    ModemFirmwareLoadCounts &counts, ThorModemWrite write, void *context)
++    ModemFirmwareLoadCounts &counts, ThorModemWrite write, void *context, bool *gptAdmitted = nullptr)
+ {
+   const unsigned slot = THOR_MODEM_PREFLIGHT_SLOT;
+   probe.slot = slot;
+@@ -266,7 +267,9 @@
+   clock_interval_to_deadline(90, NSEC_PER_SEC, &probe.deadline);
+   const char *error = nullptr;
+   ThorModemFat::Volume volume{};
+-  if (modemFirmwareAdmit(probe))
++  const bool admitted = modemFirmwareAdmit(probe) == 0;
++  if (gptAdmitted) *gptAdmitted = admitted;
++  if (!admitted)
+     error = "gpt-unavailable";
+   else
+     error = modemFirmwareOpen(probe, volume);
+@@ -381,6 +384,46 @@
+   return result;
+ }
+ 
++// Use the existing verified, read-only GPT lease on the low-priority worker.
++// No additional GPT owner or kernel-resident copy of the firmware is needed.
++static void thorWifiFirmwareVerify(ModemFirmwareProbe &probe)
++{
++  modemFirmwareResetReads(probe);
++  probe.readBudget = 2048;
++  clock_interval_to_deadline(3, NSEC_PER_SEC, &probe.deadline);
++  ThorModemFat::Volume volume{};
++  volume.read = modemFirmwareSlotRead;
++  volume.context = &probe;
++  volume.bytes = kModemFirmwareSlotBytes;
++  ThorModemFat::File files[ThorWifiFirmware::blobCount]{};
++  const char *state = volume.open(probe.fatScratch) ?
++      ThorWifiFirmware::find(volume, probe.fatScratch, files) : "fat-unavailable";
++  unsigned verified = 0;
++  const char *attempt = "directory";
++  for (unsigned i = 0; !state && i < ThorWifiFirmware::blobCount; ++i) {
++    const auto &expected = ThorWifiFirmware::blobs[i];
++    attempt = expected.name;
++    SHA256_CTX hash;
++    SHA256_Init(&hash);
++    const auto consume = [](void *context, const uint8_t *data, uint32_t size) {
++      SHA256_Update(static_cast<SHA256_CTX *>(context), data, size);
++      return true;
++    };
++    if (!volume.streamFile(files[i], probe.transferScratch, consume, &hash)) {
++      state = "chain-read";
++      break;
++    }
++    uint8_t digest[sizeof(expected.digest)];
++    SHA256_Final(digest, &hash);
++    if (memcmp(digest, expected.digest, sizeof(digest))) state = "content-mismatch";
++    else ++verified;
++  }
++  if (mach_absolute_time() >= probe.deadline) state = "deadline";
++  IOLog("THOR WLAN V221: slot=%c firmware=%s file=%s verified=%u commands=%u blocks=%u\n",
++        'a' + probe.slot, state ? state : "stock-match", attempt, verified,
++        probe.commands, probe.reads);
++}
++
+ static void modemFirmwareFullVerify(thread_call_param_t, thread_call_param_t)
+ {
+   const unsigned slot = THOR_MODEM_PREFLIGHT_SLOT;
+@@ -390,7 +433,8 @@
+     return;
+   }
+   ModemFirmwareLoadCounts counts{};
+-  const char *error = modemFirmwareTransfer(*probe, counts, nullptr, nullptr);
++  bool gptAdmitted = false;
++  const char *error = modemFirmwareTransfer(*probe, counts, nullptr, nullptr, &gptAdmitted);
+   if (!error)
+     IOLog("THOR MODEM FW V186: layout=verified loads=%u file=%u zero=%llu gap=%llu\n",
+           counts.loads, counts.bytes, static_cast<unsigned long long>(counts.zeroBytes),
+@@ -404,6 +448,8 @@
+           'a' + slot, state, static_cast<unsigned long long>(metadataPhysical),
+           metadataPhysical ? sizeof(probe->metadata.mdt) : size_t(0));
+   }
++  if (gptAdmitted)
++    thorWifiFirmwareVerify(*probe);
+   modemFirmwareFinish(probe);
+   // Staging sets its output address only after readback of the whole image.
+   if (metadataPhysical) {
+--- a/device/drivers/NativeUfs/ModemFirmwareFat.h
++++ b/device/drivers/NativeUfs/ModemFirmwareFat.h
+@@ -263,8 +263,9 @@
+     return cluster != 0;
+ }
+ 
+-static inline bool readDirectory(const Volume &volume, uint16_t cluster, ThorModemFatMetadata &metadata,
+-                                 uint8_t (&scratch)[blockSize], File &mdt)
++template <typename Visitor>
++static inline bool visitDirectory(const Volume &volume, uint16_t cluster, uint8_t (&scratch)[blockSize],
++                                  const Visitor &visit)
+ {
+     bool end = false;
+     LongName pending;
+@@ -287,32 +288,41 @@
+                     continue;
+                 }
+                 char name[14]{};
+-                if (!pending.name(entry, name) || !regularEntry(entry) ||
+-                    !matches(reinterpret_cast<const uint8_t *>(name), "MODEM.", 6)) continue;
+-                const File file{read16(entry + 26), read32(entry + 28)};
+-                const bool isMdt = matches(reinterpret_cast<const uint8_t *>(name + 6), "MDT", 4);
+-                const bool isPiece = name[6] == 'B' && name[7] >= '0' && name[7] <= '9' &&
+-                    name[8] >= '0' && name[8] <= '9' && name[9] == 0;
+-                if (!isMdt && !isPiece) continue;
+-                if (entry[11] & 0x10 || read16(entry + 20) || file.size > volume.bytes ||
+-                    (file.size ? !volume.valid(file.cluster) : file.cluster != 0)) return false;
+-                if (isMdt) {
+-                    if (mdt.cluster || file.size != sizeof(metadata.mdt)) return false;
+-                    mdt = file;
+-                    continue;
+-                }
+-                const unsigned index = unsigned(name[7] - '0') * 10 + unsigned(name[8] - '0');
+-                if (index >= 32 || metadata.pieceMask & (uint32_t(1) << index)) return false;
+-                metadata.pieceMask |= uint32_t(1) << index;
+-                metadata.pieceBytes[index] = file.size;
+-                metadata.pieceCluster[index] = file.cluster;
++                if (pending.name(entry, name) && regularEntry(entry) && !visit(name, entry))
++                    return false;
+             }
+             offset += chunk;
+         }
+         if (!volume.next(cluster, cluster)) return false;
+-        if (cluster >= 0xfff8) return mdt.cluster != 0;
++        if (cluster >= 0xfff8) return true;
+     }
+     return false;
++}
++
++static inline bool readDirectory(const Volume &volume, uint16_t cluster, ThorModemFatMetadata &metadata,
++                                 uint8_t (&scratch)[blockSize], File &mdt)
++{
++    return visitDirectory(volume, cluster, scratch, [&](const char *name, const uint8_t *entry) {
++        if (!matches(reinterpret_cast<const uint8_t *>(name), "MODEM.", 6)) return true;
++        const File file{read16(entry + 26), read32(entry + 28)};
++        const bool isMdt = matches(reinterpret_cast<const uint8_t *>(name + 6), "MDT", 4);
++        const bool isPiece = name[6] == 'B' && name[7] >= '0' && name[7] <= '9' &&
++            name[8] >= '0' && name[8] <= '9' && name[9] == 0;
++        if (!isMdt && !isPiece) return true;
++        if (entry[11] & 0x10 || read16(entry + 20) || file.size > volume.bytes ||
++            (file.size ? !volume.valid(file.cluster) : file.cluster != 0)) return false;
++        if (isMdt) {
++            if (mdt.cluster || file.size != sizeof(metadata.mdt)) return false;
++            mdt = file;
++            return true;
++        }
++        const unsigned index = unsigned(name[7] - '0') * 10 + unsigned(name[8] - '0');
++        if (index >= 32 || metadata.pieceMask & (uint32_t(1) << index)) return false;
++        metadata.pieceMask |= uint32_t(1) << index;
++        metadata.pieceBytes[index] = file.size;
++        metadata.pieceCluster[index] = file.cluster;
++        return true;
++    }) && mdt.cluster != 0;
+ }
+ 
+ } // namespace ThorModemFat
+--- /dev/null
++++ b/device/drivers/NativeUfs/ThorWifiFirmware.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "ModemFirmwareFat.h"
++
++namespace ThorWifiFirmware {
++
++// The Thor CNSS recovery log selects amss20.bin for the QCA6490 rev 01 endpoint.
++// Digests describe this device's captured stock modem_a/image/qca6490 contents.
++struct Blob {
++    const char *name;
++    uint32_t size;
++    uint8_t digest[32];
++};
++static constexpr Blob blobs[] = {
++    {"AMSS20.BIN", 5296128, {
++        0x8a, 0x7b, 0xa0, 0x72, 0xff, 0x23, 0x28, 0xae, 0x22, 0xb4, 0xd5, 0x18, 0x86, 0x4d, 0xa9, 0x49,
++        0xdc, 0xf8, 0x6b, 0x34, 0xc3, 0x71, 0xd3, 0x5f, 0x56, 0x1a, 0x38, 0x64, 0x43, 0xd4, 0x08, 0xc3}},
++    {"M3.BIN", 266684, {
++        0xad, 0x23, 0x4a, 0xc8, 0x87, 0x9e, 0x29, 0xa1, 0x13, 0x89, 0x3b, 0x87, 0xdc, 0x90, 0x33, 0x5c,
++        0xff, 0x8e, 0xb8, 0x97, 0x17, 0x58, 0x0d, 0x5a, 0x06, 0xa4, 0x9e, 0x7b, 0x9e, 0x32, 0x2e, 0xd7}},
++    {"REGDB.BIN", 24278, {
++        0x06, 0x81, 0x0e, 0x85, 0xc9, 0x4c, 0x8f, 0x41, 0x2c, 0x4e, 0x72, 0xcb, 0x38, 0x54, 0x6c, 0xac,
++        0x90, 0xdb, 0x7f, 0xdb, 0xad, 0xd4, 0x5a, 0xae, 0x00, 0xf9, 0x77, 0xf8, 0x62, 0xd3, 0x8a, 0x7b}},
++};
++constexpr unsigned blobCount = sizeof(blobs) / sizeof(blobs[0]);
++
++static inline bool sameName(const char *a, const char *b)
++{
++    while (*a && *a == *b) { ++a; ++b; }
++    return *a == *b;
++}
++
++// Walk only the named directory in the admitted volume. The generic FAT walker
++// checks both mirror links and requires EOC even after a directory's end marker.
++static inline const char *find(const ThorModemFat::Volume &volume, uint8_t (&scratch)[4096],
++                               ThorModemFat::File (&files)[blobCount])
++{
++    using namespace ThorModemFat;
++    uint16_t image = 0, qca = 0;
++    if (!imageDirectory(volume, scratch, image) ||
++        !visitDirectory(volume, image, scratch, [&](const char *name, const uint8_t *entry) {
++            if (!sameName(name, "QCA6490")) return true;
++            const uint16_t cluster = read16(entry + 26);
++            if (qca || !(entry[11] & 0x10) || read16(entry + 20) || !volume.valid(cluster))
++                return false;
++            qca = cluster;
++            return true;
++        }) || !qca)
++        return "qca-directory";
++    if (!visitDirectory(volume, qca, scratch, [&](const char *name, const uint8_t *entry) {
++        for (unsigned i = 0; i != blobCount; ++i) {
++            if (!sameName(name, blobs[i].name)) continue;
++            const File candidate{read16(entry + 26), read32(entry + 28)};
++            if (files[i].cluster || (entry[11] & 0x10) || read16(entry + 20) ||
++                !volume.valid(candidate.cluster) || candidate.size != blobs[i].size)
++                return false;
++            files[i] = candidate;
++        }
++        return true;
++    })) return "qca-entries";
++    for (const auto &file : files)
++        if (!file.cluster) return "missing-file";
++    return nullptr;
++}
++} // namespace ThorWifiFirmware

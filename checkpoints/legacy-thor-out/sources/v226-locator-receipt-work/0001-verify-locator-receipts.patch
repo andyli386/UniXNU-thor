@@ -1,0 +1,242 @@
+--- a/verify-channel-receipt.py
++++ b/verify-channel-receipt.py
+@@ -147,6 +147,122 @@
+     return "service-replied" if row['result']==0 else "service-returned-error"
+ 
+ 
++class LocatorReceipt:
++    """Replay the AP locator's independent credit stream on the open IPCRTR channel."""
++    def __init__(self):
++        self.summary = None
++        self.report_times = []
++        self.queries = {}
++        self.received = []
++        self.answered = []
++        self.sent = {}
++        self.completed = {}
++        self.used_credits = set()
++        self.retired = set()
++        self.acknowledged_responses = 0
++        self.consumed = 0
++
++    def read_summary(self, text):
++        # The kernel uses %#x for the request mask; zero is rendered as 0.
++        match = re.fullmatch(r'published=([01]) requests=(0|0x[1-9a-f][0-9a-f]{0,7}) replies=(\d+) withdrawal_end=(\d+) withdrawal_done=(\d+)', text)
++        if not match or self.summary is not None:
++            raise ValueError('invalid or duplicate locator summary')
++        published, mask, replies, end, done = match.groups()
++        self.summary = dict(published=int(published), requests=int(mask,0), replies=int(replies),
++                            withdrawal_end=int(end), withdrawal_done=int(done))
++
++    def read_query(self, text):
++        q = parse(text,'intent node port txn msg total listed error bytes answered'.split())
++        i = q['intent']
++        if i in self.queries or not 3<=i<=18 or len(self.queries)>=4 or q['answered']>1:
++            raise ValueError('invalid or duplicate locator query')
++        self.queries[i] = q
++
++    def receive(self, intent, row, route, local):
++        q = self.queries.get(intent)
++        if not q:
++            return
++        if (1 not in self.sent or 3 in self.sent or not row['complete'] or
++            row['version']!=1 or row['type']!=1 or row['control'] or row['confirm'] or
++            not 7<=row['length']<=96 or row['bytes']!=32+((row['length']+3)&~3) or
++            (row['src_node'],row['src_port'])!=(q['node'],q['port']) or q['node']!=route['src_node'] or
++            not 0<q['port']<0xfffffffe or (row['dst_node'],row['dst_port'])!=(local,0x4002) or
++            q['txn']>65535 or q['msg']>65535 or
++            row['command']!=((q['txn']<<8)|((q['msg']&255)<<24))):
++            raise ValueError('unproven locator QMI request')
++        # GET_DOMAIN_LIST is the only supported query. Unknown messages receive
++        # NOT_SUPPORTED, malformed TLVs receive MALFORMED_MSG.
++        total, listed, err, n = (q[k] for k in ('total','listed','error','bytes'))
++        if ((q['msg']!=33 and err!=94) or (q['msg']==33 and err not in (0,1)) or
++            total not in (0,1,7) or listed>total or err and (total or listed or n!=48) or
++            not 48<=n<=252 or n%4 or (not err and not total and n!=56)):
++            raise ValueError('contradictory locator QMI reply metadata')
++        if not err:
++            domains = ('msm/modem/root_pd','msm/adsp/root_pd','msm/adsp/audio_pd','msm/adsp/charger_pd',
++                       'msm/cdsp/root_pd','msm/slpi/root_pd','msm/slpi/sensor_pd')
++            sets = [domains] if total==7 else [(domains[0],),(domains[2],)] if total==1 else [()]
++            expected = set()
++            for providers in sets:
++                page = providers[len(providers)-listed:]
++                payload = 24 + (4 if providers else 0) + sum(10+len(name) for name in page)
++                expected.add(32+((payload+3)&~3))
++            if n not in expected: raise ValueError('locator response length contradicts directory page')
++        self.received.append(intent)
++
++    def step(self, f, tx, peer, closed, closing, hello, retired, query, transfers, qmi_done):
++        action, credit, count = (f[k] for k in ('action','credit','bytes'))
++        if (not self.summary or not hello or qmi_done!=14 or not query or not query.get('state_valid') or
++            query['state']!=0x1fffffff or not query['response_intent'] or
++            not transfers.get(query['response_intent']) or not transfers[query['response_intent']].done or
++            credit==hello['credit_id'] or action not in (1,2,3)):
++            raise ValueError('locator outside confirmed modem root-PD session')
++        if f['op']=='tx':
++            if closed or closing or f['cmd']!=9 or f['cid']!=1 or credit in self.retired or 3 in self.sent:
++                raise ValueError('invalid locator TX transfer')
++            if action==1:
++                if self.sent or count!=52 or retired<3: raise ValueError('invalid locator publication')
++            elif action==2:
++                k = len(self.answered)
++                if (1 not in self.completed or 2 in self.sent and 2 not in self.completed or
++                    k>=len(self.received) or count!=self.queries[self.received[k]]['bytes']):
++                    raise ValueError('locator response without completed query/available slot')
++                self.answered.append(self.received[k])
++            elif 1 not in self.sent or count!=52 or credit in self.used_credits:
++                raise ValueError('locator withdrawal used an unreserved or already spent credit')
++            self.used_credits.add(credit)
++            if len(self.used_credits)+1>retired: raise ValueError('locator used more credit IDs than advertised')
++            step = 16 + ((count+7)&~7)
++            self.sent[action] = (credit,tx+step)
++            self.completed.pop(action,None)
++            return step,0
++        if (f['op']!='rx' or f['cid']!=peer or f['cmd'] not in (6,14) or count or
++            action not in self.sent or action in self.completed or credit!=self.sent[action][0]):
++            raise ValueError('locator RX_DONE does not match outstanding credit and action')
++        self.completed[action]=f['cmd']
++        self.consumed=max(self.consumed,self.sent[action][1])
++        if f['cmd']==6: self.retired.add(credit)
++        if action==2: self.acknowledged_responses+=1
++        return 0,8
++
++    def check(self, tail, first, last):
++        if not self.summary:
++            if self.queries or self.sent: raise ValueError('locator missing terminal summary')
++            return
++        if self.report_times!=sorted(self.report_times) or not first<=self.report_times[0]<=self.report_times[-1]<=last:
++            raise ValueError('out-of-order locator reports')
++        s=self.summary
++        if (s['published']!=int(1 in self.sent) or set(self.queries)!=set(self.received) or
++            s['requests']!=sum(1<<i for i in self.received) or
++            self.answered!=[i for i in self.received if self.queries[i]['answered']] or
++            s['replies']!=len(self.answered) or s['withdrawal_end']!=self.sent.get(3,(0,0))[1] or
++            s['withdrawal_done']!=self.completed.get(3,0) or tail<self.consumed):
++            raise ValueError('locator summary contradicts transport')
++
++    def report(self):
++        return dict(**self.summary,publication_peer_done=self.completed.get(1,0),
++                    responses_peer_done=self.acknowledged_responses,queries=list(self.queries.values()))
++
++
+ def analyze(lines,version):
+     frames=[];end=None;head=None;intent_head=None;request_head=None
+     route=None
+@@ -170,9 +286,30 @@
+     query_status=None
+     directory=None
+     directory_at=None
++    loc=LocatorReceipt()
+     for at,line in lines:
+         if probe and line.startswith('THOR IPCRTR V') and ': frame=' in line:
+             raise ValueError('frame after printed RX summary')
++        if line.startswith('THOR LOCATOR QUERY: '):
++            if uim is None or loc.summary or end or head or intent_head or request_head:
++                raise ValueError('out-of-order locator query')
++            loc.report_times.append(at)
++            loc.read_query(line.removeprefix('THOR LOCATOR QUERY: '))
++            continue
++        if line.startswith('THOR LOCATOR: '):
++            row=line.removeprefix('THOR LOCATOR: ')
++            if row.startswith('frame='):
++                if end or head or intent_head or request_head or probe or reply:
++                    raise ValueError('late locator transport')
++                frames.append(dict(at_us=at,locator=True,**parse(row,frame_keys+['action','credit','bytes'])))
++                max_frames=190
++                if len(frames)>max_frames: raise ValueError('oversized locator trace')
++            else:
++                if uim is None or end or head or intent_head or request_head:
++                    raise ValueError('out-of-order locator summary')
++                loc.read_summary(row)
++                loc.report_times.append(at)
++            continue
+         if line.startswith('THOR UIM V226: '):
+             if uim is not None or directory is None or end or 'state_valid' not in query:
+                 raise ValueError("unexpected UIM receipt")
+@@ -213,7 +350,7 @@
+                 raise ValueError('extra announcement outside HELLO and first follow-up')
+             row=parse(line.removeprefix('THOR QRTR V221: '), follow_keys+['intent'])
+             intent=row['intent']
+-            if intent!=3+len(extra) or intent>14:
++            if intent!=3+len(extra) or intent>18:
+                 raise ValueError('out-of-order extra announcement')
+             extra[intent]=row
+             extra_times[intent]=at
+@@ -222,7 +359,7 @@
+             if end or head or intent_head or request_head or probe or reply:
+                 raise ValueError('late extra transport frame')
+             row=parse(line.removeprefix('THOR IPCRTR V221: '),frame_keys+['value','chunk','left','intent','grant_tail'])
+-            if not 3<=row['intent']<=14:
++            if not 3<=row['intent']<=18:
+                 raise ValueError('invalid extra intent')
+             max_frames=max(max_frames,146 if row['intent']>5 else 74)
+             frames.append(dict(at_us=at,followup=True,**row))
+@@ -322,6 +459,7 @@
+     if len(frames)>(max_frames if followup is not None else 38 if reply is not None else 36):raise ValueError('oversized trace')
+     if max(extra,default=0)>5 and directory is None:
+         raise ValueError("extended service list without directory receipt")
++    if max(extra,default=0)>14 and not loc.summary: raise ValueError('extra slots without locator')
+     def report(status,established=False,closed=False):
+         detail={}
+         services='unobserved'
+@@ -336,6 +474,7 @@
+                 if directory is not None:
+                     detail['post_qmi_directory']=directory
+             if uim is not None:detail['uim']=uim
++            if loc.summary is not None:detail['locator']=loc.report()
+             if reply is not None:
+                 detail['hello_reply']=dict(reply,packet_sent=bool(reply['tx_end']),
+                         peer_rx_done=bool(reply['done']),
+@@ -387,7 +526,11 @@
+         cmd,id=f['cmd'],f['cid']
+         if cmd not in (2,3,4,5,6,7,8,9,11,12,14) or not 0<=id<=65535:raise ValueError('unknown command or channel ID')
+         size=16 if cmd==2 else 8
+-        if f.get('qmi'):
++        if f.get('locator'):
++            dtx,drx=loc.step(f,tx,remote,rc,closeend,reply,retired,query,transfers,completed)
++            tx+=dtx
++            rx+=drx
++        elif f.get('qmi'):
+             if not query or not reply or not probe or not ack or not ackend or rc or reply_done!=14:
+                 raise ValueError("QMI lacks a live acknowledged channel and reusable HELLO credit")
+             if f['value']!=reply['credit_id'] or f['left']:
+@@ -445,21 +588,24 @@
+                 previous_summary=followup if active_intent==2 else extra.get(active_intent)
+                 response=directory['response'] if directory else 0
+                 after_reply=sent and query and response and response==query['response_intent']
+-                if intent>5 and (not after_reply or intent>response+8+int(uim is not None)):
++                if intent>5 and (not after_reply or intent>response+8+int(uim is not None)+4*int(1 in loc.sent)):
+                     raise ValueError('unproven directory extent')
+-                via_response=after_reply and (active_intent==response or (u_sent and active_intent==uim["response"]))
++                via_response=after_reply and (active_intent==response or (u_sent and active_intent==uim["response"]) or active_intent in loc.received)
+                 if (intent!=active_intent+1 or (f['op'],cmd)!=('rx',7) or
+                     not previous_rx.done or not previous_summary or not (previous_summary['valid_server'] or via_response) or
+                     closeend or rc or intent not in extra):
+                     raise ValueError('new credit without completed preceding peer service')
+                 active_intent=intent
+                 capacity=160 if sent and query and (not query['response_intent'] or intent<=query['response_intent']) else 64
++                if 1 in loc.sent and 3 not in loc.sent:capacity=128
+                 if u_sent and (not uim['response'] or intent<=uim['response']):capacity=504
+                 transfers[intent]=FollowupRx(intent,capacity)
+             dtx,drx=transfers[intent].step(f,frames[n-2] if n>=2 else {},frames[n] if n<len(frames) else {},
+                                 tx,remote,reply_done,rc,closeend)
+             tx+=dtx
+             rx+=drx
++            if intent in loc.queries and (f['op'],cmd)==('tx',6):
++                loc.receive(intent,extra[intent],route,reply['local'])
+         elif f['op']=='retire':
+             if (cmd!=5 or id!=remote or not ((closeend or probe) and ack and ackend) or rc or
+                 not 1<=f.get('packets',0)<=f.get('intents',0)<=64-retired or runs>=8 or
+@@ -599,9 +745,10 @@
+         response=query['response_intent']
+         after=[r for i,r in extra.items() if response and i>response]
+         if (directory_at<query_at or directory_at>end['at_us'] or directory['response']!=response or
+-            directory['grants']!=len(after) or len(after)>8+int(uim is not None) or
++            directory['grants']!=len(after) or len(after)>8+int(uim is not None)+4*int(1 in loc.sent) or
+             directory['announcements']!=sum(r['valid_server'] for r in after)):
+             raise ValueError("post-QMI directory counters/route/time inconsistent")
++    loc.check(tail,max(last,directory_at or 0),end['at_us'])
+     if uim is not None:
+         u=uim
+         origin=followup if u['announced']==2 else extra.get(u['announced'])

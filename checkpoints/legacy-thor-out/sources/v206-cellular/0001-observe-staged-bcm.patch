@@ -1,0 +1,172 @@
+--- a/device/drivers/PongPower/PongPlatformResources.cpp
++++ b/device/drivers/PongPower/PongPlatformResources.cpp
+@@ -13,6 +13,7 @@
+ #include "ThorModemIccAdmission.h"
+ #include "ThorModemArc.h"
+ #include "ThorActiveTcs.h"
++#include "ThorStagedBcm.h"
+ #include "ThorModemDdrStats.h"
+ #include "ThorModemAoss.h"
+ #include "ThorModemAossChannel.h"
+@@ -31,6 +32,7 @@
+ // an inherited per-resource baseline and owner handoff are read back, this
+ // remains false and PAS AUTH_AND_RESET must stay gated.
+ bool modemIccHeld;
++uint32_t stagedBcmAddresses[ThorStagedBcm::resources] = {}; // protected by powerLock
+ ThorIccAdmissionDiagnostics modemIccDiagnostics{}; // Entire state is protected by powerLock.
+ IOMemoryMap *rscMap;
+ volatile uint8_t *rsc;
+@@ -60,7 +62,7 @@
+ {
+     IOLog("THOR MODEM ICC V189: phase=%s result=SKIP state=blocked diagnostic_only=%u auth_allowed=%u "
+           "diag_sources=%#x cmd_db_version=%u cmd_db_status=%u descriptions=%s resources=%#x/%#x "
+-          "plans=%#x/%#x ddr=%s tcs=not-observed\n", phase, unsigned(r.diagnosticOnly), unsigned(r.authAllowed),
++          "plans=%#x/%#x ddr=%s tcs=separate-staged-probe\n", phase, unsigned(r.diagnosticOnly), unsigned(r.authAllowed),
+           r.diagnosticSources, r.cmdDbVersion, r.cmdDbStatus, thorIccDescriptionStateName(r.description),
+           r.describedResources, r.requiredResources, r.validatedPlans, r.requiredPlans,
+           thorIccDdrSampleStateName(r.ddrSample));
+@@ -77,6 +79,7 @@
+     initLock(&powerLock);
+     if (!powerLock) return;
+     IOLockLock(powerLock);
++    memset(stagedBcmAddresses, 0, sizeof(stagedBcmAddresses));
+     modemIccDiagnostics.clearDescriptions();
+     IOLockUnlock(powerLock);
+ }
+@@ -87,6 +90,10 @@
+     if (powerLock) {
+         IOLockLock(powerLock);
+         modemIccDiagnostics.observeDescriptions(version, status, paths);
++        memset(stagedBcmAddresses, 0, sizeof(stagedBcmAddresses));
++        if (version == 1 && status == kThorCmdOk && paths.present == kThorCryptoDdrMask)
++            for (unsigned i = 0; i < ThorStagedBcm::resources; i++)
++                stagedBcmAddresses[i] = paths.resources[i].address;
+         IOLockUnlock(powerLock);
+     }
+     thorModemIccLog("cmd-db", thorModemIccSnapshot());
+@@ -607,8 +614,41 @@
+     return result.acknowledged == 7;
+ }
+ 
++static void thorLogStagedBcm()
++{
++    ThorStagedBcm view{};
++    bool layout = false;
++    if (powerLock) {
++        IOLockLock(powerLock);
++        if (rsc && stagedBcmAddresses[0]) {
++            struct Reader { uint32_t read(unsigned off) { return rd(off); } } reader;
++            layout = view.collect(reader, stagedBcmAddresses);
++        }
++        IOLockUnlock(powerLock);
++    }
++    IOLog("THOR BCM V206: phase=auth-gate drv=2 layout=%s version=%#x caps=%#x "
++          "source=enabled-tcs active=unobserved ownership=unobserved\n",
++          layout ? "matched" : "unavailable", view.version, view.caps);
++    if (!layout) return;
++    for (unsigned i = 0; i < 2; i++) {
++        const auto &set = view.sets[i];
++        const char *name = i ? "wake" : "sleep";
++        IOLog("THOR BCM V206: set=%s enabled=%#x/%#x unstable_slots=%#x malformed_slots=%#x "
++              "seen=%#x duplicate=%#x unsupported=%#x\n", name, set.enabled[0], set.enabled[1],
++              set.unstable, set.malformed, set.seen, set.duplicate, set.unsupported);
++        for (unsigned r = 0; r < ThorStagedBcm::resources; r++) {
++            if (!(set.seen & (1u << r)) || ((set.unsupported | set.duplicate) & (1u << r))) continue;
++            uint32_t word = set.words[r];
++            IOLog("THOR BCM V206: set=%s resource=%s staged_word=%#x valid=%u commit=%u x=%u y=%u\n",
++                  name, kThorModemBcmNames[r], word, (word >> 29) & 1, (word >> 30) & 1,
++                  (word >> 14) & 0x3fff, word & 0x3fff);
++        }
++    }
++}
++
+ static bool thorModemIccHeld()
+ {
++    thorLogStagedBcm();
+     const auto r = thorModemIccSnapshot();
+     thorModemIccLog("auth-gate", r);
+     // The diagnostic inventory cannot grant admission, even if a future
+--- /dev/null
++++ b/device/drivers/PongPower/ThorStagedBcm.h
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include <stdint.h>
++#include <string.h>
++#include "ThorActiveTcs.h"
++
++// A staged low-power command is a future message, not a readback of
++// the BCM hardware voter. This observer cannot submit or authorize votes.
++struct ThorStagedBcm {
++    static constexpr unsigned resources = 6;
++    struct Set {
++        uint32_t enabled[2] = {};
++        unsigned unstable = 0, malformed = 0, seen = 0, duplicate = 0, unsupported = 0;
++        uint32_t words[resources] = {};
++    } sets[2]; // FDT order: TCS3/4 sleep, TCS5/6 wake.
++    uint32_t version = 0, caps = 0;
++
++    template<class Reader>
++    bool collect(Reader &io, const uint32_t (&addresses)[resources])
++    {
++        *this = {};
++        version = io.read(0);
++        caps = io.read(0xc);
++        // Match the v2.7 APSS DRV2 and command geometry seen on this board.
++        if (version != 0x20700 || ((caps >> 12) & 63) != 8 || (caps >> 27) != 16)
++            return false;
++        for (unsigned r = 0; r < resources; r++) {
++            if ((addresses[r] & 3) || (addresses[r] >> 16) != 5) return false;
++            for (unsigned j = 0; j < r; j++) if (addresses[j] == addresses[r]) return false;
++        }
++        struct Command { uint32_t msg, addr, data; };
++        for (unsigned id = 3; id <= 6; id++) {
++            auto &s = sets[(id - 3) / 2];
++            unsigned slot = (id - 3) % 2;
++            unsigned base = ThorActiveTcs::base(id);
++            auto mask = io.read(base + 0x1c);
++            s.enabled[slot] = mask;
++            if (mask >> 16) { s.malformed |= 1u << slot; continue; }
++            Command first[16] = {};
++            bool changed = false;
++            for (unsigned pass = 0; pass < 2; pass++) {
++                for (unsigned i = 0; i < 16; i++) {
++                    if (!(mask & (1u << i))) continue;
++                    unsigned b = base + 20 * i;
++                    Command c{io.read(b + 0x30), io.read(b + 0x34), io.read(b + 0x38)};
++                    if (!pass) first[i] = c;
++                    else if (first[i].msg != c.msg || first[i].addr != c.addr || first[i].data != c.data)
++                        changed = true;
++                }
++                if (io.read(base + 0x1c) != mask) { changed = true; break; }
++            }
++            if (changed) { s.unstable |= 1u << slot; continue; }
++            for (unsigned i = 0; i < 16; i++) {
++                if (!(mask & (1u << i))) continue;
++                const auto &c = first[i];
++                for (unsigned r = 0; r < resources; r++) {
++                    if (addresses[r] != c.addr) continue;
++                    const unsigned bit = 1u << r;
++                    if (s.seen & bit) s.duplicate |= bit;
++                    else s.words[r] = c.data;
++                    s.seen |= bit;
++                    if ((c.msg & ~(1u << 8)) != 0x10008 || (c.data & 0x90000000))
++                        s.unsupported |= bit;
++                    break;
++                }
++            }
++        }
++        return true;
++    }
++};
+--- a/device/drivers/PongPower/README.md
++++ b/device/drivers/PongPower/README.md
+@@ -81,3 +81,7 @@
+ At the ICC admission gate, PongPower samples the stock MSS inbound item 435 and outbound APSS STOP item 428 through a read-only mapping. Its console record distinguishes missing entries from clear bits and reports FATAL, READY, HANDOVER, STOP_ACK and SHUTDOWN_ACK from the same inbound word. After an accepted signed PAS4 reset, the READY wait retains one mapping for up to five seconds, logs state changes, and treats a sampled FATAL as a failed boot even if READY is also set. These samples observe levels. The direct watchdog IRQ remains a separate signal.
+ 
+ Immediately before signed PAS4 authentication, the driver checks the current AP STOP and remote item again. It proceeds only when AP STOP is readable and clear and the inbound MSS item is still absent. A peer which becomes visible while segments are loaded retains its ownership.
++
++### Thor v206 staged BCM sampling
++
++At the PAS auth gate the shared power driver samples enabled sleep and wake commands from APSS DRV2 TCS3–6. It validates the observed v2.7 geometry and the six CMD DB addresses, reads commands twice under the AP power lock, and reports unstable, unsupported and duplicate entries. An unobserved resource has unknown state. This samples queued messages only. The active vote and owner admission continue to use their own inputs.

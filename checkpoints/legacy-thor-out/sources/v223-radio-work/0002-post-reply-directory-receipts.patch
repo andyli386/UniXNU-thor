@@ -1,0 +1,97 @@
+--- a/verify-channel-receipt.py
++++ b/verify-channel-receipt.py
+@@ -155,9 +155,17 @@
+     query_at=None
+     sent=completed=0
+     query_status=None
++    directory=None
++    directory_at=None
+     for at,line in lines:
+         if probe and line.startswith('THOR IPCRTR V') and ': frame=' in line:
+             raise ValueError('frame after printed RX summary')
++        if line.startswith('THOR QRTR V223: '):
++            if directory is not None or query is None or end or head or intent_head or request_head:
++                raise ValueError("out-of-order post-QMI directory receipt")
++            directory=parse(line.removeprefix('THOR QRTR V223: '),'response grants announcements'.split())
++            directory_at=at
++            continue
+         if line.startswith('THOR QMI V222: '):
+             if query is not None or probe is None or reply is None or followup is None or end:
+                 raise ValueError("out-of-order SSCTL QMI summary")
+@@ -170,7 +178,7 @@
+                 raise ValueError("late SSCTL QMI event")
+             row=parse(line.removeprefix('THOR IPCRTR V222: '),frame_keys+['value','chunk','left'])
+             frames.append(dict(at_us=at,qmi=True,**row))
+-            max_frames=72
++            max_frames=max(max_frames,72)
+             if len(frames)>max_frames:raise ValueError("oversized QMI trace")
+             continue
+         if line.startswith('THOR QRTR V221: '):
+@@ -179,7 +187,7 @@
+                 raise ValueError('extra announcement outside HELLO and first follow-up')
+             row=parse(line.removeprefix('THOR QRTR V221: '), follow_keys+['intent'])
+             intent=row['intent']
+-            if intent!=3+len(extra) or intent>5:
++            if intent!=3+len(extra) or intent>13:
+                 raise ValueError('out-of-order extra announcement')
+             extra[intent]=row
+             extra_times[intent]=at
+@@ -188,9 +196,9 @@
+             if end or head or intent_head or request_head or probe or reply:
+                 raise ValueError('late extra transport frame')
+             row=parse(line.removeprefix('THOR IPCRTR V221: '),frame_keys+['value','chunk','left','intent','grant_tail'])
+-            if not 3<=row['intent']<=5:
++            if not 3<=row['intent']<=13:
+                 raise ValueError('invalid extra intent')
+-            max_frames=max(max_frames,70)
++            max_frames=max(max_frames,136 if row['intent']>5 else 70)
+             frames.append(dict(at_us=at,followup=True,**row))
+             if len(frames)>max_frames:raise ValueError('oversized trace')
+             continue
+@@ -286,6 +294,8 @@
+         elif row.startswith('final='):end=dict(at_us=at,**parse(row,final_keys))
+         else:raise ValueError('unexpected IPCRTR receipt')
+     if len(frames)>(max_frames if followup is not None else 38 if reply is not None else 36):raise ValueError('oversized trace')
++    if max(extra,default=0)>5 and directory is None:
++        raise ValueError("extended service list without directory receipt")
+     def report(status,established=False,closed=False):
+         detail={}
+         services='unobserved'
+@@ -293,6 +303,8 @@
+             detail['one_rx']=probe
+             if query is not None:
+                 detail['qmi']=dict(query,status=query_status)
++                if directory is not None:
++                    detail['post_qmi_directory']=directory
+             if reply is not None:
+                 detail['hello_reply']=dict(reply,packet_sent=bool(reply['tx_end']),
+                         peer_rx_done=bool(reply['done']),
+@@ -379,8 +391,13 @@
+                     raise ValueError('peer has not consumed previous RX_DONE before next credit')
+ 
+                 previous_summary=followup if active_intent==2 else extra.get(active_intent)
++                response=directory['response'] if directory else 0
++                after_reply=sent and query and response and response==query['response_intent']
++                if intent>5 and (not after_reply or intent>response+8):
++                    raise ValueError('unproven directory extent')
++                via_response=after_reply and active_intent==response
+                 if (intent!=active_intent+1 or (f['op'],cmd)!=('rx',7) or
+-                    not previous_rx.done or not previous_summary or not previous_summary['valid_server'] or
++                    not previous_rx.done or not previous_summary or not (previous_summary['valid_server'] or via_response) or
+                     closeend or rc or intent not in extra):
+                     raise ValueError('new credit without completed preceding peer service')
+                 active_intent=intent
+@@ -525,6 +542,13 @@
+         if previous_time is None or not previous_time<=query_at<=end['at_us']:
+             raise ValueError("QMI summary time outside event sequence")
+         query_status=check_qmi(query,sent,completed,extra,tail)
++    if directory is not None:
++        response=query['response_intent']
++        after=[r for i,r in extra.items() if response and i>response]
++        if (directory_at<query_at or directory_at>end['at_us'] or directory['response']!=response or
++            directory['grants']!=len(after) or len(after)>8 or
++            directory['announcements']!=sum(r['valid_server'] for r in after)):
++            raise ValueError("post-QMI directory counters/route/time inconsistent")
+     if ack and tail<openend or ca and tail<closeend:raise ValueError('ACK predates remote consumption')
+     if head and (state!='blocked' or end['blocked_cmd']!=2 or head['available']!=end['rx_head']-rx or
+                  head['available']<8 or not last<=head['at_us']<=end['at_us']):

@@ -1,0 +1,23 @@
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -24,6 +24,7 @@
+ namespace {
+ static void thorModemDdrSample();
+ static void thorModemRequestLoadState(ThorAossPrerequisite);
++static bool pasProbeRequested();
+ IOLock *aossLock;
+ IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
+ uint32_t pasFreshStop, pasMethodsAvailable;
+@@ -664,6 +665,12 @@
+ {
+     static unsigned prerequisites;
+     if (!thorModemMayRequest(prerequisites, event)) return;
++    // The one-shot signed PAS trial admits a cold modem through its own checks.
++    // Normal bring-up must own the ICC path before requesting AOSS or rail power.
++    if (!pasProbeRequested() && !thorModemIccHeld()) {
++        IOLog("THOR MODEM LOAD V212: deferred before load-on, ICC ownership unavailable\n");
++        return;
++    }
+     int hostStatus = 0, remoteStatus = 0;
+     uint32_t stop = 0, ready = 0;
+     const char *failure = thorReadMss(hostStatus, stop, remoteStatus, ready);

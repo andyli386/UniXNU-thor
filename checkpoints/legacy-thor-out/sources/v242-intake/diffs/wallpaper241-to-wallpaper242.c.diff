@@ -1,0 +1,33 @@
+--- v241-unified/prepare/wallpaper/wallpaper241.c	2026-11-27 01:24:10
++++ v242-unified/prepare/wallpaper/wallpaper242.c	2026-11-27 10:38:13
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: MIT */
+-/* Pong wallpaper v241: the stock wallpaper catalogs of this restore for the identity this port shows.
++/* Pong wallpaper v242: the stock wallpaper catalogs of this restore for the identity this port shows.
+  *
+  * What the 22H374 WallpaperKit does (read from the framework of this restore):
+  *   - +[WKDefaultWallpaperManager defaultWallpaperLookupURL] opens
+@@ -28,7 +28,13 @@
+  * process that does not load WallpaperKit.
+  *
+  * Lines go through the kernel's diagnostic channel (kern.pong_diagnostic) to the console as
+- * "PONG PROBE <process>[pid]: Pong Probe: wallpaper v241 ...".
++ * "PONG PROBE <process>[pid]: Pong Probe: wallpaper v242 ...".
++ *
++ * v241 named MobileGestalt by a path that does not exist on this system
++ * (/System/Library/PrivateFrameworks/MobileGestalt.framework/MobileGestalt), so dyld could not load
++ * this library and SpringBoard and chronod died at every start of the v241 image.  The real install
++ * name is /usr/lib/libMobileGestalt.dylib (the install name of the extracted dylib and of Apple's own
++ * binaries that link it); the stub in stubs/ now carries it and the host test links the same way.
+  */
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <dlfcn.h>
+@@ -48,7 +54,7 @@
+ extern const uint8_t *getsegmentdata(const struct mach_header *mach_header, const char *segment_name,
+     unsigned long *size);
+ 
+-static const char version_line[] = "Pong Probe: wallpaper v241: ";
++static const char version_line[] = "Pong Probe: wallpaper v242: ";
+ 
+ static void
+ say(const char *format, ...) __attribute__((format(printf, 1, 2)));

@@ -1,0 +1,15 @@
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -663,6 +663,12 @@
+ {
+     static unsigned prerequisites;
+     if (!thorModemMayRequest(prerequisites, event)) return;
++    // The regular display build needs an owned ICC path before PAS4 can run.
++    // A load-on vote and shared ARC floors can otherwise outlive this attempt.
++    if (!thorModemIccHeld()) {
++        IOLog("THOR MODEM LOAD: deferred before load-on, ICC ownership unavailable\n");
++        return;
++    }
+     int hostStatus = 0, remoteStatus = 0;
+     uint32_t stop = 0, ready = 0;
+     const char *failure = thorReadMss(hostStatus, stop, remoteStatus, ready);

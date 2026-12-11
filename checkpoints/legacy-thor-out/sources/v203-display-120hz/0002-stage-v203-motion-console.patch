@@ -1,0 +1,37 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6399,21 +6399,21 @@
+ 	error = vnode_lookup("/private/var", VNODE_LOOKUP_NOFOLLOW_ANY, &data, context);
+ 	if (!error) error = thor_stage_check_directory(data, 0, 0, 0);
+ 	if (!error) {
+-		error = thor_stage_ensure_directory(data, "thor-console-v202", 0, 0, 0755, &directory);
++		error = thor_stage_ensure_directory(data, "thor-console-v203", 0, 0, 0755, &directory);
+ 	}
+ 	if (directory) vnode_put(directory);
+ 	if (data) vnode_put(data);
+ 	if (!error) {
+-		error = thor_stage_data_payload(p, "/private/var/thor-console-v202", THOR_CONSOLE_V172_STAGE_PATH,
++		error = thor_stage_data_payload(p, "/private/var/thor-console-v203", THOR_CONSOLE_V172_STAGE_PATH,
+ 		    thor_console_v172_payload, sizeof(thor_console_v172_payload), true);
+ 	}
+ #endif
+ 	if (error) {
+-		printf("THOR CONSOLE V202: stage failed error=%d\n", error);
++		printf("THOR CONSOLE V203: stage failed error=%d\n", error);
+ 		return;
+ 	}
+ 	__atomic_store_n(&thor_console_v172_ready, 1, __ATOMIC_RELEASE);
+-	printf("THOR CONSOLE V202: staged %s bytes=%zu\n", THOR_CONSOLE_V172_STAGE_PATH,
++	printf("THOR CONSOLE V203: staged %s bytes=%zu\n", THOR_CONSOLE_V172_STAGE_PATH,
+ 	    sizeof(thor_console_v172_payload));
+ }
+ #endif
+@@ -6601,7 +6601,7 @@
+ 				env[used++] = ':';
+ 				memcpy(env + used, library, sizeof(library));
+ 				used += sizeof(library) - 1;
+-				printf("THOR CONSOLE V202: %s diagnostic armed\n", targets[i].name);
++				printf("THOR CONSOLE V203: %s diagnostic armed\n", targets[i].name);
+ 			}
+ 			break;
+ 		}

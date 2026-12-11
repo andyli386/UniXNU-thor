@@ -1,0 +1,35 @@
+--- a/drivers/NativeUfs/PongUfsTransport.cpp
++++ b/drivers/NativeUfs/PongUfsTransport.cpp
+@@ -518,6 +518,7 @@
+   if (!online || !gHost.ready) return kIOReturnNotReady;
+   uint64_t done = 0, bytes = count * kRootLogicalBlock;
+   IOReturn result = kIOReturnSuccess;
++  bool shortDescriptorCopy = false;
+   IOLockLock(mutex);
+   while (done < bytes) {
+     const uint64_t absolute = window.baseByte + block * kRootLogicalBlock + done;
+@@ -549,8 +550,13 @@
+       if (result == kIOReturnSuccess) {
+         uint8_t *data = gHost.virt + kDataOffset + inside;
+         uint64_t copied = write ? buffer->readBytes(done, data, take) : buffer->writeBytes(done, data, take);
+-        if (copied != take) result = kIOReturnUnderrun;
+-        else if (write) result = hostWrite4kLocked(0, absolute / 4096, physicalBlocks);
++        if (copied != take) {
++          // A short caller copy does not affect UFS transport ownership. On a
++          // read, count bytes delivered. On a write, never submit this chunk.
++          shortDescriptorCopy = true;
++          if (!write && copied < take) done += copied;
++          result = kIOReturnUnderrun;
++        } else if (write) result = hostWrite4kLocked(0, absolute / 4096, physicalBlocks);
+       }
+     }
+     IOLockUnlock(gHost.lock);
+@@ -558,7 +564,7 @@
+     done += take;
+   }
+   IOLockUnlock(mutex);
+-  if (result != kIOReturnSuccess && result != kIOReturnNotWritable)
++  if (result != kIOReturnSuccess && result != kIOReturnNotWritable && !shortDescriptorCopy)
+     transportFailure(write ? "block write failed" : "block read failed");
+   completion->action(completion->target, completion->parameter, result, done);
+   return kIOReturnSuccess;

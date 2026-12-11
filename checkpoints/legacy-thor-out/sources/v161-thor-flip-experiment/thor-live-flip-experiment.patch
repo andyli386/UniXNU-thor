@@ -1,0 +1,352 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1828,11 +1828,11 @@
+ 	return latched ? ThorDpuScratchLatched : ThorDpuScratchPending;
+ }
+ 
+-static void
++static bool
+ thorDpuScratchTrial(const ThorDpuMappings &map, uint64_t framebuffer, const uint8_t *source, IOLock *lock)
+ {
+ 	if (page_size != 4096 || !source || !lock || !thorDpuRefreshRouteMatches(map, framebuffer) ||
+-	    !thorDsiDomainAudit(map, kThorDsi[0])) return;
++	    !thorDsiDomainAudit(map, kThorDsi[0])) return false;
+ 
+ 	ThorDpuFlipMaps write;
+ 	write.ctl = io_map(kThorMdss + 0x16000, 0x1000, VM_WIMG_IO, VM_PROT_READ | VM_PROT_WRITE, true);
+@@ -1842,16 +1842,16 @@
+ 	}
+ 	if (!write.ctl || !write.pipes[0] || !write.pipes[1]) {
+ 		thorDpuMarker("THOR DPU SCRATCH: SKIP write aliases unavailable\n");
+-		return;
++		return false;
+ 	}
+ 
+ 	const uint32_t original = static_cast<uint32_t>(framebuffer);
+-	if (thorDpuScratchSubmit(map, write, original, original, "same-address") != ThorDpuScratchLatched) return;
++	if (thorDpuScratchSubmit(map, write, original, original, "same-address") != ThorDpuScratchLatched) return false;
+ 
+ 	const uint64_t physical = thorDpuReservedScratch();
+ 	if (!physical) {
+ 		thorDpuMarker("THOR DPU SCRATCH: SKIP no separate firmware lease\n");
+-		return;
++		return false;
+ 	}
+ 	ThorDpuScratch scratch;
+ 	scratch.memory = IOMemoryDescriptor::withPhysicalAddress(physical, kThorScratchBytes, kIODirectionInOut);
+@@ -1862,14 +1862,14 @@
+ 	if (!scratch.mapping || scratch.mapping->getLength() != kThorScratchBytes ||
+ 	    !scratch.mapping->getAddress()) {
+ 		thorDpuMarker("THOR DPU SCRATCH: SKIP dedicated buffer mapping failed\n");
+-		return;
++		return false;
+ 	}
+ 	const vm_offset_t pixels = scratch.mapping->getAddress();
+ 	IOLog("THOR DPU SCRATCH: dedicated firmware buffer pa=%#llx bytes=%llu pitch=5760\n",
+ 	    physical, static_cast<uint64_t>(kThorScratchBytes));
+ 	if (!IOLockTryLock(lock)) {
+ 		thorDpuMarker("THOR DPU SCRATCH: SKIP presenter busy at snapshot\n");
+-		return;
++		return false;
+ 	}
+ 	memcpy(reinterpret_cast<void *>(pixels), source, kThorScratchBytes);
+ 	IOLockUnlock(lock);
+@@ -1881,7 +1881,7 @@
+ 	}
+ 	if (!IOLockTryLock(lock)) {
+ 		thorDpuMarker("THOR DPU SCRATCH: SKIP presenter busy at switch\n");
+-		return;
++		return false;
+ 	}
+ 
+ 	const uint32_t address = static_cast<uint32_t>(physical);
+@@ -1889,7 +1889,7 @@
+ 	const auto submitted = thorDpuScratchSubmit(map, write, original, address, "fresh-buffer");
+ 	if (submitted == ThorDpuScratchSkipped) {
+ 		IOLockUnlock(lock);
+-		return;
++		return false;
+ 	}
+ 
+ 	/* Restore only from an idle, precisely recognized controller route.
+@@ -1903,17 +1903,107 @@
+ 		scratch.mapping = nullptr;
+ 		scratch.memory = nullptr;
+ 		thorDpuMarker("THOR DPU SCRATCH: UNCERTAIN restore, keep fresh backing pinned\n");
+-		return;
++		return false;
+ 	}
+ 	if (submitted == ThorDpuScratchLatched && thorDsiDomainAudit(map, kThorDsi[0])) {
+ 		thorDpuMarker("THOR DPU SCRATCH: PASS new-address latch and original-address restore\n");
++		return true;
+ 	} else {
+ 		thorDpuMarker("THOR DPU SCRATCH: restore confirmed, new scanout unqualified\n");
+ 	}
++	return false;
++}
++
++/* Opt-in A/B test only. Two observed scans are the existing conservative
++ * retirement qualification; while they are pending neither buffer is writable.
++ * Preserve both mappings if ownership can no longer be determined. */
++struct ThorDpuLiveFlip {
++	ThorDpuMappings read = {};
++	ThorDpuFlipMaps write = {};
++	ThorDpuScratch buffer = {};
++	uint32_t front = 0, original = 0, scratch = 0;
++	unsigned frames = 0;
++	uint64_t powerEpoch = 0;
++	bool enabled = false, uncertain = false;
++
++	bool restore()
++	{
++		if (!enabled && !uncertain) return true;
++		enabled = false;
++		if (front == original && !uncertain) {
++			uint32_t pending = 0;
++			if (thorDpuScratchRoute(read, original, pending) && !pending) return true;
++			uncertain = true;
++		}
++
++		/* A timeout can leave either address selected. Only start a fresh
++		 * transaction once both pipes agree and CTL has no pending work. */
++		uint32_t pending = 0;
++		const uint32_t candidates[] = { original, scratch };
++		for (const auto candidate : candidates) {
++			if (!thorDpuScratchRoute(read, candidate, pending) || pending) continue;
++			if (thorDpuScratchSubmit(read, write, candidate, original, "live-restore") == ThorDpuScratchLatched) {
++				front = original;
++				uncertain = false;
++				return true;
++			}
++			break;
++		}
++		uncertain = true;
++		return false;
++	}
++};
++
++static bool
++thorDpuLiveRequested()
++{
++	auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (!chosen) return false;
++	const auto *data = OSDynamicCast(OSData, chosen->getProperty("thor-live-double-buffer"));
++	uint32_t requested = 0;
++	if (data && data->getLength() == sizeof(requested)) {
++		memcpy(&requested, data->getBytesNoCopy(), sizeof(requested));
++	}
++	chosen->release();
++	return requested == 1;
+ }
+ 
+ static void
+-thorDpuProbe(uint64_t framebuffer, const uint8_t *source, IOLock *lock)
++thorDpuLiveEnable(ThorDpuLiveFlip &live, IOLock *lock, uint64_t framebuffer)
++{
++	const uint64_t physical = thorDpuReservedScratch();
++	if (!physical) return;
++	live.read.gcc = io_map(kThorGccDispAhb & ~0xffful, 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
++	live.read.clocks = io_map(kThorDispCc + 0x8000, 0x2000, VM_WIMG_IO, VM_PROT_READ, true);
++	live.read.mdss = io_map(kThorMdss, 0x84000, VM_WIMG_IO, VM_PROT_READ, true);
++	live.write.ctl = io_map(kThorMdss + 0x16000, 0x1000, VM_WIMG_IO, VM_PROT_READ | VM_PROT_WRITE, true);
++	for (unsigned i = 0; i < 2; ++i) {
++		live.write.pipes[i] = io_map(kThorMdss + kThorSsppOffset[i], 0x1000,
++		    VM_WIMG_IO, VM_PROT_READ | VM_PROT_WRITE, true);
++	}
++	live.buffer.memory = IOMemoryDescriptor::withPhysicalAddress(physical, kThorScratchBytes, kIODirectionInOut);
++	if (live.buffer.memory) {
++		live.buffer.mapping = live.buffer.memory->createMappingInTask(kernel_task, 0,
++		    kIOMapAnywhere | kIOMapCopybackCache);
++	}
++	if (!live.read.gcc || !live.read.clocks || !live.read.mdss || !live.write.ctl ||
++	    !live.write.pipes[0] || !live.write.pipes[1] || !live.buffer.mapping ||
++	    live.buffer.mapping->getLength() != kThorScratchBytes || !live.buffer.mapping->getAddress()) return;
++
++	IOLockLock(lock);
++	/* The verified probe restored the physical boot framebuffer already. */
++	if (thorDpuRefreshRouteMatches(live.read, framebuffer) &&
++	    thorDsiDomainAudit(live.read, kThorDsi[0])) {
++		live.original = live.front = static_cast<uint32_t>(framebuffer);
++		live.scratch = static_cast<uint32_t>(physical);
++		live.enabled = true;
++		thorDpuMarker("THOR LIVE FLIP: enabled for 24 eligible complete frames (two-scan guard)\n");
++	}
++	IOLockUnlock(lock);
++}
++
++static void
++thorDpuProbe(uint64_t framebuffer, const uint8_t *source, IOLock *lock, ThorDpuLiveFlip &live)
+ {
+ 	ThorDpuMappings map = {};
+ 	map.gcc = io_map(kThorGccDispAhb & ~0xffful, 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
+@@ -2024,7 +2114,10 @@
+ 	thorDpuFlipAudit(map, framebuffer);
+ 	uint32_t trial = 1;
+ 	(void)PE_parse_boot_argn("thor_flip_trial", &trial, sizeof(trial));
+-	if (trial && panel120 && source) thorDpuScratchTrial(map, framebuffer, source, lock);
++	if (trial && panel120 && source && thorDpuScratchTrial(map, framebuffer, source, lock) &&
++	    thorDpuLiveRequested()) {
++		thorDpuLiveEnable(live, lock, framebuffer);
++	}
+ 	thorDpuInteractionAudit(map, framebuffer);
+ }
+ 
+@@ -2301,6 +2394,7 @@
+ 	bool            fGpuOnly;              /* explicit bring-up policy, never the default */
+ #if XNU_PONG_ADRENO_PLATFORM
+ 	bool            fThorDpuProbePending;
++	ThorDpuLiveFlip  fThorLiveFlip;
+ 	bool            fGpuColorReceipt;
+ 	bool            fThorRetainedCadence;
+ 	bool            fThorAreaScaling;
+@@ -2329,7 +2423,7 @@
+ #endif
+ 	void reportFrameTimes(void);
+ 	void beginGraphics(void);
+-	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
++	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint8_t *panel = nullptr);
+ 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+ 	void drawClaimedRows(const struct RowJob * job, uint32_t * blendRow);
+ 	static void helperMain(void * self, wait_result_t result);
+@@ -2723,6 +2817,7 @@
+  */
+ struct RowJob {
+ 	const uint8_t * pixels;
++	uint8_t *       panel;
+ 	uint32_t        stride;
+ 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
+ 	bool            filter, unscaled, nearestThreeToTwo, areaThreeToTwo;
+@@ -2764,10 +2859,10 @@
+ 	if (fThorNativeCpuCopy && job->unscaled && sx == 0 && sy == 0 && px0 == 0 && py0 == 0 &&
+ 	    sw == 1440 && sh == 3200 && fPanelWidth == 1440 && fPanelHeight == 3200 &&
+ 	    (stride == 5888 || stride == 5760) && fRowBytes == 5760 &&
+-	    ((reinterpret_cast<uintptr_t>(pixels) | reinterpret_cast<uintptr_t>(fBase)) & 15) == 0) {
++	    ((reinterpret_cast<uintptr_t>(pixels) | reinterpret_cast<uintptr_t>(job->panel)) & 15) == 0) {
+ 		for (int32_t y = y0; y < y1; y++) {
+ 			const auto *row = reinterpret_cast<const uint32_t *>(pixels + static_cast<size_t>(y) * stride);
+-			auto *panel = reinterpret_cast<uint32_t *>(fBase + static_cast<size_t>(y) * fRowBytes);
++			auto *panel = reinterpret_cast<uint32_t *>(job->panel + static_cast<size_t>(y) * fRowBytes);
+ 			drawThorNativeRow(row, panel);
+ 		}
+ 		static unsigned reported;
+@@ -2792,7 +2887,7 @@
+ 			const auto *top = reinterpret_cast<const uint32_t *>(pixels + (size_t)row * stride);
+ 			const auto *bottom = weight ?
+ 			    reinterpret_cast<const uint32_t *>(pixels + (size_t)(row + 1) * stride) : top;
+-			auto *panel = reinterpret_cast<uint32_t *>(fBase + (size_t)y * fRowBytes);
++			auto *panel = reinterpret_cast<uint32_t *>(job->panel + (size_t)y * fRowBytes);
+ 			drawThorAreaRow(top, bottom, weight, panel, static_cast<uint32_t>(sw));
+ 		}
+ 		return;
+@@ -2802,7 +2897,7 @@
+ 		const uint32_t * from;
+ 		uint32_t * to;
+ 
+-		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
++		to = (uint32_t *) (job->panel + (size_t) y * fRowBytes);
+ 		if (job->unscaled) {
+ 			/* not scaled at all */
+ 			const uint32_t *row = (const uint32_t *)(pixels + (size_t)(sy + y - py0) * stride) + sx;
+@@ -2935,7 +3030,7 @@
+  * step, bilinear (or nearest neighbour: fb_filter=0).
+  */
+ void
+-IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
++IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint8_t *panel)
+ {
+ 	if (!canDrawLinearBGRA(s)) return;
+ 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+@@ -3037,6 +3132,7 @@
+ 		}
+ 	}
+ 	job.pixels = s->pixels();
++	job.panel = panel ? panel : fBase;
+ 	job.stride = s->info.bytesPerRow;
+ 	job.sx = sx;
+ 	job.sy = sy;
+@@ -3238,7 +3334,7 @@
+ {
+ 	auto *fb = static_cast<IOMobileFramebuffer *>(self);
+ 	const uint8_t *source = fb->fThorNativeCpuCopy ? fb->fBase : nullptr;
+-	thorDpuProbe(vinfo.v_physaddr, source, fb->fLock);
++	thorDpuProbe(vinfo.v_physaddr, source, fb->fLock, fb->fThorLiveFlip);
+ 	fb->release();
+ 	(void)thread_terminate(current_thread());
+ }
+@@ -3253,6 +3349,9 @@
+ void
+ IOMobileFramebuffer::clearPanel(void)
+ {
++#if XNU_PONG_ADRENO_PLATFORM
++	if ((fThorLiveFlip.enabled || fThorLiveFlip.uncertain) && !fThorLiveFlip.restore()) return;
++#endif
+ 	for (uint32_t y = 0; y < fPanelHeight; y++) {
+ 		uint32_t *row = reinterpret_cast<uint32_t *>(fBase + (size_t)y * fRowBytes);
+ 		for (uint32_t x = 0; x < fPanelWidth; x++) {
+@@ -3602,6 +3701,30 @@
+ 		IOLockUnlock(fLock);return kIOReturnNotReady;
+ 	}
+ 
++	uint8_t *flipTarget = nullptr;
++#if XNU_PONG_ADRENO_PLATFORM
++	uint32_t nextScanout = 0;
++	auto &live = fThorLiveFlip;
++	if (live.enabled || live.uncertain) {
++		if (live.frames == 0) live.powerEpoch = powerEpoch;
++		uint32_t pending = 0;
++		const bool eligible = live.enabled && !live.uncertain && live.frames < 24 &&
++		    powerEpoch == live.powerEpoch && desktop && fThorNativeCpuCopy && fGraphics && base &&
++		    !swapWord(swap, SWAP_SURFACE(1)) && !swapWord(swap, SWAP_SURFACE(2)) &&
++		    !swapWord(swap, SWAP_SURFACE(3)) && canDrawLinearBGRA(base) && !fDiff &&
++		    base->info.width == 1440 && base->info.height == 3200 &&
++		    !source[0] && !source[1] && source[2] == 1440 && source[3] == 3200 &&
++		    !destination[0] && !destination[1] && destination[2] == 1440 && destination[3] == 3200;
++		if (eligible && thorDpuScratchRoute(live.read, live.front, pending) && !pending) {
++			nextScanout = live.front == live.original ? live.scratch : live.original;
++			flipTarget = nextScanout == live.original ? fBase :
++			    reinterpret_cast<uint8_t *>(live.buffer.mapping->getAddress());
++		} else if (!live.restore()) {
++			IOLockUnlock(fLock);
++			return kIOReturnNotReady;
++		}
++	}
++#endif
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 		int32_t src[4], dst[4];
+@@ -3656,10 +3779,34 @@
+ 		}
+ #endif
+ 		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
+-			if (!gpuFrame) drawLayer(s, src, dst);
++			if (!gpuFrame) drawLayer(s, src, dst, flipTarget);
+ 		}
+ 	}
+ #if XNU_PONG_ADRENO_PLATFORM
++	if (flipTarget) {
++		if (nextScanout == live.scratch) {
++			constexpr unsigned chunk = 64 * 1024;
++			for (IOByteCount offset = 0; offset < kThorScratchBytes; offset += chunk) {
++				const IOByteCount left = kThorScratchBytes - offset;
++				flush_dcache64(reinterpret_cast<vm_offset_t>(flipTarget) + offset,
++				    static_cast<unsigned>(left < chunk ? left : chunk), 0);
++			}
++		}
++		if (powerEpoch != __atomic_load_n(&fPowerRequestEpoch, __ATOMIC_ACQUIRE)) {
++			(void)live.restore();
++			IOLockUnlock(fLock);
++			return kIOReturnNotReady;
++		}
++		const auto result = thorDpuScratchSubmit(live.read, live.write, live.front, nextScanout, "live");
++		if (result != ThorDpuScratchLatched) {
++			live.uncertain = true;
++			(void)live.restore();
++			IOLockUnlock(fLock);
++			return kIOReturnNotReady;
++		}
++		live.front = nextScanout;
++		++live.frames;
++	}
+ 	if (layers != 0) {
+ 		fGpuClearDeferred = false;
+ 		fGpuClearDeadline = 0;

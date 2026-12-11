@@ -1,0 +1,55 @@
+--- a/drivers/PongAdreno/PongAdrenoScanout.cpp
++++ b/drivers/PongAdreno/PongAdrenoScanout.cpp
+@@ -18,6 +18,9 @@
+ task_t client;
+ PongScanoutModeInfo mode{};
+ bool waiting=false,workerReady=false,poisoned=false,idleNotify=false;
++// Only an overdue, delivered frame with its original client still attached
++// may be released by a later definitive completion for the same sequence.
++bool awaitingLateCompletion=false;
+ uint64_t sequence=0,completed=0,sourceUse=0;
+ uint32_t nextSource=1;
+ struct Source {IOMemoryDescriptor *owner=nullptr,*memory=nullptr;IOMemoryMap *map=nullptr;
+@@ -81,7 +84,7 @@
+     if(!scanout_gate)return;
+     IOLockLock(scanout_gate);
+     if(client==owner) {
+-        waiting=false;workerReady=false;
++        waiting=false;workerReady=false;awaitingLateCompletion=false;
+         if(pending.offered && pending.delivered && !pending.done) {
+             poisoned=true; // unknown DMA lifetime: retain source/mapping.
+             note("client closed with outstanding GPU copy; retain pages",pending.id,kIOReturnAborted);
+@@ -119,7 +122,8 @@
+ {
+     if(!scanout_gate)return kIOReturnNotReady;
+     IOLockLock(scanout_gate);
+-    if(client!=owner || poisoned){IOLockUnlock(scanout_gate);return kIOReturnNotReady;}
++    const bool lateFence=awaitingLateCompletion && op==PongScanoutComplete;
++    if(client!=owner || (poisoned && !lateFence)){IOLockUnlock(scanout_gate);return kIOReturnNotReady;}
+     if(op==PongScanoutResetSources && !inBytes && !outBytes) {
+         // The matching presenter has already dropped its imports and drained
+         // their autorelease pool. Stop new offers before checking retirement.
+@@ -140,6 +144,15 @@
+         pending.status=q.status;pending.done=true;
+         if(q.status==PongScanoutNotSubmitted)workerReady=false;
+         if(q.status && q.status!=PongScanoutNotSubmitted)poisoned=true;
++        if(lateFence) {
++            awaitingLateCompletion=false;
++            if(!q.status || q.status==PongScanoutNotSubmitted) {
++                // The producer already returned. Its source cache still owns
++                // the mapping, and no new offers were possible in quarantine.
++                pending={};poisoned=false;
++                note("overdue GPU frame retired",q.sequence,q.status);
++            }
++        }
+         IOLockWakeup(scanout_gate,&pending,false);IOLockUnlock(scanout_gate);return kIOReturnSuccess;
+     }
+     if(op!=PongScanoutWait || !in || inBytes!=sizeof(PongScanoutWaitInfo) || !out || outBytes!=sizeof(PongScanoutFrame)) {
+@@ -221,6 +234,7 @@
+         if(IOLockSleepDeadline(scanout_gate,&pending,retireUntil,THREAD_UNINT)!=THREAD_AWAKENED)break;
+     }
+     if(pending.delivered && (!pending.done || (pending.status && pending.status!=PongScanoutNotSubmitted))) {
++        awaitingLateCompletion=!poisoned && !pending.done && client;
+         poisoned=true;note("GPU copy not retired; retain pages and previous frame",pending.id,pending.status?:kIOReturnTimeout);
+         IOLockUnlock(scanout_gate);return 2;
+     }

@@ -1,0 +1,214 @@
+--- a/device/drivers/NativeUfs/ModemFirmwareAccess.h
++++ b/device/drivers/NativeUfs/ModemFirmwareAccess.h
+@@ -14,12 +14,14 @@
+   unsigned reads;
+   unsigned readBudget;
+   uint64_t deadline;
+-  uint64_t cachedBlock;
+-  uint8_t cache[kModemFirmwareBlockBytes];
++  unsigned commands, nextCache;
++  uint64_t cachedBlock[2];
++  // Small reads alternate between the primary and mirror FAT during the walk.
++  uint8_t cache[2][kModemFirmwareBlockBytes];
+   uint8_t fatScratch[kModemFirmwareBlockBytes];
+   ThorModemFatMetadata metadata;
+-  // GPT mirror verification completes before this is reused for a small FAT payload.
+-  uint8_t transferScratch[kModemFirmwareEntryBytes];
++  // The GPT table and streamed FAT clusters reuse the same scratch allocation.
++  uint8_t transferScratch[4 * kModemFirmwareBlockBytes];
+ };
+ 
+ static int modemFirmwareGptVerifyLocked(ModemFirmwareProbe &probe)
+@@ -45,40 +47,73 @@
+                        kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
+       !modemFirmwareGptEntries(dma, primary.tableCrc))
+     return EIO;
+-  memcpy(probe.transferScratch, dma, sizeof(probe.transferScratch));
++  static_assert(kModemFirmwareEntryBytes <= sizeof(probe.transferScratch));
++  static_assert(sizeof(probe.transferScratch) <= kDataMax);
++  memcpy(probe.transferScratch, dma, kModemFirmwareEntryBytes);
+   if (hostRead4kLocked(kModemFirmwareLun, kModemFirmwareBackupEntries,
+                        kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
+-      memcmp(probe.transferScratch, dma, sizeof(probe.transferScratch)))
++      memcmp(probe.transferScratch, dma, kModemFirmwareEntryBytes))
+     return EIO;
+   gHost.modemFirmwareGptVerified = true;
+   return 0;
+ }
+ 
++static void modemFirmwareResetReads(ModemFirmwareProbe &probe)
++{
++  probe.reads = probe.commands = probe.nextCache = 0;
++  probe.cachedBlock[0] = probe.cachedBlock[1] = UINT64_MAX;
++}
++
++static bool modemFirmwareReadBlocks(ModemFirmwareProbe &probe, uint64_t lba,
++                                     unsigned blocks, void *out)
++{
++  const unsigned before = probe.reads;
++  probe.reads += blocks;
++  if (probe.reads > probe.readBudget)
++    return false;
++  // Yield once per 256 KiB, with the shared root-storage lock released.
++  if (probe.deadline && before / 64 != probe.reads / 64)
++    IOSleep(1);
++  if (probe.deadline && mach_absolute_time() >= probe.deadline)
++    return false;
++  ++probe.commands;
++  return hostRead4k(kModemFirmwareLun, lba, blocks, out) == kIOReturnSuccess;
++}
++
+ static bool modemFirmwareSlotRead(void *context, uint64_t offset, void *to, uint32_t bytes)
+ {
+   auto &probe = *static_cast<ModemFirmwareProbe *>(context);
+   if ((probe.deadline && mach_absolute_time() >= probe.deadline) ||
+-      !to || !bytes || bytes > kModemFirmwareBlockBytes ||
++      !to || !bytes || bytes > sizeof(probe.transferScratch) ||
+       offset > kModemFirmwareSlotBytes || bytes > kModemFirmwareSlotBytes - offset)
+     return false;
+   auto *out = static_cast<uint8_t *>(to);
+   while (bytes) {
+     const uint64_t lba = offset / kModemFirmwareBlockBytes + kModemFirmwareSlotStart[probe.slot];
+-    const uint32_t inside = offset % kModemFirmwareBlockBytes;
+-    uint32_t count = kModemFirmwareBlockBytes - inside;
+-    if (count > bytes)
+-      count = bytes;
+-    if (probe.cachedBlock != lba) {
+-      if (++probe.reads > probe.readBudget)
++    const unsigned inside = offset % kModemFirmwareBlockBytes;
++    unsigned count;
++    if (!inside && bytes >= kModemFirmwareBlockBytes) {
++      const unsigned blocks = bytes / kModemFirmwareBlockBytes;
++      if (!modemFirmwareReadBlocks(probe, lba, blocks, out))
+         return false;
+-      // Keep bulk verification cooperative and never sleep holding the UFS lock.
+-      if (probe.deadline && (probe.reads % 64) == 0)
+-        IOSleep(1);
+-      if (hostRead4k(kModemFirmwareLun, lba, 1, probe.cache) != kIOReturnSuccess)
+-        return false;
+-      probe.cachedBlock = lba;
+-    }
+-    memcpy(out, probe.cache + inside, count);
++      count = blocks * kModemFirmwareBlockBytes;
++    } else {
++      unsigned line = 0;
++      if (probe.cachedBlock[0] != lba) {
++        line = 1;
++        if (probe.cachedBlock[1] != lba) {
++          line = probe.nextCache;
++          probe.nextCache ^= 1U;
++          probe.cachedBlock[line] = UINT64_MAX;
++          if (!modemFirmwareReadBlocks(probe, lba, 1, probe.cache[line]))
++            return false;
++          probe.cachedBlock[line] = lba;
++        }
++      }
++      count = kModemFirmwareBlockBytes - inside;
++      if (count > bytes) count = bytes;
++      memcpy(out, probe.cache[line] + inside, count);
++    }
+     out += count;
+     offset += count;
+     bytes -= count;
+@@ -225,10 +260,9 @@
+ {
+   const unsigned slot = THOR_MODEM_PREFLIGHT_SLOT;
+   probe.slot = slot;
+-  probe.reads = 0;
++  modemFirmwareResetReads(probe);
+   // 109 MB payload plus FAT lookups, with a separate time bound.
+   probe.readBudget = 100000;
+-  probe.cachedBlock = UINT64_MAX;
+   clock_interval_to_deadline(90, NSEC_PER_SEC, &probe.deadline);
+   const char *error = nullptr;
+   ThorModemFat::Volume volume{};
+@@ -239,6 +273,10 @@
+   if (!error && !modemFirmwareSha384Matches(probe.metadata.mdt, kThorModemMdtPrefixBytes,
+                                             thorModemSignedDigest(probe.metadata, 0)))
+     error = "header-digest-mismatch";
++  if (!error && write)
++    IOLog("THOR MODEM FW V220: stage=begin slot=%c max-read=%zu\n",
++          'a' + slot, sizeof(probe.transferScratch));
++  uint64_t nextProgress = 64ULL * 1024 * 1024;
+   // modemFirmwareOpen verifies the pinned MDT and validates *all* PT_LOAD
+   // ranges, non-overlap and file sizes before exposing any destination offset.
+   for (unsigned index = 1; !error && index < kThorModemMdtHeaders - 1; ++index) {
+@@ -269,7 +307,7 @@
+         t.offset += size;
+         return true;
+       };
+-      if (!volume.streamFile(file, probe.fatScratch, chunk, &transfer)) {
++      if (!volume.streamFile(file, probe.transferScratch, chunk, &transfer)) {
+         error = transfer.rejected ? "destination-rejected" : "segment-read-failed";
+         break;
+       }
+@@ -299,6 +337,13 @@
+     }
+     ++counts.loads;
+     counts.zeroBytes += zeroBytes;
++    const uint64_t staged = counts.bytes + counts.zeroBytes;
++    if (write && staged >= nextProgress) {
++      IOLog("THOR MODEM FW V220: stage=progress load=%u file=%u zero=%llu commands=%u blocks=%u\n",
++            counts.loads, counts.bytes, static_cast<unsigned long long>(counts.zeroBytes),
++            probe.commands, probe.reads);
++      nextProgress = ((staged >> 26) + 1) << 26;
++    }
+   }
+   if (!error && (counts.loads != 30 || counts.pieces != 27 || counts.bytes != 109060028))
+     error = "segment-coverage-mismatch";
+@@ -395,8 +440,7 @@
+     IOLog("THOR MODEM FW V163: state=gpt-verified lun=4 slots=2 selected=none\n");
+     for (unsigned slot = 0; slot != 2; ++slot) {
+       probe->slot = slot;
+-      probe->reads = 0;
+-      probe->cachedBlock = UINT64_MAX;
++      modemFirmwareResetReads(*probe);
+       ThorModemFat::Volume volume{};
+       const char *error = modemFirmwareOpen(*probe, volume);
+       IOLog("THOR MODEM FW V163: slot=%c state=%s block-reads=%u\n", 'a' + slot,
+--- a/device/drivers/NativeUfs/ModemFirmwareFat.h
++++ b/device/drivers/NativeUfs/ModemFirmwareFat.h
+@@ -177,7 +177,7 @@
+     bool readFile(File file, uint8_t *data) const
+     {
+         if (!data || file.size > boundedFileBytes) return false;
+-        return visitFile(file, [&](uint64_t offset, uint32_t size) {
++        return visitFile(file, blockSize, [&](uint64_t offset, uint32_t size) {
+             if (!fetch(offset, data, size)) return false;
+             data += size;
+             return true;
+@@ -188,18 +188,21 @@
+ 
+     // Chunks are provisional until the entire immutable FAT chain and the
+     // caller's digest have passed. The visitor may abort without reading ahead.
+-    bool streamFile(File file, uint8_t (&scratch)[blockSize],
++    template <size_t capacity>
++    bool streamFile(File file, uint8_t (&scratch)[capacity],
+                     FileSink sink, void *sinkContext) const
+     {
++        static_assert(capacity >= blockSize && capacity <= 32768);
+         if (!sink) return false;
+-        return visitFile(file, [&](uint64_t offset, uint32_t size) {
+-            return fetch(offset, scratch, size) && sink(sinkContext, scratch, size);
++        return visitFile(file, capacity, [&](uint64_t offset, uint32_t size) {
++            return offset < bytes && size <= bytes - offset && read(context, offset, scratch, size) &&
++                sink(sinkContext, scratch, size);
+         });
+     }
+ 
+ private:
+     template <typename Visitor>
+-    bool visitFile(File file, const Visitor &visit) const
++    bool visitFile(File file, uint32_t maxChunk, const Visitor &visit) const
+     {
+         if (!file.size) return file.cluster >= 0xfff8;
+         if (!clusterBytes || file.size > bytes || (file.size - 1) / clusterBytes >= clusters)
+@@ -211,7 +214,7 @@
+             const uint32_t bytesHere = remaining < clusterBytes ? remaining : clusterBytes;
+             for (uint32_t offset = 0; offset < bytesHere;) {
+                 uint32_t chunk = bytesHere - offset;
+-                if (chunk > blockSize) chunk = blockSize;
++                if (chunk > maxChunk) chunk = maxChunk;
+                 if (!visit(clusterOffset(cluster) + offset, chunk)) return false;
+                 offset += chunk;
+             }

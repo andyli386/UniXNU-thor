@@ -1,0 +1,132 @@
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -8,7 +8,10 @@
+ enum class Result { Waiting, Closed, EarlyClose, Blocked, Invalid, Epoch, NoVersion, Timeout };
+ constexpr uint16_t LocalId=1; // First and only channel on this cold, exclusively owned edge.
+ constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8, MaxRefusals=4;
+-constexpr unsigned MaxRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+10+2*ThorQrtrProbe::MaxFragments;
++// Up to three further, peer-initiated announcements within the original receive deadline.
++constexpr unsigned MaxServicePackets=3;
++constexpr unsigned BaseRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+10+2*ThorQrtrProbe::MaxFragments;
++constexpr unsigned MaxRecords=BaseRecords+MaxServicePackets*(4+ThorQrtrProbe::MaxFragments);
+ struct DeferredOpen {
+     uint16_t cid{}, priority{};
+     unsigned length{};
+@@ -21,9 +24,12 @@
+     unsigned held{}, intentPackets{}, intentCount{};
+     uint32_t value{};
+     bool followup{};
++    uint8_t serviceIntent{};
+ };
+ struct Session {
+-    ThorQrtrProbe::Receiver one{}, followup{};
++    ThorQrtrProbe::Receiver one{}, followup{}, services[MaxServicePackets]{};
++    uint32_t grantTail[MaxServicePackets]{};
++    bool serviceWindow{};
+     uint32_t localNode{ThorQrtrProbe::Broadcast};
+     uint32_t peerIntent{}, peerCapacity{}, creditFrame{}, replyEnd{};
+     unsigned replyDone{};
+@@ -152,8 +158,19 @@
+     // A second, distinct nonreusable local buffer is available only after
+     // the peer has confirmed consumption of our HELLO using its own intent.
+     const bool next=s.followup.selected && s.replyDone;
+-    auto &receiver=next ? s.followup : one;
+-    const auto localIntent=next ? ThorQrtrProbe::FollowupIntent : ThorQrtrProbe::LocalIntent;
++    auto *current=next ? &s.followup : &one;
++    unsigned localIntent=next ? ThorQrtrProbe::FollowupIntent : ThorQrtrProbe::LocalIntent;
++    // A previously verified on-peer announcement opens only the next bounded
++    // receive slot. Every slot owns a distinct, non-reusable local intent.
++    if (next && s.serviceWindow) {
++        for (auto &slot : s.services) {
++            if (!current->peerServer(s.localNode,one.word(8))) break;
++            current=&slot;
++            ++localIntent;
++        }
++    }
++    auto &receiver=*current;
++    const bool serviceSlot=localIntent>ThorQrtrProbe::FollowupIntent;
+     const bool listen=one.selected && !one.stop && (!receiver.completed || replyWindow) &&
+                       !s.closeEnd && !s.remoteClose;
+     if (receiver.grantPending) {
+@@ -209,6 +226,9 @@
+         case IntentReq:
+             if (listen && s.established && id==s.remoteId && packet.param && !receiver.size &&
+                 packet.param<=ThorQrtrProbe::Capacity) {
++                // The previous packet was returned without reuse. Observe peer
++                // consumption of our RX_DONE before publishing another buffer.
++                if (serviceSlot && tail<s.txHead) return Result::Waiting;
+                 tx=Intent; cid=LocalId; break;
+             }
+             if (listen && s.established && id==s.remoteId && packet.param) {
+@@ -249,7 +269,7 @@
+     const uint32_t txBytes=tx==Data ? 72 : (tx==Open || tx==Intent) ? 16 : (tx ? 8 : 0);
+     const bool retire=consume && packet.cmd()==Intent;
+     const bool merge=retire && s.count && !s.log[s.count-1].tx && s.log[s.count-1].cmd==Intent;
+-    if (s.count+unsigned(consume && !merge)+unsigned(tx!=0)>MaxRecords) return Result::Invalid;
++    if (s.count+unsigned(consume && !merge)+unsigned(tx!=0)>(s.serviceWindow ? MaxRecords : BaseRecords)) return Result::Invalid;
+     if (tx && (r.size[1]-(s.txHead-tail)<txBytes+16 || s.txHead+txBytes>=r.size[1]))
+         return Result::Waiting;
+     QcomMssGlinkSample check{};
+@@ -316,6 +336,10 @@
+             if (packet.cmd()==IntentReq || packet.cmd()==Done || packet.cmd()==DoneReuse) event.value=packet.param;
+             event.followup=next && ((packet.cmd()==IntentReq && tx==Intent) ||
+                                     packet.cmd()==Data || packet.cmd()==DataCont);
++            if (event.followup && serviceSlot) {
++                event.serviceIntent=uint8_t(localIntent);
++                if (packet.cmd()==IntentReq) s.grantTail[localIntent-ThorQrtrProbe::FollowupIntent-1]=tail;
++            }
+             if (packet.cmd()==Data || packet.cmd()==DataCont) {
+                 event.value=packet.param;
+                 event.intentCount=packet.body[0];
+@@ -365,6 +389,7 @@
+         s.log[s.count++]={true,tx,cid,s.txHead,s.rxTail};
+         auto &event=s.log[s.count-1];
+         event.followup=next && (tx==Done || tx==Intent || (tx==IntentReqAck && receiver.grantPending));
++        if (event.followup && serviceSlot) event.serviceIntent=uint8_t(localIntent);
+         if (tx==Intent) {
+             receiver.size=packet.param;
+             receiver.grantPending=true;
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -48,6 +48,7 @@
+         channel.localNode=pasGlinkValue("thor-qrtr-ap-node",ThorQrtrProbe::Broadcast);
+         channel.followup.selected=channel.one.selected && channel.localNode!=ThorQrtrProbe::Broadcast &&
+                                   pasGlinkFlag("thor-qrtr-rx-followup");
++        channel.serviceWindow=channel.followup.selected && pasGlinkFlag("thor-qrtr-service-window");
+         uint64_t receiveDeadline=0;
+         clock_interval_to_deadline(150,NSEC_PER_MSEC,&receiveDeadline);
+         channelResult=Result::Timeout;
+@@ -73,6 +74,14 @@
+         }
+         for(unsigned i=0;i<channel.count;i++) {
+             const auto &event=channel.log[i];
++            if (event.serviceIntent) {
++                IOLog("THOR IPCRTR V221: frame=%u op=%s cmd=%u cid=%u value=%u chunk=%u left=%u tx_head=%u rx_tail=%u intent=%u grant_tail=%u\n",
++                      i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.value,event.intentCount,event.intentPackets,
++                      event.txHead,event.rxTail,unsigned(event.serviceIntent),
++                      !event.tx && event.cmd==ThorMssChannel::IntentReq ?
++                          channel.grantTail[event.serviceIntent-ThorQrtrProbe::FollowupIntent-1] : 0u);
++                continue;
++            }
+             if (event.followup) {
+                 IOLog("THOR IPCRTR V219: frame=%u op=%s cmd=%u cid=%u value=%u chunk=%u left=%u tx_head=%u rx_tail=%u\n",
+                       i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.value,event.intentCount,event.intentPackets,event.txHead,event.rxTail);
+@@ -138,6 +147,18 @@
+                   q.used>=36?q.word(32):0,control,server?q.word(36):0,server?q.word(40):0,
+                   server?q.word(44):0,server?q.word(48):0,unsigned(channel.replyDone && q.peerServer(channel.localNode,channel.one.word(8))));
+         }
++        for (unsigned i=0;i<ThorMssChannel::MaxServicePackets && channel.services[i].size;++i) {
++            const auto &q=channel.services[i];
++            const bool hdr=q.used>=32;
++            const unsigned control=q.control();
++            const bool server=control==4;
++            IOLog("THOR QRTR V221: intent=%u credit=%u grant_end=%u fragments=%u bytes=%u complete=%u version=%u type=%u length=%u src_node=%u src_port=%u dst_node=%u dst_port=%u confirm=%u command=%u control=%u service=%u instance=%u node=%u port=%u valid_server=%u\n",
++                  ThorQrtrProbe::FollowupIntent+1+i,q.size,q.grantEnd,q.fragments,q.used,unsigned(q.completed),
++                  hdr?q.word(0):0,hdr?q.word(4):0,hdr?q.word(20):0,hdr?q.word(8):0,hdr?q.word(12):0,
++                  hdr?q.word(24):0,hdr?q.word(28):0,hdr?q.word(16):0,q.used>=36?q.word(32):0,control,
++                  server?q.word(36):0,server?q.word(40):0,server?q.word(44):0,server?q.word(48):0,
++                  unsigned(channel.replyDone && q.peerServer(channel.localNode,channel.one.word(8))));
++        }
+         if (channel.sawBlockedRequest)
+             IOLog("THOR IPCRTR V215: request_head cid=%u size=%u available=%u\n",
+                   channel.blockedRequestCid,channel.blockedRequestSize,channel.blockedRequestAvail);

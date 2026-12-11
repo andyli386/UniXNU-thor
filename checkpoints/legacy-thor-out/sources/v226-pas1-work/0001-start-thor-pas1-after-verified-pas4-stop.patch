@@ -1,0 +1,582 @@
+--- a/device/drivers/PongPower/PongPlatformResources.cpp
++++ b/device/drivers/PongPower/PongPlatformResources.cpp
+@@ -14,6 +14,8 @@
+ #include "ThorModemArc.h"
+ #include "ThorWifiPcie.h"
+ #include "ThorActiveTcs.h"
++#include "ThorAdspArcRead.h"
++#include "ThorAdspProxy.h"
+ #include "ThorStagedBcm.h"
+ #include "ThorModemDdrStats.h"
+ #include "ThorModemAoss.h"
+@@ -31,6 +33,10 @@
+ uint32_t pasFreshStop, pasMethodsAvailable;
+ ThorModemArc modemArc{};
+ ThorModemCmdDb modemArcInputs{};
++// Live CMD DB entries for Thor's ADSP-only proxy supplies. powerLock owns
++// both publication and consumption of these two distinct ARC addresses.
++ThorModemRail adspRails[2]{};
++ThorAdspProxy adspProxy{};
+ ThorModemRail wifiMx{}, wifiCx{}; // RC0's minimums from the live CMD DB
+ ThorWifiPcie::ReferenceHandoff wifiReference; // protected by powerLock
+ // The modem ICC paths share APSS BCM/TCS state with other consumers. Until
+@@ -142,15 +148,23 @@
+     IOLog("Pong resources: %s\n", message);
+     return false;
+ }
++struct ThorResourceIo {
++    unsigned read(unsigned reg) const { return rd(reg); }
++    void write(unsigned reg, unsigned data) const { wr(reg,data); }
++    void delay() const { IODelay(10); }
++};
++static ThorActiveTcs active;
++static bool adspReadVote(uint32_t addr,uint32_t &result)
++{
++    ThorResourceIo io;
++    const char *error=thorAdspArcRead(active,io,addr,result);
++    if (error) IOLog("THOR PAS1 V226: rpmh_read=%s addr=%#x\n",error,addr);
++    return !error;
++}
+ bool rawVote(uint32_t addr, uint32_t value) {
+     char board[16] = {};
+     if (PE_parse_boot_argn("arp0", board, sizeof(board)) && strncmp(board, "thor", sizeof(board)) == 0) {
+-        struct Io {
+-            unsigned read(unsigned reg) const { return rd(reg); }
+-            void write(unsigned reg, unsigned data) const { wr(reg, data); }
+-            void delay() const { IODelay(10); }
+-        } io;
+-        static ThorActiveTcs active;
++        ThorResourceIo io;
+         const char *failure = active.vote(io, addr, value);
+         IOLog("THOR RPMH V204: drv=2 active_tcs=%d addr=%#x result=%s retained=%u "
+               "version=%#x caps=%#x active_idle=%#x active_enabled=%#x active_armed=%#x "
+@@ -385,6 +399,11 @@
+                     if (powerLock) {
+                         IOLockLock(powerLock);
+                         modemArcInputs = records;
++                        const ThorCmdRailSpec adspRequest[]={{"lcx.lvl",384,false},{"lmx.lvl",384,false}};
++                        ThorModemRail adsp[2]{};
++                        if (thorCmdReadRails(snapshot,kThorCmdDbBytes,adspRequest,adsp)==kThorCmdOk) {
++                            adspRails[0]=adsp[0];adspRails[1]=adsp[1];
++                        }
+                         const ThorCmdRailSpec minimum[] = {{"mx.lvl", 256, false}, {"cx.lvl", 256, false}};
+                         ThorModemRail supplies[2]{};
+                         if (thorCmdReadRails(snapshot, kThorCmdDbBytes, minimum, supplies) == kThorCmdOk &&
+@@ -1149,8 +1168,10 @@
+     pong_rpmh_init();
+     if (!powerLock) return false;
+     IOLockLock(powerLock);
+-    bool ok = modemArc.legacy(address, value, [](uint32_t addr, uint32_t level) {
+-        return mapped() && rawVote(addr, level);
++    bool ok = adspProxy.client(address,value,[&](uint32_t requested) {
++        return modemArc.legacy(address,requested,[](uint32_t addr,uint32_t level) {
++            return mapped() && rawVote(addr,level);
++        });
+     });
+     IOLockUnlock(powerLock);
+     return ok;
+--- a/device/drivers/PongPower/ThorPas4Kernel.inc
++++ b/device/drivers/PongPower/ThorPas4Kernel.inc
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Included by the Thor resource-only translation unit.
+ #include <IOKit/IORegistryEntry.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <libkern/c++/OSData.h>
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+@@ -217,6 +218,7 @@
+     uint32_t stopOffset;
+     PasVersionTrial version{};
+ 
++    bool graceful{};
+     bool changeStop(bool set) {
+         QcomSmem smem{reinterpret_cast<volatile uint8_t *>(smemMap->getVirtualAddress()),0x200000};
+         auto *mutex = reinterpret_cast<volatile uint32_t *>(mutexMap->getVirtualAddress());
+@@ -244,7 +246,7 @@
+         return ready && (!version.enabled || version.run(smemMap,ipccMap));
+     }
+     bool requestStop() { pasGlinkPhase(GlinkPhase::StopRequested); return changeStop(true); }
+-    bool clearStop() { return changeStop(false); }
++    bool clearStop() { const bool cleared=changeStop(false); graceful=graceful && cleared; return cleared; }
+     void waitStopAck() {
+         uint64_t deadline = 0; clock_interval_to_deadline(5,NSEC_PER_SEC,&deadline);
+         int host, remote; uint32_t stop, word;
+@@ -253,6 +255,8 @@
+             if (host != QcomSmemOk || !stop || remote != QcomSmemOk || (word & (QcomMssFatal|QcomMssStopAck))) break;
+             IOSleep(20);
+         } while (mach_absolute_time() < deadline);
++        graceful=host==QcomSmemOk && stop && remote==QcomSmemOk &&
++                 (word&QcomMssStopAck) && !(word&QcomMssFatal);
+         pasLogMss("probe-stop",host,stop,remote,word);
+     }
+     bool shutdown() {
+@@ -279,7 +283,7 @@
+     }
+ };
+ 
+-static void pasRunProbe()
++static bool pasRunProbe()
+ {
+     auto r = thorModemIccSnapshot();
+     const auto offset = __atomic_load_n(&pasFreshStop,__ATOMIC_ACQUIRE);
+@@ -296,7 +300,8 @@
+         heldRails == ThorModemArc::allRetained, absent};
+     IOLog("THOR PAS4 PROBE: methods=%u fresh_stop=%u routes=%u rails=%u provider_absent=%u held_mask=%#x\n",
+           unsigned(admission.methods),unsigned(admission.newOutbound),unsigned(admission.routes),unsigned(heldRails == ThorModemArc::allRetained),unsigned(absent),heldRails);
+-    if (!admission.allowed()) return;
++    if (!admission.allowed()) return false;
++    bool closed=false;
+     auto smem = thorMapModemRange(0x80900000,0x200000);
+     auto mutex = smem ? thorMapModemRange(0x1f43000,0x1000) : nullptr;
+     auto ipcc = mutex ? thorMapModemRange(0x0ed18000,0x1000) : nullptr;
+@@ -305,6 +310,7 @@
+         ops.version.enabled=pasVersionSelected();
+         pasGlinkBegin(smem);
+         auto outcome = ThorPasProbe::run(ops);
++        closed = outcome==ThorPasProbe::End::Stopped && ops.graceful;
+         pasGlinkReport();
+         ops.version.report();
+         IOLog("THOR PAS4 PROBE: final=%s rails=boot-retained carveout=boot-retained auth-retry=none shutdown-policy=cape-bounded\n",
+@@ -316,24 +322,26 @@
+     if (ipcc) ipcc->release();
+     if (mutex) mutex->release();
+     if (smem) smem->release();
++    return closed;
+ }
+ 
+ struct PasWindow {
+     IOMemoryMap *map;
+     uint64_t offset, bytes, file, zero;
++    uint64_t base=pasBase, capacity=pasBytes;
+ };
+ static bool pasStore(void *context, uint64_t offset, const uint8_t *source, uint32_t length)
+ {
+     auto &w = *static_cast<PasWindow *>(context);
+-    if (!length || offset >= pasBytes || length > pasBytes - offset) return false;
++    if (!length || offset >= w.capacity || length > w.capacity - offset) return false;
+     if (!w.map || offset < w.offset || offset + length > w.offset + w.bytes) {
+         if (w.map) { __asm__ volatile("dsb sy" ::: "memory"); w.map->release(); w.map = nullptr; }
+         w.offset = offset & ~uint64_t(4095);
+         // Amortize mappings across small contiguous FAT clusters without
+         // reserving a contiguous 306 MiB VA window. Store only actual spans.
+-        const uint64_t left = pasBytes - w.offset;
++        const uint64_t left = w.capacity - w.offset;
+         w.bytes = left < 0x100000 ? left : 0x100000;
+-        IODeviceMemory *memory = IODeviceMemory::withRange(pasBase + w.offset, w.bytes);
++        IODeviceMemory *memory = IODeviceMemory::withRange(w.base + w.offset, w.bytes);
+         if (!memory) return false;
+         w.map = memory->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+         memory->release();
+@@ -376,6 +384,8 @@
+     return found && words[2] == 0xc141accf && words[10] == pasBase && words[11] == pasBytes;
+ }
+ 
++#include "ThorPas1Kernel.inc"
++
+ static void pasWorker(void *, wait_result_t)
+ {
+     thread_set_thread_name(current_thread(),"thor_pas4");
+@@ -428,7 +438,7 @@
+         (unsigned long long)window.file,(unsigned long long)window.zero);
+     if (pasProbeRequested()) {
+         thorLogStagedBcm();
+-        pasRunProbe();
++        if (pasRunProbe()) pasStartAdsp();
+         return;
+     }
+     if (!thorModemIccHeld()) {
+--- /dev/null
++++ b/device/drivers/PongPower/ThorPas1Boot.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++namespace ThorPas1 {
++constexpr uint64_t Base=0x9fd00000,Bytes=0x3100000;
++constexpr unsigned MetadataBytes=5404,AllocationBytes=8192;
++enum class Stage { Inputs, Metadata, Edge, LoadOn, Rails, Cold, Init, Setup, Segments, ColdAfterLoad, Auth, Ready, Live };
++template<class Ops> Stage start(Ops &o) {
++    if (!o.inputs()) return Stage::Inputs;
++    if (!o.metadata()) return Stage::Metadata;
++    if (!o.prepare()) return Stage::Edge;
++    if (!o.on()) return Stage::LoadOn;
++    if (!o.rails()) return Stage::Rails;
++    if (!o.cold()) return Stage::Cold;
++    if (!o.init()) return Stage::Init;
++    if (!o.setup()) return Stage::Setup;
++    if (!o.load()) return Stage::Segments;
++    if (!o.cold()) return Stage::ColdAfterLoad;
++    if (!o.auth()) return Stage::Auth;
++    if (!o.ready()) return Stage::Ready;
++    o.notify();
++    return Stage::Live;
++}
++}
+--- /dev/null
++++ b/device/drivers/PongPower/ThorPas1Kernel.inc
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Same PAS thread, secure-call gate, AOSS mailbox and WAITQ/IRQ owner as PAS4.
++#include "ThorPas1Boot.h"
++extern "C" bool pmap_pong_pa_valid(uint64_t);
++extern "C" int pong_thor_adsp_read_metadata(void *,uint32_t) __attribute__((weak_import));
++extern "C" int pong_thor_adsp_load_firmware(uint64_t,uint64_t,ThorPas4Write,void *) __attribute__((weak_import));
++extern "C" int pong_thor_adsp_prepare_cold(void) __attribute__((weak_import));
++extern "C" int pong_thor_adsp_edge_state(void) __attribute__((weak_import));
++extern "C" bool pong_thor_adsp_proxy_handover(void) __attribute__((weak_import));
++extern "C" void pong_thor_adsp_ready_notify(void) __attribute__((weak_import));
++static IOBufferMemoryDescriptor *adspMetadataOwner;
++struct PasAdspOps {
++    uint64_t metadataPhys{};
++    bool loadActive{}, initIssued{}, prepared{}, authConfirmed{}, uncertain{}, waitingHandover{}, proxyReleased{};
++    IOBufferMemoryDescriptor *descriptor{};
++    IOMemoryMap *ipcc{};
++    bool inputs() {
++        if (!pasGlinkFlag("thor-adsp-pas1") || adspMetadataOwner || thorAossUsesAdspOwner() || !pasBoardWindow() || !powerLock ||
++            !pong_thor_adsp_read_metadata || !pong_thor_adsp_load_firmware ||
++            !pong_thor_adsp_prepare_cold || !pong_thor_adsp_edge_state || !pong_thor_adsp_proxy_handover || !pong_thor_adsp_ready_notify) return false;
++        // Test every physical page against XNU's actual sparse bank list.
++        for (uint64_t off=0;off<ThorPas1::Bytes;off+=4096)
++            if (pmap_pong_pa_valid(ThorPas1::Base+off)) return false;
++        bool admitted=false;
++        IOLockLock(powerLock);
++        const auto &a=adspRails[0], &b=adspRails[1];
++        // Match both real regulator-specific level tables before any write.
++        admitted=a.address && b.address && a.address!=b.address &&
++                 !modemArc.find(a.address) && !modemArc.find(b.address) &&
++                 a.corner>0 && b.corner>0 && a.highest>=a.corner && a.highest<=15 &&
++                 b.highest>=b.corner && b.highest<=15 &&
++                 modemArc.retainedMask()==ThorModemArc::allRetained;
++        IOLockUnlock(powerLock);
++        if (!admitted) return false;
++        ipcc=thorMapModemRange(0x0ed18000,0x1000);
++        return ipcc && ipcc->getVirtualAddress();
++    }
++    bool metadata() {
++        constexpr unsigned bytes=ThorPas1::AllocationBytes;
++        descriptor=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++                    IOOptionBits(kIODirectionInOut)|kIOMemoryHostPhysicallyContiguous,bytes,0xfffff000ULL);
++        if (!descriptor || descriptor->prepare()!=kIOReturnSuccess) return false;
++        prepared=true;
++        IOByteCount length=0;
++        metadataPhys=descriptor->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
++        void *dst=descriptor->getBytesNoCopy();
++        if (!dst || !metadataPhys || (metadataPhys&4095) || length<bytes ||
++            metadataPhys>0x100000000ULL-bytes || !pmap_pong_pa_valid(metadataPhys) ||
++            !pmap_pong_pa_valid(metadataPhys+bytes-4096)) return false;
++        bzero(dst,bytes);
++        const int rc=pong_thor_adsp_read_metadata(dst,ThorPas1::MetadataBytes);
++        if (rc) { IOLog("THOR PAS1 V226: metadata_errno=%d\n",rc); return false; }
++        for (unsigned i=0;i<bytes;i+=64)
++            __asm__ volatile("dc cvac,%0"::"r"(static_cast<uint8_t *>(dst)+i):"memory");
++        __asm__ volatile("dsb sy" ::: "memory");
++        return true;
++    }
++    bool prepare() { return pong_thor_adsp_prepare_cold()==0 && cold(); }
++    bool cold() {
++        const bool owned=pong_thor_adsp_edge_state()==0;
++        if (!owned && loadActive) uncertain=true; // Remote changed owner before our AUTH.
++        return owned;
++    }
++    bool on() {
++        static constexpr char packet[64]="{class: image, res: load_state, name: adsp, val: on}";
++        bool sent=false;const char *rc=thorAossRequest(packet,sent);
++        if (rc) IOLog("THOR PAS1 V226: load_on=%s published=%u\n",rc,unsigned(sent));
++        // An unexpected acknowledgment after publication retains the transaction.
++        // Sending OFF here could overtake the pending ON.
++        if (rc && sent) uncertain=true;
++        loadActive=!rc;return loadActive;
++    }
++    bool rails() {
++        IOLockLock(powerLock);
++        for (unsigned i=0;i<2;++i) {
++            const auto &r=adspRails[i];
++            adspProxy.rail[i]={r.address,unsigned(r.corner),unsigned(r.highest)};
++        }
++        const bool held=mapped() && adspProxy.acquire(adspReadVote,rawVote);
++        const auto a=adspProxy.rail[0],b=adspProxy.rail[1];
++        IOLockUnlock(powerLock);
++        IOLog("THOR PAS1 V226: rails=%u lcx=%u/%u lmx=%u/%u xo=pas4-retained\n",
++              unsigned(held),a.other,a.effective,b.other,b.effective);
++        return held;
++    }
++    void releaseProxy() {
++        IOLockLock(powerLock);
++        proxyReleased=adspProxy.release(adspReadVote,rawVote);
++        IOLockUnlock(powerLock);
++        IOLog("THOR PAS1 V226: proxy_restored=%u\n",unsigned(proxyReleased));
++    }
++    bool command(unsigned id,Args args) {
++        const auto r=ThorPas4::transact(args,pasInvoke,pasWait,pasSignal,[]{ IOSleep(30); });
++        IOLog("THOR PAS1 V226: cmd=%u smc=%lld service=%lld\n",id,(long long)r.status,(long long)r.value);
++        uncertain=r.status!=0;
++        return !r.status && !r.value;
++    }
++    bool init() {
++        initIssued=true;adspMetadataOwner=descriptor;
++        return command(QCOM_SCM_PAS_INIT_IMAGE,{qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_INIT_IMAGE),
++                       qcom_scm_args(2,QCOM_SCM_VAL,QCOM_SCM_RW,0),1,metadataPhys,0});
++    }
++    bool setup() {
++        return command(QCOM_SCM_PAS_MEM_SETUP,{qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_MEM_SETUP),
++                       qcom_scm_args(3,QCOM_SCM_VAL,QCOM_SCM_VAL,QCOM_SCM_VAL),1,ThorPas1::Base,ThorPas1::Bytes});
++    }
++    bool load() {
++        PasWindow window{};window.base=ThorPas1::Base;window.capacity=ThorPas1::Bytes;
++        const int rc=pong_thor_adsp_load_firmware(window.base,window.capacity,pasStore,&window);
++        __asm__ volatile("dsb sy" ::: "memory");
++        if (window.map) window.map->release();
++        IOLog("THOR PAS1 V226: segments_errno=%d file=%llu zero=%llu\n",rc,
++              (unsigned long long)window.file,(unsigned long long)window.zero);
++        return !rc && window.file && window.zero;
++    }
++    bool auth() {
++        authConfirmed=command(QCOM_SCM_PAS_AUTH_AND_RESET,ThorPas4::authAndReset(1));
++        return authConfirmed;
++    }
++    bool ready() {
++        // Notify LPASS of our published SMP2P descriptor. Do not drain IPCC
++        // interrupts or consume GLINK VERSION on the battery worker's edge.
++        auto send=reinterpret_cast<volatile uint32_t *>(ipcc->getVirtualAddress()+QCOM_IPCC_SEND);
++        __asm__ volatile("dsb oshst" ::: "memory");
++        *send=qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS,QCOM_IPCC_SIGNAL_SMP2P);
++        __asm__ volatile("dsb oshst" ::: "memory");
++        uint64_t until=0;clock_interval_to_deadline(5,NSEC_PER_SEC,&until);
++        int state;bool handover=false;
++        do {
++            state=pong_thor_adsp_edge_state();
++            handover|=pong_thor_adsp_proxy_handover();
++            if (state==1) {
++                // A startup proxy may be released only if LPASS took over.
++                // If this trial never raised a rail, the inherited AP vote suffices.
++                IOLockLock(powerLock);
++                const bool raised=adspProxy.raised();
++                IOLockUnlock(powerLock);
++                if (handover || !raised) return true;
++                if (!waitingHandover) {
++                    waitingHandover=true;clock_interval_to_deadline(5,NSEC_PER_SEC,&until);
++                }
++            }
++            if (state==2) break;
++            IOSleep(20);
++        } while(mach_absolute_time()<until);
++        IOLog("THOR PAS1 V226: ready_edge=%d handover=%u\n",state,unsigned(handover));
++        return false;
++    }
++    void notify() { releaseProxy();pong_thor_adsp_ready_notify(); }
++    void finish(bool live) {
++        if (!live && authConfirmed && !uncertain) {
++            const bool stopped=command(QCOM_SCM_PAS_SHUTDOWN,
++                {qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_SHUTDOWN),qcom_scm_args(1,QCOM_SCM_VAL,0,0),1,0,0});
++            if (stopped) authConfirmed=false;
++            IOLog("THOR PAS1 V226: shutdown_confirmed=%u\n",unsigned(stopped));
++        }
++        if (!live && !uncertain && !authConfirmed && loadActive) {
++            releaseProxy();
++            static constexpr char off[64]="{class: image, res: load_state, name: adsp, val: off}";
++            bool sent=false;const char *rc=thorAossRequest(off,sent);
++            IOLog("THOR PAS1 V226: rollback_load=%s published=%u\n",rc?rc:"off",unsigned(sent));
++        }
++        if (!initIssued && descriptor) {
++            if (prepared) descriptor->complete();
++            descriptor->release();
++        }
++        if (!live && (uncertain || authConfirmed))
++            IOLog("THOR PAS1 V226: cleanup=retained uncertain=%u auth_confirmed=%u\n",
++                  unsigned(uncertain),unsigned(authConfirmed));
++        if (ipcc) ipcc->release();
++    }
++};
++static void pasStartAdsp()
++{
++    PasAdspOps ops{};
++    const auto stage=ThorPas1::start(ops);
++    static const char *const states[]={"inputs","metadata","cold-prepare","load-on","rails","cold-pre-init",
++                                       "init","setup","segments","cold-pre-auth","auth","ready-timeout-or-fatal","ready"};
++    IOLog("THOR PAS1 V226: final=%s\n",states[unsigned(stage)]);
++    ops.finish(stage==ThorPas1::Stage::Live);
++}
+--- a/device/drivers/PongPower/ThorActiveTcs.h
++++ b/device/drivers/PongPower/ThorActiveTcs.h
+@@ -12,10 +12,19 @@
+     uint32_t version = 0, caps = 0, irqMask = 0, pending = 0;
+     unsigned idleMask = 0, enabledMask = 0, armedMask = 0;
+     bool retained = false;
++    // Only a read can leave an entry here. Do not reuse its slot or target
++    // after an ambiguous response. ACTIVE0 stays available to GPU/board votes.
++    uint32_t pendingRead[3]{};
+     int selected = -1;
+ 
+     template<class Io>
+     const char *vote(Io &io, uint32_t address, uint32_t value)
++    {
++        return transfer(io,address,value,nullptr);
++    }
++
++    template<class Io>
++    const char *transfer(Io &io, uint32_t address, uint32_t value, uint32_t *response)
+     {
+         selected = -1;
+         if (retained) return "prior-transaction-retained";
+@@ -26,6 +35,8 @@
+         if (major == 0 || major >= 3 || ((caps >> 12) & 63) < 8 || !commands || commands > 16)
+             return "layout-unverified";
+ 
++        if (address && (pendingRead[1] == address || pendingRead[2] == address))
++            return "prior-read-address-quarantined";
+         pending = io.read(irqStatus);
+         irqMask = io.read(irqEnable);
+         idleMask = enabledMask = armedMask = 0;
+@@ -37,12 +48,12 @@
+             if (idle) idleMask |= 1u << id;
+             if (enabled) enabledMask |= 1u << id;
+             if (ctl & ~mode) armedMask |= 1u << id;
+-            if (enabled >> commands || (!idle && !enabled)) return "active-state-unverified";
++            if (enabled >> commands || (!idle && !enabled && !pendingRead[id])) return "active-state-unverified";
+             for (unsigned i = 0; i < commands; ++i) {
+                 if ((enabled & (1u << i)) && io.read(b + 0x34 + 20 * i) == address)
+                     return "active-address-in-use";
+             }
+-            if (selected < 0 && idle && !enabled && !(pending & (1u << id)) && !(ctl & ~mode))
++            if (selected < 0 && !pendingRead[id] && (!response || id != 0) && idle && !enabled && !(pending & (1u << id)) && !(ctl & ~mode))
+                 selected = int(id);
+         }
+         if (selected < 0) return "no-empty-active-slot";
+@@ -52,14 +63,22 @@
+             return "active-slot-changed";
+         const unsigned oldWait = io.read(b + 0x10);
+         const bool irqWasEnabled = (io.read(irqEnable) & bit) != 0;
+-        // After touching a slot, any ambiguous failure quarantines the sender
+-        // for this boot. Never abort, clear, or reissue an uncertain vote.
+-        retained = true;
++        // A failed write can have changed a rail. Preserve the write sender's
++        // original fail-closed policy. A read cannot change the rail: quarantine
++        // only its slot and target. Never abort or reuse an unfinished command.
++        if (response) pendingRead[selected] = address;
++        else retained = true;
++        unsigned readDelays = 0;
++        auto pause = [&]() {
++            if (response && readDelays++ >= 200) return false;
++            io.delay();
++            return true;
++        };
+         auto sync = [&](unsigned reg, unsigned data) {
+             io.write(reg, data);
+             for (unsigned n = 0; n < 1000; ++n) {
+                 if (io.read(reg) == data) return true;
+-                io.delay();
++                if (!pause()) break;
+             }
+             return false;
+         };
+@@ -69,9 +88,9 @@
+         }
+         if (!sync(b + 0x14, ctl & ~trigger) || !sync(b + 0x14, 0))
+             return "disarm-unconfirmed";
+-        io.write(b + 0x30, 0x10108); // 8 bytes, WRITE and response requested
++        io.write(b + 0x30, response ? 0x108 : 0x10108); // length 8, response requested; only writes set bit 16
+         io.write(b + 0x34, address);
+-        io.write(b + 0x38, value);
++        if (!response) io.write(b + 0x38, value);
+         io.write(b + 0x10, 1);
+         if (!sync(b + 0x1c, 1) || !sync(b + 0x14, mode)) return "arm-unconfirmed";
+         io.write(b + 0x14, mode | trigger);
+@@ -81,7 +100,11 @@
+             const unsigned status = io.read(b + 0x3c);
+             const bool idle = io.read(b + 0x18) != 0;
+             if (!idle || (status & completed) != completed) progressed = true;
+-            else if (progressed || (io.read(irqStatus) & bit)) {
++            else if ((!response && progressed) || (io.read(irqStatus) & bit)) {
++                // An ARC baseline must come from this read's IRQ and completed
++                // command. Capture slot zero before retiring it, and publish
++                // nothing to the caller until retirement also succeeds.
++                const uint32_t word = response ? io.read(b + 0x40) : 0;
+                 if (!sync(b + 0x14, mode) || !sync(b + 0x14, 0) || !sync(b + 0x1c, 0))
+                     return "retirement-unconfirmed";
+                 io.write(irqClear, bit);
+@@ -91,10 +114,13 @@
+                     io.write(irqEnable, io.read(irqEnable) | bit);
+                     if (!(io.read(irqEnable) & bit)) return "irq-restore-unconfirmed";
+                 }
+-                retained = false;
++                if (response) {
++                    pendingRead[selected] = 0;
++                    *response = word;
++                } else retained = false;
+                 return nullptr;
+             }
+-            io.delay();
++            if (!pause()) break;
+         }
+         return "response-timeout-retained";
+     }
+--- /dev/null
++++ b/device/drivers/PongPower/ThorAdspArcRead.h
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "ThorActiveTcs.h"
++
++// Called under the same powerLock, using the same sender as APSS writes.
++// An ARC resource returns this DRV's own active corner in the response word.
++template<class Io>
++const char *thorAdspArcRead(ThorActiveTcs &sender, Io &io, uint32_t address, uint32_t &corner)
++{
++    if (!address || (address & 3)) return "invalid-arc-address";
++    uint32_t value = 0;
++    const char *error = sender.transfer(io,address,0,&value);
++    if (error) return error;
++    if (value > 15) return "invalid-arc-response";
++    corner = value;
++    return nullptr;
++}
+--- /dev/null
++++ b/device/drivers/PongPower/ThorAdspProxy.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++// All accesses under the DRV2 power lock. A new AP request replaces the
++// captured HLOS baseline only after its own, appropriately clamped write ACK.
++struct ThorAdspProxy {
++    struct Rail {uint32_t addr{},minimum{},limit{},other{},effective{};bool held{};};
++    Rail rail[2]{};
++    bool raised() const {
++        for (const auto &r:rail) if (r.held && r.effective!=r.other) return true;
++        return false;
++    }
++    template<class Read,class Write> bool acquire(Read read,Write write) {
++        for (auto &r:rail)
++            if (r.held || !r.addr || !r.minimum || r.minimum>r.limit || r.limit>15 ||
++                !read(r.addr,r.other) || r.other>r.limit) return false;
++        for (auto &r:rail) {
++            r.effective=r.other<r.minimum?r.minimum:r.other;
++            r.held=true; // A failed acknowledgement may still have reached the remote.
++            if (r.effective!=r.other && !write(r.addr,r.effective)) return false;
++        }
++        return true;
++    }
++    template<class Send> bool client(uint32_t addr,uint32_t value,Send send) {
++        for (auto &r:rail) {
++            if (!r.held || r.addr!=addr) continue;
++            if (value>r.limit) return false;
++            const uint32_t level=value<r.minimum?r.minimum:value;
++            if (!send(level)) return false;
++            r.other=value;r.effective=level;return true;
++        }
++        return send(value);
++    }
++    template<class Read,class Write> bool release(Read read,Write write) {
++        bool ok=true;
++        for (unsigned i=2;i;--i) {
++            auto &r=rail[i-1];
++            if (!r.held) continue;
++            uint32_t live=0;
++            if (!read(r.addr,live) ||
++                (live!=r.other && (live!=r.effective || !write(r.addr,r.other))) ||
++                !read(r.addr,live) || live!=r.other) {ok=false;continue;}
++            r.held=false;
++        }
++        return ok;
++    }
++};

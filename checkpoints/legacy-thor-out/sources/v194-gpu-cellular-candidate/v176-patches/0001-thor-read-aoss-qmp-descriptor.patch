@@ -1,0 +1,121 @@
+diff --git a/drivers/PongPower/PongPlatformResources.cpp b/drivers/PongPower/PongPlatformResources.cpp
+index 6f69875..74ef8ab 100644
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -9,6 +9,7 @@
+ #include "QcomScm.h"
+ #include "QcomSmem.h"
+ #include "ThorModemCmdDb.h"
++#include "ThorModemAoss.h"
+ 
+ namespace {
+ IOLock *powerLock, *smmuLeaseLock, *scmCallLock;
+@@ -244,6 +245,37 @@ void thorModemPowerPreflight()
+     IOLog("THOR MODEM POWER V175: state=%s aop=unprobed\n", state);
+ }
+ 
++/* This Thor range is the AOSS mailbox RAM in the stock live FDT.
++ * Snapshot only its descriptor, before any owner tries to open it. */
++void thorModemAossPreflight()
++{
++    constexpr uint64_t address = 0x0c300000;
++    ThorAossStatus status{"descriptor-failed", 0, 0, 0, 0, 0};
++    auto memory = IODeviceMemory::withRange(address, kThorAossRamBytes);
++    if (memory) {
++        auto map = memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
++        memory->release();
++        status.state = "map-failed";
++        if (map && map->getVirtualAddress() && map->getLength() == kThorAossRamBytes) {
++            const auto *regs = reinterpret_cast<volatile const uint32_t *>(map->getVirtualAddress());
++            ThorAossSnapshot snapshots[2]{};
++            for (auto &sample : snapshots) {
++                for (unsigned i = 0; i < sizeof(sample.words) / sizeof(sample.words[0]); ++i) {
++                    sample.words[i] = regs[i];
++                }
++                __asm__ volatile("dmb oshld" ::: "memory");
++            }
++            status = thorAossStatus(snapshots[0], snapshots[1]);
++        }
++        if (map) {
++            map->release();
++        }
++    }
++    IOLog("THOR MODEM AOSS V176: state=%s version=%u ap-box=0x%x ap-box-bytes=0x%x "
++        "aop-up=0x%x ap-up=0x%x mode=read-only\n",
++        status.state, status.version, status.box, status.boxBytes, status.aopUp, status.appsUp);
++}
++
+ void thorPas4Probe()
+ {
+     if (!pong_scm_call_lock()) {
+@@ -393,6 +425,7 @@ extern "C" void pong_thor_rmtfs_preflight(void)
+         IOLog("THOR RMTFS V162: state=read-only-preflight-pass slots=%u\n", complete);
+         thorPas4Probe();
+         thorModemPowerPreflight();
++        thorModemAossPreflight();
+     }
+ }
+ 
+diff --git a/drivers/PongPower/ThorModemAoss.h b/drivers/PongPower/ThorModemAoss.h
+new file mode 100644
+index 0000000..3058e04
+--- /dev/null
++++ b/drivers/PongPower/ThorModemAoss.h
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "QcomQmp.h"
++
++/* Same shared RAM descriptor and AP send bounds as PoNG QcomQmp.c. A
++ * stable snapshot describes the link; a channel owner still has to
++ * establish and serialize the handshake before sending any messages. */
++constexpr uint32_t kThorAossRamBytes = 0x400;
++constexpr uint32_t kThorAossUp = 0x0000ffff;
++struct ThorAossSnapshot {
++    uint32_t words[15];
++};
++
++struct ThorAossStatus {
++    const char *state;
++    uint32_t version;
++    uint32_t box;
++    uint32_t boxBytes;
++    uint32_t aopUp;
++    uint32_t appsUp;
++};
++
++static ThorAossStatus thorAossStatus(const ThorAossSnapshot &first, const ThorAossSnapshot &second)
++{
++    for (unsigned i = 0; i < 15; ++i) {
++        if (first.words[i] != second.words[i]) {
++            return {"unstable", 0, 0, 0, 0, 0};
++        }
++    }
++
++    const auto *r = second.words;
++    ThorAossStatus info{"bad-magic", r[1], r[14], r[13], 0, 0};
++    if (r[0] != 0x4d41494c) {
++        return info;
++    }
++    if (info.version != 1) {
++        info.state = "bad-version";
++        return info;
++    }
++    if ((info.box & 3u) || info.box < sizeof(ThorAossSnapshot) ||
++        info.box > kThorAossRamBytes || info.boxBytes > kThorAossRamBytes - info.box ||
++        info.boxBytes < QCOM_QMP_MESSAGE + sizeof(uint32_t)) {
++        info.state = "bad-ap-box";
++        return info;
++    }
++
++    // Each mask contains link, link ACK, channel and channel ACK, in that order.
++    for (unsigned i = 0; i < 4; ++i) {
++        info.aopUp |= uint32_t(r[3 + i] == kThorAossUp) << i;
++        info.appsUp |= uint32_t(r[9 + i] == kThorAossUp) << i;
++    }
++    // qcom_qmp_step adopts an existing channel with these five UP signals.
++    info.state = info.appsUp == 0xf && (info.aopUp & 4) ? "open-observed" :
++        (info.aopUp || info.appsUp) ? "handshake-pending" : "inactive";
++    return info;
++}

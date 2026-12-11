@@ -1,0 +1,64 @@
+--- a/device/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.c
++++ b/device/drivers/PongAdreno/ArmSmmu4K/ArmSmmu4KLive.c
+@@ -254,8 +254,21 @@
+     size_t table_page;
+ } LeafCursor;
+ #define EMPTY_LEAF_CURSOR ((LeafCursor){UINT64_MAX,0})
+-static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
+-    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,size_t *index,ArmSmmu4KLiveResult *r);
++static ArmSmmu4KStatus resolve_leaf(const ArmSmmu4KLiveArena *a,
++    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,ArmSmmu4KLiveResult *r);
++
++/* In a large buffer nearly every leaf shares the already validated upper
++ * descriptors with its predecessor. Keep that lookup at the call site. */
++static inline __attribute__((always_inline)) ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
++    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,size_t *index,ArmSmmu4KLiveResult *r)
++{
++    if(cursor->virtual_table!=(va>>21)) {
++        ArmSmmu4KStatus status=resolve_leaf(a,shape,va,cursor,r);
++        if(status!=ArmSmmu4KSuccess)return status;
++    }
++    *index=cursor->table_page*512+((va>>12)&511);
++    return ArmSmmu4KSuccess;
++}
+ /* The changed leaves alone, through the table path each one's address takes: before the store (after=0) each holds what the
+  * operation replaces (nothing for a map, its range's descriptor for an unmap), after it what the operation wrote. */
+ static ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
+@@ -314,14 +327,9 @@
+     status=verify(a,&shape,ranges,count,0,0,0,r);
+     r->complete=status==ArmSmmu4KSuccess;return status;
+ }
+-static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
+-    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,size_t *index,ArmSmmu4KLiveResult *r)
++static ArmSmmu4KStatus resolve_leaf(const ArmSmmu4KLiveArena *a,
++    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,ArmSmmu4KLiveResult *r)
+ {
+-    const uint64_t virtual_table=va>>21;
+-    if(cursor->virtual_table==virtual_table) {
+-        *index=cursor->table_page*512+((va>>12)&511);
+-        return ArmSmmu4KSuccess;
+-    }
+     size_t page=0;
+     for(unsigned level=shape->start_level;level<3;++level) {
+         unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
+@@ -331,8 +339,7 @@
+             physical-a->config.table_physical>=shape->table_pages*PAGE)return ArmSmmu4KStateMismatch;
+         page=(size_t)((physical-a->config.table_physical)/PAGE);
+     }
+-    *cursor=(LeafCursor){virtual_table,page};
+-    *index=page*512+((va>>12)&511);
++    *cursor=(LeafCursor){va>>21,page};
+     return ArmSmmu4KSuccess;
+ }
+ static int overlaps(uint64_t a,uint64_t abytes,uint64_t b,uint64_t bbytes)
+@@ -455,7 +462,9 @@
+      * and the change set. The checked, sorted and disjoint ranges above then
+      * describe themselves. The actual old page-table entries are still verified
+      * below before any store, including on this path. */
+-    if(map || before!=changes || count!=change_count) {
++    /* With an empty old software description a map also expects zero
++     * everywhere. The physical PTE preflight below still proves it. */
++    if(map ? count!=0 : (before!=changes || count!=change_count)) {
+         for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+             uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
+             if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;

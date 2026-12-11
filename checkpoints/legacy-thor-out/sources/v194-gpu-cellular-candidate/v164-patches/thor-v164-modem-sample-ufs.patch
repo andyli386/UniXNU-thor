@@ -1,0 +1,236 @@
+--- a/ModemFirmwareAccess.h
++++ b/ModemFirmwareAccess.h
+@@ -12,7 +12,8 @@
+   uint8_t cache[kModemFirmwareBlockBytes];
+   uint8_t fatScratch[kModemFirmwareBlockBytes];
+   ThorModemFatMetadata metadata;
+-  uint8_t primary[kModemFirmwareEntryBytes];
++  // GPT mirror verification completes before this is reused for a small FAT payload.
++  uint8_t transferScratch[kModemFirmwareEntryBytes];
+ };
+ 
+ static int modemFirmwareGptVerifyLocked(ModemFirmwareProbe &probe)
+@@ -38,10 +39,10 @@
+                        kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
+       !modemFirmwareGptEntries(dma, primary.tableCrc))
+     return EIO;
+-  memcpy(probe.primary, dma, sizeof(probe.primary));
++  memcpy(probe.transferScratch, dma, sizeof(probe.transferScratch));
+   if (hostRead4kLocked(kModemFirmwareLun, kModemFirmwareBackupEntries,
+                        kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
+-      memcmp(probe.primary, dma, sizeof(probe.primary)))
++      memcmp(probe.transferScratch, dma, sizeof(probe.transferScratch)))
+     return EIO;
+   gHost.modemFirmwareGptVerified = true;
+   return 0;
+@@ -74,6 +75,54 @@
+   return true;
+ }
+ 
++static bool modemFirmwareSha384Matches(const void *contents, unsigned bytes,
++                                         const uint8_t *expected)
++{
++  static_assert(SHA384_DIGEST_LENGTH == kThorModemDigestBytes);
++  SHA384_CTX hash;
++  uint8_t digest[SHA384_DIGEST_LENGTH];
++  SHA384_Init(&hash);
++  SHA384_Update(&hash, contents, bytes);
++  SHA384_Final(digest, &hash);
++  return !memcmp(digest, expected, sizeof(digest));
++}
++
++static void modemFirmwarePayloadSamples(ModemFirmwareProbe &probe,
++                                         const ThorModemFat::Volume &volume)
++{
++  static_assert(ThorModemFat::boundedFileBytes <= sizeof(probe.transferScratch));
++  constexpr unsigned sampleLimit = 4;
++  const auto &metadata = probe.metadata;
++  unsigned count = 0, bytes = 0, mask = 0;
++  const char *state = "sample-verified";
++  if (!modemFirmwareSha384Matches(metadata.mdt, kThorModemMdtPrefixBytes,
++                                 thorModemSignedDigest(metadata, 0))) {
++    state = "header-digest-mismatch";
++  } else {
++    for (unsigned i = 1; i < kThorModemMdtHeaders - 1 && count < sampleLimit; ++i) {
++      ThorModemFat::File file{};
++      if (!thorModemSmallPayload(metadata, i, file))
++        continue;
++      if (!volume.readFile(file, probe.transferScratch)) {
++        state = "sample-read-failed";
++        break;
++      }
++      if (!modemFirmwareSha384Matches(probe.transferScratch, file.size,
++                                     thorModemSignedDigest(metadata, i))) {
++        state = "sample-digest-mismatch";
++        break;
++      }
++      ++count;
++      bytes += file.size;
++      mask |= 1U << i;
++    }
++    if (!count && !strcmp(state, "sample-verified"))
++      state = "no-bounded-payload";
++  }
++  IOLog("THOR MODEM FW V164: slot=%c state=%s pieces=%u bytes=%u piece-mask=0x%08x block-reads=%u\n",
++        'a' + probe.slot, state, count, bytes, mask, probe.reads);
++}
++
+ static void modemFirmwarePreflight()
+ {
+   if (!__atomic_load_n(&gWifiUfsReady, __ATOMIC_ACQUIRE)) {
+@@ -100,8 +149,10 @@
+       probe->reads = 0;
+       probe->cachedBlock = UINT64_MAX;
+       const char *state = "fat-unavailable";
++      bool sample = false;
++      ThorModemFat::Volume volume{};
+       if (thorModemReadFat(modemFirmwareSlotRead, probe, kModemFirmwareSlotBytes,
+-                           probe->metadata, probe->fatScratch)) {
++                           probe->metadata, probe->fatScratch, &volume)) {
+         SHA256_CTX hash;
+         uint8_t digest[sizeof(kThorModemMdtDigest)];
+         SHA256_Init(&hash);
+@@ -111,10 +162,13 @@
+           state = "mdt-digest-mismatch";
+         else if (!thorModemMdtLayout(probe->metadata))
+           state = "mdt-layout-mismatch";
+-        else
++        else {
+           state = "mdt-and-piece-sizes-verified";
++          sample = true;
++        }
+       }
+       IOLog("THOR MODEM FW V163: slot=%c state=%s block-reads=%u\n", 'a' + slot, state, probe->reads);
++      if (sample) modemFirmwarePayloadSamples(*probe, volume);
+     }
+   }
+ 
+--- a/ModemFirmwareFat.h
++++ b/ModemFirmwareFat.h
+@@ -9,6 +9,7 @@
+ struct ThorModemFatMetadata {
+     uint8_t mdt[5884];
+     uint32_t pieceBytes[32];
++    uint16_t pieceCluster[32];
+     uint32_t pieceMask;
+ };
+ 
+@@ -18,6 +19,7 @@
+ // to the identified partition and the FAT volume described by its BPB.
+ constexpr uint64_t imageSize = 398458880;
+ constexpr uint32_t blockSize = 4096;
++constexpr uint32_t boundedFileBytes = 12288;
+ constexpr uint32_t directoryLimit = 128 * 1024;
+ 
+ static inline uint16_t read16(const uint8_t *p)
+@@ -174,7 +176,8 @@
+ 
+     bool readFile(File file, uint8_t *data) const
+     {
+-        uint16_t seen[12];  // ceil(5884 / minimum 512-byte cluster)
++        if (!data || file.size > boundedFileBytes) return false;
++        uint16_t seen[boundedFileBytes / 512];
+         unsigned visited = 0;
+         uint32_t remaining = file.size;
+         uint16_t cluster = file.cluster;
+@@ -277,6 +280,7 @@
+                 if (index >= 32 || metadata.pieceMask & (uint32_t(1) << index)) return false;
+                 metadata.pieceMask |= uint32_t(1) << index;
+                 metadata.pieceBytes[index] = file.size;
++                metadata.pieceCluster[index] = file.cluster;
+             }
+             offset += chunk;
+         }
+@@ -289,18 +293,23 @@
+ } // namespace ThorModemFat
+ 
+ static inline bool thorModemReadFat(ThorModemFatRead read, void *context, uint64_t imageBytes,
+-                                    ThorModemFatMetadata &metadata, uint8_t (&scratch)[4096])
++                                    ThorModemFatMetadata &metadata, uint8_t (&scratch)[4096],
++                                    ThorModemFat::Volume *opened = nullptr)
+ {
+     metadata.pieceMask = 0;
+     for (auto &size : metadata.pieceBytes) size = 0;
++    for (auto &cluster : metadata.pieceCluster) cluster = 0;
+     ThorModemFat::Volume volume{};
+     volume.read = read;
+     volume.context = context;
+     volume.bytes = imageBytes;
+     uint16_t directory = 0;
+     ThorModemFat::File mdt{};
+-    return read && imageBytes == ThorModemFat::imageSize && volume.open(scratch) &&
+-        ThorModemFat::imageDirectory(volume, scratch, directory) &&
+-        ThorModemFat::readDirectory(volume, directory, metadata, scratch, mdt) &&
+-        volume.readFile(mdt, metadata.mdt);
+-}
++    if (!read || imageBytes != ThorModemFat::imageSize || !volume.open(scratch) ||
++        !ThorModemFat::imageDirectory(volume, scratch, directory) ||
++        !ThorModemFat::readDirectory(volume, directory, metadata, scratch, mdt) ||
++        !volume.readFile(mdt, metadata.mdt))
++        return false;
++    if (opened) *opened = volume;
++    return true;
++}
+--- a/ModemFirmwareMetadata.h
++++ b/ModemFirmwareMetadata.h
+@@ -1,8 +1,12 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ 
+-// Pin the stock Thor metadata observed in both original slots. Validating
+-// the directory lengths here does not validate any split payload contents.
++// Pin the stock Thor metadata observed in both original slots.
++static constexpr unsigned kThorModemMdtPrefixBytes = 1076;
++static constexpr unsigned kThorModemDigestTableOffset = kThorModemMdtPrefixBytes + 288;
++static constexpr unsigned kThorModemDigestBytes = 48;
++static constexpr unsigned kThorModemMdtHeaders = 32;
++
+ static const uint8_t kThorModemMdtDigest[] = {
+     0x11, 0x58, 0x0f, 0x3e, 0xea, 0x62, 0x14, 0x0d,
+     0x0e, 0x7f, 0x67, 0xfb, 0xbd, 0x79, 0x16, 0x69,
+@@ -15,14 +19,23 @@
+   return uint16_t(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
+ }
+ 
++// Only use after validating the pinned MDT digest and the program headers.
++static const uint8_t *thorModemSignedDigest(const ThorModemFatMetadata &metadata, unsigned index)
++{
++  static_assert(kThorModemDigestTableOffset +
++      kThorModemMdtHeaders * kThorModemDigestBytes <= sizeof(metadata.mdt));
++  return index < kThorModemMdtHeaders ?
++      metadata.mdt + kThorModemDigestTableOffset + index * kThorModemDigestBytes : nullptr;
++}
++
+ static bool thorModemMdtLayout(const ThorModemFatMetadata &metadata)
+ {
+   const auto *mdt = metadata.mdt;
+   constexpr uint64_t base = 0x8bc00000;
+   constexpr uint64_t end = 0x9ee00000;
+-  constexpr unsigned headerCount = 32;
++  constexpr unsigned headerCount = kThorModemMdtHeaders;
+   constexpr unsigned headerBytes = 32;
+-  constexpr unsigned prefixBytes = 1076;
++  constexpr unsigned prefixBytes = kThorModemMdtPrefixBytes;
+   constexpr unsigned hashBytes = 4808;
+   if (sizeof(metadata.mdt) != prefixBytes + hashBytes ||
+       memcmp(mdt, "\x7f" "ELF\x01\x01\x01", 7) != 0 ||
+@@ -76,3 +89,19 @@
+   return loads == 30 && lowest == base && highest == end &&
+       pieces == 27 && bytes == 109060028;
+ }
++
++static bool thorModemSmallPayload(const ThorModemFatMetadata &metadata, unsigned index,
++                                  ThorModemFat::File &file)
++{
++  if (!index || index >= kThorModemMdtHeaders - 1 ||
++      !(metadata.pieceMask & (1U << index)))
++    return false;
++  const auto *ph = metadata.mdt + 52 + index * 32;
++  const uint32_t bytes = le32(ph + 16);
++  if (le32(ph) != 1 || !bytes || bytes > ThorModemFat::boundedFileBytes ||
++      bytes > le32(ph + 20) || metadata.pieceBytes[index] != bytes ||
++      uint64_t(le32(ph + 4)) + bytes <= sizeof(metadata.mdt))
++    return false;
++  file = {metadata.pieceCluster[index], bytes};
++  return true;
++}

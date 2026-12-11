@@ -1,0 +1,36 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -145,6 +145,7 @@
+ 
+ /* Give the Metal test a bounded number of records in PongConsole per boot. */
+ static unsigned pong_settings_receipt_count;
++static unsigned pong_settings_about_receipt_count;
+ static unsigned pong_desktop_receipt_count;
+ static unsigned pong_touch_receipt_count;
+ static unsigned pong_touch_edge_receipt_count;
+@@ -224,6 +225,11 @@
+ 	unsigned metal = 0, scanout = 0;
+ 	const bool settings_timing = settings &&
+ 	    strncmp(text, "Pong Settings: ", sizeof("Pong Settings: ") - 1) == 0;
++	static const char about_prefix[] = "Pong Settings: About ";
++	const bool settings_about = settings_timing &&
++	    strncmp(text, about_prefix, sizeof(about_prefix) - 1) == 0;
++	unsigned *settings_counter = settings_about ? &pong_settings_about_receipt_count :
++	    &pong_settings_receipt_count;
+ 	const bool metal_timing =
+ 	    strncmp(text, "Pong Metal: ", sizeof("Pong Metal: ") - 1) == 0 &&
+ 	    PE_parse_boot_argn("pong_metal", &metal, sizeof(metal)) && metal == 1 &&
+@@ -242,9 +248,10 @@
+ 	}
+ 	if (req->newlen < 256 && (settings_timing || metal_timing || touch_timing) &&
+ 	    pong_metal_receipt_reserve(touch_timing ? touch_counter :
+-	        settings ? &pong_settings_receipt_count :
++	        settings ? settings_counter :
+ 	        (handoff ? &pong_desktop_handoff_count : &pong_desktop_receipt_count),
+-	        touch_counter == &pong_touch_edge_receipt_count ? 2048 : 48)) {
++	        touch_counter == &pong_touch_edge_receipt_count ? 2048 :
++	        (settings_about ? 128 : 48))) {
+ 		size_t end = strnlen(text, req->newlen);
+ 		if (end && text[end - 1] == '\n') {
+ 			end--;

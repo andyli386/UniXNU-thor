@@ -1,0 +1,20 @@
+--- a/PongMetal/NativeBridgeMetalFrontend.mm
++++ b/PongMetal/NativeBridgeMetalFrontend.mm
+@@
+- const bool failed=self.completionSyncFailed || (!self.failedLocally && self.status!=MTLCommandBufferStatusCompleted);
+- if(failed)reportProducerFailure(_handle,self.commitIndex,runtimeStatus,displayHandoffs,syncFailure);
++ const bool failed=self.completionSyncFailed || (!self.failedLocally && self.status!=MTLCommandBufferStatusCompleted);
++ // A submit can fail before the runtime delivers didSchedule (for example,
++ // NativeAdreno submit returns kIOReturnNoResources). In that case the GPU
++ // never owned the IOSurface, so marking it gpuFailed permanently would turn
++ // a transient resource failure into a sticky CPU/GPU handoff failure. Only
++ // poison after the runtime has acknowledged scheduling, where DMA may have
++ // started and retaining the conservative lifetime is required.
++ bool scheduled=false;
++ @synchronized(self){scheduled=_schedulingDelivered;}
++ const bool poison=failed && scheduled;
++ if(failed)reportProducerFailure(_handle,self.commitIndex,runtimeStatus,displayHandoffs,syncFailure);
+@@
+- const auto release=pongsurface::complete(displayHandoffs,failed,sample?&releaseSamples:nullptr,nowUs);
++ const auto release=pongsurface::complete(displayHandoffs,poison,sample?&releaseSamples:nullptr,nowUs);
+*** End Patch

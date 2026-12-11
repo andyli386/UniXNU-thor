@@ -1,0 +1,198 @@
+--- a/iokit/Kernel/MiniIOSurface.h
++++ b/iokit/Kernel/MiniIOSurface.h
+@@ -171,6 +171,7 @@
+ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t * freeing, uint32_t * again);
+ /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
+ void            MiniIOSurfaceClearKept(void);
++void            MiniIOSurfaceClearKeptUntil(bool (*queued)(void *), void *context);
+ enum class MiniIOSurfaceWriterState : uint8_t {
+ 	None = 0,
+ 	Immediate,
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -215,10 +215,13 @@
+ 	bool transferable;
+ 	bool clear;
+ 	bool busy;
++	vm_size_t clearedBytes;   /* zeroed prefix of a pool-owned piece */
+ 	uint64_t expires;
+ } gSurfaceKept[SURFACE_KEPT];
+ static IOLock *         gSurfaceKeptLock;
+ static thread_call_t    gSurfaceClearing;
++static uint64_t         gSurfaceClearDeadline;  /* protected by gSurfaceKeptLock */
++static void surfaceScheduleClear(unsigned delayMs);
+ static uint32_t         gSurfacesGivenAgain;
+ static uint64_t         gSurfaceKeptBytes;
+ 
+@@ -274,24 +277,74 @@
+ 	return remainingBytes;
+ }
+ 
++/* The presenter can yield between 512 KiB chunks. A busy slot cannot be
++ * taken or discarded. Call the queue predicate with no pool lock held. */
++void
++MiniIOSurfaceClearKeptUntil(bool (*queued)(void *), void *context)
++{
++	if (gSurfaceKeptLock == NULL) {
++		return;
++	}
++	IOLockLock(gSurfaceKeptLock);
++	for (auto &slot : gSurfaceKept) {
++		IOBufferMemoryDescriptor *memory = slot.memory;
++		if (memory == NULL || slot.clear || slot.busy) {
++			continue;
++		}
++		slot.busy = true;
++		vm_size_t offset = slot.clearedBytes;
++		const vm_size_t start = offset, bytes = memory->getCapacity();
++		IOLockUnlock(gSurfaceKeptLock);
++		auto *pixels = static_cast<uint8_t *>(memory->getBytesNoCopy());
++		while (offset < bytes) {
++			if (queued && queued(context)) {
++				break;
++			}
++			vm_size_t size = bytes - offset;
++			if (queued && size > (512u << 10)) {
++				size = 512u << 10;
++			}
++			bzero(pixels + offset, size);
++			offset += size;
++		}
++		IOLockLock(gSurfaceKeptLock);
++		slot.clearedBytes = offset;
++		slot.clear = offset == bytes;
++		slot.busy = false;
++		if (!slot.clear) {
++			static uint64_t yields, deferredBytes;
++			const uint64_t n = ++yields;
++			const uint64_t total = deferredBytes += bytes - offset;
++			IOLockUnlock(gSurfaceKeptLock);
++			surfaceScheduleClear(SURFACE_CLEAR_MS);
++			if (n == 1 || (n & 127) == 0) {
++				IOLog("THOR SURFACE RECLAIM V224: yields=%llu deferred_bytes=%llu last_prefix=%llu pass_bytes=%llu\n",
++				    (unsigned long long)n, (unsigned long long)total,
++				    (unsigned long long)offset, (unsigned long long)(offset - start));
++			}
++			return;
++		}
++	}
++	IOLockUnlock(gSurfaceKeptLock);
++}
++
+ void
+ MiniIOSurfaceClearKept(void)
+ {
+-	if (gSurfaceKeptLock == NULL) {
+-		return;
+-	}
++	MiniIOSurfaceClearKeptUntil(NULL, NULL);
++}
++
++/* New returns to the pool may bring a poll forward but must never
++ * postpone the existing zeroing deadline during continuous presentation. */
++static void
++surfaceScheduleClear(unsigned delayMs)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+ 	IOLockLock(gSurfaceKeptLock);
+-	for (auto &slot : gSurfaceKept) {
+-		IOBufferMemoryDescriptor * memory = slot.memory;
+-		if (memory == NULL || slot.clear || slot.busy) {
+-			continue;
+-		}
+-		slot.busy = true;
+-		IOLockUnlock(gSurfaceKeptLock);
+-		bzero(memory->getBytesNoCopy(), memory->getCapacity());
+-		IOLockLock(gSurfaceKeptLock);
+-		slot.busy = false;
+-		slot.clear = true;
++	if (!gSurfaceClearDeadline || deadline < gSurfaceClearDeadline) {
++		gSurfaceClearDeadline = deadline;
++		thread_call_enter_delayed(gSurfaceClearing, deadline);
+ 	}
+ 	IOLockUnlock(gSurfaceKeptLock);
+ }
+@@ -299,14 +352,15 @@
+ static void
+ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
+ {
++	IOLockLock(gSurfaceKeptLock);
++	gSurfaceClearDeadline = 0;
++	IOLockUnlock(gSurfaceKeptLock);
+ 	const bool pressure = surfaceMemoryPressure();
+ 	if (!pressure) {
+ 		MiniIOSurfaceClearKept();
+ 	}
+ 	if (surfaceDiscardKept(pressure) != 0) {
+-		AbsoluteTime deadline;
+-		clock_interval_to_deadline(SURFACE_POOL_POLL_MS, kMillisecondScale, &deadline);
+-		thread_call_enter_delayed(gSurfaceClearing, deadline);
++		surfaceScheduleClear(SURFACE_POOL_POLL_MS);
+ 	}
+ }
+ 
+@@ -317,7 +371,7 @@
+ surfaceMemory(vm_size_t bytes, bool ownedPixels, bool * transferable)
+ {
+ 	IOBufferMemoryDescriptor * memory = NULL;
+-	bool clear = false;
++	vm_size_t clearedBytes = 0;
+ 	*transferable = false;
+ 
+ 	if (bytes >= SURFACE_KEEP_FROM && bytes <= SURFACE_KEEP_MAX && gSurfaceKeptLock != NULL) {
+@@ -327,7 +381,7 @@
+ 				if (slot.memory != NULL && !slot.busy && (pass == 1 || slot.clear) &&
+ 				    slot.memory->getCapacity() == bytes) {
+ 					memory = slot.memory;
+-					clear = slot.clear;
++					clearedBytes = slot.clearedBytes;
+ 					*transferable = slot.transferable;
+ 					slot = {};
+ 					OSIncrementAtomic(&gSurfacesGivenAgain);
+@@ -337,8 +391,8 @@
+ 			}
+ 		}
+ 		IOLockUnlock(gSurfaceKeptLock);
+-		if (memory != NULL && !clear) {
+-			bzero(memory->getBytesNoCopy(), bytes);
++		if (memory != NULL && clearedBytes < bytes) {
++			bzero(static_cast<uint8_t *>(memory->getBytesNoCopy()) + clearedBytes, bytes - clearedBytes);
+ 		}
+ 	}
+ 	for (unsigned attempt = 0; memory == NULL && attempt < 2; attempt++) {
+@@ -400,9 +454,7 @@
+ 		}
+ 		IOLockUnlock(gSurfaceKeptLock);
+ 		if (memory == NULL) {
+-			AbsoluteTime deadline;
+-			clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
+-			thread_call_enter_delayed(gSurfaceClearing, deadline);
++			surfaceScheduleClear(SURFACE_CLEAR_MS);
+ 			return;
+ 		}
+ 	}
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -3977,7 +3977,20 @@
+ 				MiniIOSurfaceDrop(surfaces[layer]);
+ 			}
+ 		}
+-		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
++#if XNU_PONG_ADRENO_PLATFORM
++		if (fThorRetainedCadence) {
++			MiniIOSurfaceClearKeptUntil([](void *context) {
++				auto *self = static_cast<IOMobileFramebuffer *>(context);
++				IOLockLock(self->fSwapLock);
++				const bool queued = self->fSwapsWaiting != 0;
++				IOLockUnlock(self->fSwapLock);
++				return queued;
++			}, this);
++		} else
++#endif
++		{
++			MiniIOSurfaceClearKept();
++		}
+ #if XNU_PONG_ADRENO_PLATFORM
+ 		if (fThorDpuProbePending && result == kIOReturnSuccess && fLayersShown &&
+ 		    strcmp(presenterWho, "backboardd") == 0) {

@@ -1,0 +1,56 @@
+--- a/drivers/ArmCpu/PongCpuPolicy.h
++++ b/drivers/ArmCpu/PongCpuPolicy.h
+@@ -2,7 +2,7 @@
+  * Pong EPSS requests, native LUTs and 4+3+1 topology. Register facts:
+  * NothingOSS SM8475 cpufreq-hw; per-core DCVS follows upstream EPSS.
+  * pong_cpu_policy=0 disables votes, 1 selects load-based scaling and
+- * 2 (default) holds the highest allowed non-boost request in each domain.
++ * 2 (default outside Thor) holds the highest allowed non-boost request in each domain.
+  * EPSS/LMh still controls actual voltage, frequency and thermal mitigation.
+  */
+ #pragma once
+@@ -23,6 +23,8 @@
+ static Domain domains[]={{0,4,1804800},{4,3,2496000},{7,1,2995200}};
+ static IOMemoryMap *pdmem_map;
+ static unsigned mode=2,started;
++static bool thorDemandDefault;
++static unsigned thorFirstDown,thorFirstRecovery;
+ static void stop() __attribute__((noreturn));
+ static void stop()
+ {thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);__builtin_unreachable();}
+@@ -151,13 +153,34 @@
+             if(d.khz[selected]<freq && ++d.down<4)continue;
+             d.down=0;
+             request(d,selected);
++            if(thorDemandDefault) {
++                const unsigned bit=1u << d.first;
++                const bool lower=d.khz[selected]<freq;
++                const bool firstDown=lower && !(thorFirstDown&bit);
++                const bool firstRecovery=!lower && (thorFirstDown&bit) && !(thorFirstRecovery&bit);
++                if(firstDown || firstRecovery) {
++                    if(firstDown)thorFirstDown|=bit;else thorFirstRecovery|=bit;
++                    // PERF_STATE is the hardware request readback. DOMAIN_STATE is
++                    // reported raw and must not be mistaken for die temperature.
++                    IOLog("THOR CPU V211: cpu=%u event=%s from_khz=%u request_khz=%u row=%u request_readback=%u lmh_status=0x%x domain_state=0x%x\n",
++                        d.first,firstDown?"first-down":"first-recovery",freq,d.khz[selected],selected,
++                        d.regs[0x320/4],d.regs[0x30c/4],d.regs[0x20/4]);
++                }
++            }
+         }
+     }
+ }
+ static void start()
+ {
+     if(__atomic_exchange_n(&started,1,__ATOMIC_ACQ_REL))return;
+-    PE_parse_boot_argn("pong_cpu_policy",&mode,sizeof mode);
++    if(!PE_parse_boot_argn("pong_cpu_policy",&mode,sizeof mode)) {
++        char board[16]={};
++        if(PE_parse_boot_argn("arp0",board,sizeof board) && !strcmp(board,"thor")) {
++            mode=1;
++            thorDemandDefault=true;
++            IOLog("THOR CPU V211: governor=load source=thor-default sample_ms=32 down_samples=4\n");
++        }
++    }
+     if(!mode)return;
+     if(mode>2){IOLog("Pong CPU: invalid pong_cpu_policy=%u; EPSS votes skipped\n",mode);return;}
+     thread_t thread=THREAD_NULL;

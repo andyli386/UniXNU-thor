@@ -1,0 +1,74 @@
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -137,7 +137,7 @@
+ static VkResult
+ vk_sync_timeline_gc_locked(struct vk_device *device,
+                            struct vk_sync_timeline_state *state,
+-                           bool drain);
++                           bool drain, uint64_t through);
+ 
+ static void
+ vk_sync_timeline_finish(struct vk_device *device,
+@@ -153,7 +153,7 @@
+     * those held by waits or vk_queue_submit().
+     */
+    mtx_lock(&state->mutex);
+-   vk_sync_timeline_gc_locked(device, state, true);
++   vk_sync_timeline_gc_locked(device, state, true, UINT64_MAX);
+    assert(list_is_empty(&state->pending_points));
+    mtx_unlock(&state->mutex);
+ 
+@@ -183,7 +183,7 @@
+    struct vk_sync_timeline_point *point;
+    VkResult result;
+ 
+-   result = vk_sync_timeline_gc_locked(device, state, false);
++   result = vk_sync_timeline_gc_locked(device, state, false, UINT64_MAX);
+    if (unlikely(result != VK_SUCCESS))
+       return result;
+ 
+@@ -332,10 +332,16 @@
+ static VkResult
+ vk_sync_timeline_gc_locked(struct vk_device *device,
+                            struct vk_sync_timeline_state *state,
+-                           bool drain)
++                           bool drain, uint64_t through)
+ {
+    list_for_each_entry_safe(struct vk_sync_timeline_point, point,
+                             &state->pending_points, link) {
++      /* A wait for a particular point need not poll newer submissions.
++       * On Darwin even a zero-time fence check may acquire imported pages.
++       * Allocation, counter reads and teardown still collect all ready points. */
++      if (state->highest_past >= through)
++         return VK_SUCCESS;
++
+       /* state->highest_pending is only incremented once submission has
+        * happened. If this point has a greater serial, it means the point
+        * hasn't been submitted yet.
+@@ -447,7 +453,7 @@
+                                struct vk_sync_timeline_state *state,
+                                uint64_t value)
+ {
+-   VkResult result = vk_sync_timeline_gc_locked(device, state, true);
++   VkResult result = vk_sync_timeline_gc_locked(device, state, true, UINT64_MAX);
+    if (unlikely(result != VK_SUCCESS))
+       return result;
+ 
+@@ -489,7 +495,7 @@
+    struct vk_sync_timeline_state *state = to_vk_sync_timeline_state(sync);
+ 
+    mtx_lock(&state->mutex);
+-   VkResult result = vk_sync_timeline_gc_locked(device, state, true);
++   VkResult result = vk_sync_timeline_gc_locked(device, state, true, UINT64_MAX);
+    mtx_unlock(&state->mutex);
+ 
+    if (result != VK_SUCCESS)
+@@ -526,7 +532,7 @@
+    if (wait_flags & VK_SYNC_WAIT_PENDING)
+       return VK_SUCCESS;
+ 
+-   VkResult result = vk_sync_timeline_gc_locked(device, state, false);
++   VkResult result = vk_sync_timeline_gc_locked(device, state, false, wait_value);
+    if (result != VK_SUCCESS)
+       return result;
+ 

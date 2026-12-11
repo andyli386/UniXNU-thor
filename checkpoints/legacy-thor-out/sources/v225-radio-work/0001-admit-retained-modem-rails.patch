@@ -1,0 +1,93 @@
+--- a/device/drivers/PongPower/ThorModemArc.h
++++ b/device/drivers/PongPower/ThorModemArc.h
+@@ -14,14 +14,26 @@
+         uint32_t retainedFloor;
+         bool known;
+     };
+-    Vote votes[4] = {{0x30000, 0, 0, false}, {0x30060, 0, 0, false},
+-                     {0x300b0, 0, 0, false}, {0x30010, 0, 0, false}};
+-    // The fourth entry observes shared MXA writes. Modem admission and its
+-    // retained floors use only the three modem entries above.
++    static constexpr unsigned railCount = 3;
++    static constexpr unsigned allRetained = (1u << railCount) - 1;
++    Vote votes[railCount] = {{0x30000, 0, 0, false}, {0x30060, 0, 0, false},
++                             {0x300b0, 0, 0, false}};
++    // Wi-Fi observes the shared MXA vote. The modem has no floor on it.
++    Vote sharedMx{0x30010, 0, 0, false};
+ 
+     Vote *find(uint32_t address) {
+         for (auto &v : votes) if (v.address == address) return &v;
+-        return nullptr;
++        return address == sharedMx.address ? &sharedMx : nullptr;
++    }
++
++    unsigned retainedMask() const {
++        unsigned mask = 0;
++        for (unsigned i = 0; i < railCount; ++i) {
++            const Vote &v = votes[i];
++            if (v.known && v.retainedFloor && v.ack >= v.retainedFloor)
++                mask |= 1u << i;
++        }
++        return mask;
+     }
+ 
+     template <class Write>
+@@ -38,7 +50,7 @@
+     struct Result {
+         const char *state;
+         unsigned inherited, sent, acknowledged;
+-        uint32_t level[3];
++        uint32_t level[railCount];
+     };
+ 
+     // Admission is checked for every rail before publishing any floor.
+@@ -48,9 +60,9 @@
+     template <class Write>
+     Result acquire(const ThorModemCmdDb &db, Write write) {
+         Result r{"invalid-cmd-db", 0, 0, 0, {}};
+-        const ThorModemRail rails[] = {db.cx, db.mss, db.xo};
++        const ThorModemRail rails[railCount] = {db.cx, db.mss, db.xo};
+         if (db.version != 1 || db.xo.corner != 3) return r;
+-        for (unsigned i = 0; i < 3; ++i) {
++        for (unsigned i = 0; i < railCount; ++i) {
+             const auto &rail = rails[i];
+             const auto &vote = votes[i];
+             if (rail.address != vote.address || rail.corner <= 0 ||
+@@ -66,7 +78,7 @@
+                 r.level[i] = vote.ack;
+             }
+         }
+-        for (unsigned i = 0; i < 3; ++i) {
++        for (unsigned i = 0; i < railCount; ++i) {
+             Vote &v = votes[i];
+             v.retainedFloor = r.level[i];
+             if (!(r.inherited & (1u << i))) {
+--- a/device/drivers/PongPower/ThorPas4Kernel.inc
++++ b/device/drivers/PongPower/ThorPas4Kernel.inc
+@@ -283,20 +283,19 @@
+ {
+     auto r = thorModemIccSnapshot();
+     const auto offset = __atomic_load_n(&pasFreshStop,__ATOMIC_ACQUIRE);
+-    bool rails = false;
++    unsigned heldRails = 0;
+     if (powerLock) {
+         IOLockLock(powerLock);
+-        rails = true;
+-        for (const auto &v : modemArc.votes)
+-            rails = rails && v.known && v.retainedFloor && v.ack >= v.retainedFloor;
++        heldRails = modemArc.retainedMask();
+         IOLockUnlock(powerLock);
+     }
+     const bool absent = r.diagnosticOnly && !r.authAllowed && r.baselineSources == 0 &&
+                         !__atomic_load_n(&modemIccHeld,__ATOMIC_ACQUIRE);
+     ThorPasProbe::Admission admission{true, bool(__atomic_load_n(&pasMethodsAvailable,__ATOMIC_ACQUIRE)), bool(offset),
+-        r.description == ThorIccDescriptionState::Complete && r.validatedPlans == 3, rails, absent};
+-    IOLog("THOR PAS4 PROBE: methods=%u fresh_stop=%u routes=%u rails=%u provider_absent=%u\n",
+-          unsigned(admission.methods),unsigned(admission.newOutbound),unsigned(admission.routes),unsigned(rails),unsigned(absent));
++        r.description == ThorIccDescriptionState::Complete && r.validatedPlans == 3,
++        heldRails == ThorModemArc::allRetained, absent};
++    IOLog("THOR PAS4 PROBE: methods=%u fresh_stop=%u routes=%u rails=%u provider_absent=%u held_mask=%#x\n",
++          unsigned(admission.methods),unsigned(admission.newOutbound),unsigned(admission.routes),unsigned(heldRails == ThorModemArc::allRetained),unsigned(absent),heldRails);
+     if (!admission.allowed()) return;
+     auto smem = thorMapModemRange(0x80900000,0x200000);
+     auto mutex = smem ? thorMapModemRange(0x1f43000,0x1000) : nullptr;

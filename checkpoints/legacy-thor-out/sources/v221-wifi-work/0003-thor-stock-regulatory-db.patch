@@ -1,0 +1,115 @@
+--- a/device/drivers/NativeUfs/ModemFirmwareFat.h
++++ b/device/drivers/NativeUfs/ModemFirmwareFat.h
+@@ -45,42 +45,59 @@
+     bool present = false;
+     bool valid = false;
+     uint8_t checksum = 0;
+-    char value[14]{};
++    uint8_t remaining = 0;
++    char value[27]{};
+ 
+     void observe(const uint8_t *entry)
+     {
++        const unsigned tag = entry[0];
++        const unsigned sequence = tag & 0x1f;
++        const bool last = (tag & 0x40) != 0;
+         present = true;
+         valid = false;
+-        if (entry[0] != 0x41 || entry[12] || read16(entry + 26)) return;
++        if (last) {
++            remaining = sequence;
++            checksum = entry[13];
++            for (char &c : value) c = 0;
++        }
++        if ((tag & ~0x5f) || !sequence || sequence > 2 || remaining != sequence ||
++            entry[13] != checksum || entry[12] || read16(entry + 26)) {
++            remaining = 0;
++            return;
++        }
+         static constexpr unsigned positions[] = {1,3,5,7,9,14,16,18,20,22,24,28,30};
+-        unsigned length = 0;
++        unsigned index = (sequence - 1) * 13;
+         bool ended = false;
++        // Exactly the highest-numbered slot may contain the terminator/padding.
+         for (const unsigned offset : positions) {
+             const uint16_t c = read16(entry + offset);
+-            if (ended) {
+-                if (c != 0xffff) return;
+-            } else if (!c) {
+-                ended = true;
+-            } else {
+-                if (c < 0x20 || c > 0x7e) return;
+-                value[length++] = static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+-            }
+-        }
+-        value[length] = 0;
+-        checksum = entry[13];
+-        valid = length != 0;
+-    }
+-
+-    bool name(const uint8_t *entry, char (&out)[14])
+-    {
++            if (ended ? c != 0xffff : (!c ? !last : c < 0x20 || c > 0x7e)) {
++                remaining = 0;
++                return;
++            }
++            if (!c) ended = true;
++            if (!ended)
++                value[index++] = static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
++        }
++        valid = --remaining == 0 && value[0];
++    }
++
++    template <size_t capacity>
++    bool name(const uint8_t *entry, char (&out)[capacity])
++    {
++        static_assert(capacity >= 14);
+         if (present) {
+             present = false;
++            remaining = 0;
+             uint8_t sum = 0;
+             for (unsigned i = 0; i != 11; ++i)
+                 sum = uint8_t((sum >> 1) + ((sum & 1) << 7) + entry[i]);
+             if (!valid || sum != checksum) return false;
+-            for (unsigned i = 0; i <= 13; ++i) out[i] = value[i];
+-            return true;
++            for (size_t i = 0; i < capacity && i < sizeof(value); ++i) {
++                out[i] = value[i];
++                if (!value[i]) return true;
++            }
++            return false;
+         }
+         unsigned length = 0;
+         for (unsigned i = 0; i != 8 && entry[i] != ' '; ++i) out[length++] = char(entry[i]);
+@@ -287,7 +304,7 @@
+                     pending.observe(entry);
+                     continue;
+                 }
+-                char name[14]{};
++                char name[27]{};
+                 if (pending.name(entry, name) && regularEntry(entry) && !visit(name, entry))
+                     return false;
+             }
+--- a/device/drivers/NativeUfs/ThorWifiFirmware.h
++++ b/device/drivers/NativeUfs/ThorWifiFirmware.h
+@@ -5,6 +5,7 @@
+ namespace ThorWifiFirmware {
+ 
+ // The Thor CNSS recovery log selects amss20.bin for the QCA6490 rev 01 endpoint.
++// Stock CNSS requests regdb_xiaomi.bin (the generic file is the same size).
+ // Digests describe this device's captured stock modem_a/image/qca6490 contents.
+ struct Blob {
+     const char *name;
+@@ -18,9 +19,9 @@
+     {"M3.BIN", 266684, {
+         0xad, 0x23, 0x4a, 0xc8, 0x87, 0x9e, 0x29, 0xa1, 0x13, 0x89, 0x3b, 0x87, 0xdc, 0x90, 0x33, 0x5c,
+         0xff, 0x8e, 0xb8, 0x97, 0x17, 0x58, 0x0d, 0x5a, 0x06, 0xa4, 0x9e, 0x7b, 0x9e, 0x32, 0x2e, 0xd7}},
+-    {"REGDB.BIN", 24278, {
+-        0x06, 0x81, 0x0e, 0x85, 0xc9, 0x4c, 0x8f, 0x41, 0x2c, 0x4e, 0x72, 0xcb, 0x38, 0x54, 0x6c, 0xac,
+-        0x90, 0xdb, 0x7f, 0xdb, 0xad, 0xd4, 0x5a, 0xae, 0x00, 0xf9, 0x77, 0xf8, 0x62, 0xd3, 0x8a, 0x7b}},
++    {"REGDB_XIAOMI.BIN", 24278, {
++        0xd2, 0xcf, 0x59, 0xdc, 0x04, 0xe6, 0xe9, 0x2b, 0xfa, 0x67, 0xc6, 0x82, 0xc7, 0x6b, 0x61, 0x7e,
++        0x0e, 0x8c, 0x62, 0x2d, 0x9a, 0x84, 0xb9, 0x24, 0xc2, 0xfc, 0x1d, 0x2b, 0x21, 0x69, 0xe0, 0xda}},
+ };
+ constexpr unsigned blobCount = sizeof(blobs) / sizeof(blobs[0]);
+ 

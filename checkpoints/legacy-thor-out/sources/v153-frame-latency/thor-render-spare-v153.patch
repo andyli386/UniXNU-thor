@@ -1,0 +1,11 @@
+--- a/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
++++ b/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
+@@ -144,7 +144,7 @@
+     thread_call_t unwire_call=nullptr;
+     bool unwire_busy=false;
+     thread_call_t prewarm_call=nullptr;
+-    NativeAdrenoSystemPages *prepared_spares[3]={};
++    NativeAdrenoSystemPages *prepared_spares[4]={};
+     bool prewarm_pending=false;
+     IOService *service=nullptr;
+     bool slots[NativeAdrenoMaxClients]{};

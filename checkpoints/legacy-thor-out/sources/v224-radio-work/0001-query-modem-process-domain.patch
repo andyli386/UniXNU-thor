@@ -1,0 +1,143 @@
+--- a/device/drivers/PongPower/ThorSsctlFields.h
++++ b/device/drivers/PongPower/ThorSsctlFields.h
+@@ -2,6 +2,26 @@
+ #pragma once
+ #include "ThorQrtrProbe.h"
+ 
++namespace ThorPdrState {
++// QMI SERVREG v1 QUERY_STATE; 0xb4 is the modem root process-domain instance.
++constexpr unsigned Service=0x42, Instance=0xb401, Message=0x21, Transaction=2;
++constexpr char Domain[]="msm/modem/root_pd";
++constexpr unsigned NameBytes=sizeof(Domain)-1, BodyBytes=7+3+NameBytes;
++constexpr unsigned PacketBytes=32+((BodyBytes+3)&~3u), FrameBytes=16+((PacketBytes+7)&~7u);
++inline bool validState(unsigned value) {
++    return value==0x0fffffffu || value==0x1fffffffu || value==0x2fffffffu || value==0x7fffffffu;
++}
++template<class Port> void writeRequest(Port &p,uint32_t at,uint32_t local,uint32_t peer,uint32_t port) {
++    uint32_t words[(FrameBytes-8)/4]={PacketBytes,0,1,1,local,0x4000,0,BodyBytes,peer,port};
++    // Emit only a single QMI string TLV; no trailing NUL or adjacent memory.
++    const unsigned char prefix[]={0,Transaction,0,Message,0,3+NameBytes,0,1,NameBytes,0};
++    for (unsigned i=0;i<BodyBytes;++i) {
++        const unsigned byte=i<sizeof(prefix)?prefix[i]:(unsigned char)Domain[i-sizeof(prefix)];
++        words[10+i/4]|=uint32_t(byte)<<(8*(i%4));
++    }
++    for (unsigned i=0;i<sizeof(words)/sizeof(words[0]);++i) p.write(at+8+i*4,words[i]);
++}
++}
+ namespace ThorSsctlFields {
+ // QMI common GET_SUPPORTED_FIELDS asks about SSCTL v2 GET_FAILURE_REASON.
+ // The latter identifier is data in a capability query, never a request opcode.
+@@ -9,7 +29,8 @@
+ constexpr unsigned PacketBytes=44, ResponseCapacity=160;
+ static_assert(sizeof(ThorQrtrProbe::Receiver::bytes)>=ResponseCapacity,"response storage");
+ struct Query {
+-    bool enabled{};
++    bool enabled{}, pdState{}, stateValid{};
++    uint32_t state{};
+     unsigned sourceIntent{}, peerNode{}, peerPort{}, end{}, sendTail{}, done{};
+     unsigned responseIntent{}, bodyLength{}, tlvCount{}, result{}, error{};
+ };
+@@ -34,9 +55,12 @@
+     const unsigned body=rx.word(20);
+     if (body<14 || body>ResponseCapacity-32 || 32+((body+3)&~3u)!=rx.used) return false;
+     const auto *data=rx.bytes+32;
+-    if (data[0]!=2 || le16(data+1)!=Transaction || le16(data+3)!=Message ||
++    const unsigned transaction=q.pdState ? ThorPdrState::Transaction : Transaction;
++    const unsigned message=q.pdState ? ThorPdrState::Message : Message;
++    if (data[0]!=2 || le16(data+1)!=transaction || le16(data+3)!=message ||
+         le16(data+5)!=body-7) return false;
+-    bool found=false;
++    bool found=false,haveState=false;
++    uint32_t state=0;
+     unsigned result=0,error=0,count=0;
+     for (unsigned at=7;at<body;) {
+         if (body-at<3) return false;
+@@ -49,10 +73,17 @@
+             result=le16(data+at);error=le16(data+at+2);
+             if (result>1 || (result==0)!=(error==0)) return false;
+         }
++        if (q.pdState && type==0x10) {
++            if (haveState || len!=4) return false;
++            state=uint32_t(le16(data+at))|(uint32_t(le16(data+at+2))<<16);
++            if (!ThorPdrState::validState(state)) return false;
++            haveState=true;
++        }
+         ++count;
+         at+=len;
+     }
+-    if (!found) return false;
++    if (!found || (result && haveState)) return false;
++    q.stateValid=haveState;q.state=state;
+     q.responseIntent=intent;q.bodyLength=body;q.tlvCount=count;q.result=result;q.error=error;
+     return true;
+ }
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -185,9 +185,13 @@
+                        localIntent>3 ? &s.services[localIntent-4] : nullptr;
+     auto &query=s.fields;
+     const bool pendingDone=query.end && !query.done;
++    const auto requestBytes=query.pdState ? ThorPdrState::PacketBytes : ThorSsctlFields::PacketBytes;
++    const bool matchingServer=server && (query.pdState ?
++        server->peerServer(s.localNode,one.word(8)) && server->word(36)==ThorPdrState::Service &&
++            server->word(40)==ThorPdrState::Instance :
++        ThorSsctlFields::endpoint(*server,s.localNode,one.word(8)));
+     const bool canQuery=query.enabled && !query.end && server && !receiver.size &&
+-                        s.replyDone==DoneReuse && s.peerCapacity>=ThorSsctlFields::PacketBytes &&
+-                        ThorSsctlFields::endpoint(*server,s.localNode,one.word(8));
++                        s.replyDone==DoneReuse && s.peerCapacity>=requestBytes && matchingServer;
+     const bool listen=one.selected && !one.stop && (!receiver.completed || replyWindow || pendingDone) &&
+                       !s.closeEnd && !s.remoteClose;
+     bool sendQuery=false, finishQuery=false;
+@@ -296,7 +300,7 @@
+     } else if (!s.openEnd && !s.remoteClose) {
+         tx=Open; cid=LocalId;
+     } else return Result::Waiting;
+-    const uint32_t txBytes=tx==Data ? (sendQuery ? 64u : 72u) : (tx==Open || tx==Intent) ? 16 : (tx ? 8 : 0);
++    const uint32_t txBytes=tx==Data ? (sendQuery ? 16u+((requestBytes+7u)&~7u) : 72u) : (tx==Open || tx==Intent) ? 16 : (tx ? 8 : 0);
+     const bool retire=consume && packet.cmd()==Intent;
+     const bool merge=retire && s.count && !s.log[s.count-1].tx && s.log[s.count-1].cmd==Intent;
+     const unsigned limit=s.postReplySelected && query.responseIntent ? MaxRecords :
+@@ -411,7 +415,9 @@
+             p.write(at+12,localIntent);
+         }
+         if (sendQuery) {
+-            ThorSsctlFields::writeRequest(p,at,s.localNode,server->word(44),server->word(48));
++            if (query.pdState)
++                ThorPdrState::writeRequest(p,at,s.localNode,server->word(44),server->word(48));
++            else ThorSsctlFields::writeRequest(p,at,s.localNode,server->word(44),server->word(48));
+         } else if (tx==Data) {
+             // GLINK chunk/remaining, QRTR v1 header, HELLO command, zeroed union and alignment.
+             const uint32_t body[]={ThorQrtrProbe::HelloBytes,0,
+@@ -439,7 +445,7 @@
+         if (tx==Data) {
+             event.value=param;
+             if (sendQuery) {
+-                event.qmi=true;event.intentCount=ThorSsctlFields::PacketBytes;
++                event.qmi=true;event.intentCount=requestBytes;
+                 query.sourceIntent=localIntent-1;query.peerNode=server->word(44);
+                 query.peerPort=server->word(48);query.sendTail=tail;query.end=s.txHead;
+             } else {event.intentCount=ThorQrtrProbe::HelloBytes;s.replyEnd=s.txHead;}
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -54,6 +54,8 @@
+         channel.serviceWindow=channel.followup.selected && pasGlinkFlag("thor-qrtr-service-window");
+         uint64_t receiveDeadline=0;
+         channel.fields.enabled=channel.serviceWindow && pasGlinkFlag("thor-qrtr-ssctl-fields");
++        channel.fields.pdState=channel.serviceWindow && pasGlinkFlag("thor-qrtr-pd-state");
++        channel.fields.enabled|=channel.fields.pdState;
+         channel.postReplySelected=channel.fields.enabled;
+         bool postReplyWindow=false;
+         clock_interval_to_deadline(channel.fields.enabled ? 600 : 150,NSEC_PER_MSEC,&receiveDeadline);
+@@ -184,7 +186,10 @@
+         }
+         if (channel.fields.enabled) {
+             const auto &q=channel.fields;
+-            IOLog("THOR QMI V222: selected=1 source_intent=%u peer_node=%u peer_port=%u local_port=16384 txn=1 msg=31 queried=34 tx_end=%u send_tail=%u done=%u response_intent=%u body=%u tlvs=%u result=%u error=%u\n",
++            if (q.pdState)
++                IOLog("THOR QMI V224: source_intent=%u peer_node=%u peer_port=%u local_port=16384 txn=2 msg=33 tx_end=%u send_tail=%u done=%u response_intent=%u body=%u tlvs=%u result=%u error=%u state_valid=%u state=%u\n",
++                      q.sourceIntent,q.peerNode,q.peerPort,q.end,q.sendTail,q.done,q.responseIntent,q.bodyLength,q.tlvCount,q.result,q.error,unsigned(q.stateValid),q.state);
++            else IOLog("THOR QMI V222: selected=1 source_intent=%u peer_node=%u peer_port=%u local_port=16384 txn=1 msg=31 queried=34 tx_end=%u send_tail=%u done=%u response_intent=%u body=%u tlvs=%u result=%u error=%u\n",
+                   q.sourceIntent,q.peerNode,q.peerPort,q.end,q.sendTail,q.done,q.responseIntent,q.bodyLength,q.tlvCount,q.result,q.error);
+         }
+         if (channel.postReplySelected) {

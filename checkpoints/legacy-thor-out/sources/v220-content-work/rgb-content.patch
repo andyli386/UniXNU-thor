@@ -1,0 +1,84 @@
+--- a/prepare/collector/swipe_watch.h
++++ b/prepare/collector/swipe_watch.h
+@@ -10,7 +10,14 @@
+ 
+ enum swipe_reason { SWIPE_ARMED=1, SWIPE_NO_PROGRESS=2, SWIPE_TELEMETRY_GAP=3, SWIPE_POST_SCANOUT=4, SWIPE_APP_TRANSITION=6, SWIPE_FOCUS_UPDATE=12, SWIPE_TARGET_UPDATE=13, SWIPE_TARGET_EXEC=14 };
+ struct swipe_down { uint64_t id, at, x, y; };
++/* Consecutive equal sparse RGB samples of the exact full-screen source copy.
++ * Samples may be far apart; neither equality nor absence is a stall signal. */
++struct swipe_rgb_run {
++    uint64_t fp, first_at, last_at;
++    uint32_t first_swap, last_swap, count;
++};
+ struct swipe_monitor {
++    struct swipe_rgb_run rgb;
+     struct swipe_down finger[16];
+     uint64_t last_release, event, notified, motion_at, sample_at, swap, contact;
+     uint64_t prior_sample, last_input, release_sample;
+@@ -40,6 +47,31 @@
+     if (errno || (*end && *end!=' ' && *end!='\r' && *end!='\n')) return false;
+     *out=n;
+     return true;
++}
++static void swipe_rgb_observe(struct swipe_rgb_run *r,const char *line,uint64_t done)
++{
++    uint64_t swap,points;
++    if (done<=r->last_at || !swipe_field(line," swap=",&swap) || swap>UINT32_MAX ||
++        !swipe_field(line," samples=",&points) || points!=23*11) return;
++    const char *p=strstr(line," fp=");
++    if (!p) return;
++    p+=4;
++    uint64_t fp=0;
++    /* The producer emits exactly 16 hex digits, including a valid zero. */
++    for (unsigned i=0;i<16;i++) {
++        unsigned c=(unsigned char)*p++,v;
++        if (c>='0' && c<='9') v=c-'0';
++        else if (c>='a' && c<='f') v=c-'a'+10;
++        else return;
++        fp=(fp<<4)|v;
++    }
++    if (*p!=' ' && *p!='\r' && *p!='\n' && *p) return;
++    if (r->count && (uint32_t)swap==r->last_swap) return;
++    if (!r->count || fp!=r->fp) {
++        r->fp=fp; r->first_at=done; r->first_swap=(uint32_t)swap; r->count=0;
++    }
++    r->last_at=done; r->last_swap=(uint32_t)swap;
++    if (r->count<UINT32_MAX) ++r->count;
+ }
+ /* Keep the contact, event timestamp and baseline from the same release even
+  * when several releases arrive during one console drain. */
+@@ -139,8 +171,12 @@
+         }
+         return;
+     }
+-    if (strstr(l,"PONG TOUCH FRAME: ") || strstr(l,"PONG TOUCH FRAME GAP: ")) {
+-        if (swipe_field(l," done_us=",&now) && now>s->done_at) s->done_at=now;
++    const char *frame_receipt=strstr(l,"PONG TOUCH FRAME: ");
++    if (frame_receipt || strstr(l,"PONG TOUCH FRAME GAP: ")) {
++        if (swipe_field(l," done_us=",&now)) {
++            if (now>s->done_at) s->done_at=now;
++            if (frame_receipt) swipe_rgb_observe(&s->rgb,frame_receipt,now);
++        }
+         return;
+     }
+     uint64_t type,id,finger,x,y,sent;
+--- a/prepare/collector/swipe_runtime.h
++++ b/prepare/collector/swipe_runtime.h
+@@ -36,6 +36,17 @@
+             (unsigned long long)watch->scan_at);
+         if (m<=0 || (size_t)m>=sizeof(line)-(size_t)n+1) return false;
+         n+=m-1;
++        /* Preserve the original line (including its newline) on short slots. */
++        const struct swipe_rgb_run *r=&watch->rgb;
++        if (r->count && !receipt) {
++            size_t room=sizeof(line)-(size_t)n+1;
++            int bytes=snprintf(line+n-1,room,
++                " fp=%016llx fp_swap=%u/%u fp_us=%llu/%llu fp_n=%u\n",
++                (unsigned long long)r->fp,r->first_swap,r->last_swap,
++                (unsigned long long)r->first_at,(unsigned long long)r->last_at,r->count);
++            if (bytes>0 && (size_t)bytes<room) n+=bytes-1;
++            else { line[n-1]='\n'; line[n]=0; }
++        }
+     }
+     if (receipt) {
+         char suffix[240];

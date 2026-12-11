@@ -1,0 +1,97 @@
+--- a/drivers/PongAdreno/submit/NativeAdrenoUserClient.cpp
++++ b/drivers/PongAdreno/submit/NativeAdrenoUserClient.cpp
+@@ -558,10 +558,14 @@
+ IOReturn NativeAdrenoUserClient::syncHostBatch(const NativeAdrenoAbiSyncHostBatch *r,NativeAdrenoAbiSyncHostBatchReply *reply) {
+     if(!open_)return kIOReturnNotReady;
+     if(!r || !reply || !r->count || r->count>64 || r->after>2)return kIOReturnBadArgument;
++    bool disjoint=r->count>=8;
++    uint64_t previousEnd=0;
+     for(unsigned j=0;j<r->count;++j) {
+         const auto &range=r->ranges[j];
+         if(!range.address || !range.bytes || ((range.address|range.bytes)&4095) ||
+            range.address>UINT64_MAX-range.bytes || range.bytes>(UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift))return kIOReturnBadArgument;
++        if(range.address<previousEnd)disjoint=false;
++        previousEnd=range.address+range.bytes;
+     }
+     NativeAdrenoAbiSyncHostBatchReply result{};uint64_t entries=0;
+     const uint64_t began=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+@@ -569,29 +573,57 @@
+     // An entry covered by overlapping ranges is maintained once per phase,
+     // with the same physical-cache operation as method19. No phase carries
+     // a "clean" decision into another command or a new producer write.
+-    for(size_t i=0;i<entry_count_;++i) {
+-        Entry *e=entryAt(i);
+-        if(!e || !e->used || !e->imported || !e->mapped_state)continue;
+-        bool matched=false;uint64_t exact=0;
+-        for(unsigned j=0;j<r->count;++j) {
+-            const auto &range=r->ranges[j];
+-            if(e->host_address<range.address || e->host_address-range.address>range.bytes ||
+-               e->memory.bytes()>range.bytes-(e->host_address-range.address))continue;
+-            matched=true;
+-            if(e->host_address==range.address && e->memory.bytes()==range.bytes)exact|=UINT64_C(1)<<j;
++    // Select the lookup once per batch to keep other ABI callers on the original scan.
++    const auto maintain=[&](const auto &findRange) -> IOReturn {
++        for(size_t i=0;i<entry_count_;++i) {
++            Entry *e=entryAt(i);
++            if(!e || !e->used || !e->imported || !e->mapped_state)continue;
++            uint64_t exact=0;
++            if(!findRange(e,exact))continue;
++            const IOReturn status=r->after==1?e->memory.acquireDeviceWrites(0,e->memory.bytes()):
++                e->memory.publishForDevice(0,e->memory.bytes(),true,true);
++            if(status)return status;
++            if(r->after!=1) {
++                const bool enroll=r->after==2 && !e->memory.explicitAcquire();
++                e->memory.useExplicitSync(r->after==2);
++                if(enroll)reportFullscreenImport(e->handle,e->host_address,e->iova,
++                    e->memory.bytes(),NativeAdrenoMethodSyncHostBatch,exact!=0);
++            }
++            result.covered|=exact;result.bytes+=e->memory.bytes();++entries;
+         }
+-        if(!matched)continue;
+-        const IOReturn status=r->after==1?e->memory.acquireDeviceWrites(0,e->memory.bytes()):
+-            e->memory.publishForDevice(0,e->memory.bytes(),true,true);
+-        if(status)return status;
+-        if(r->after!=1) {
+-            const bool enroll=r->after==2 && !e->memory.explicitAcquire();
+-            e->memory.useExplicitSync(r->after==2);
+-            if(enroll)reportFullscreenImport(e->handle,e->host_address,e->iova,
+-                e->memory.bytes(),NativeAdrenoMethodSyncHostBatch,exact!=0);
+-        }
+-        result.covered|=exact;result.bytes+=e->memory.bytes();++entries;
+-    }
++        return kIOReturnSuccess;
++    };
++    IOReturn status;
++    if(disjoint) {
++        status=maintain([&](const Entry *e,uint64_t &exact) {
++            // The last base at or below the import is its only possible containing range.
++            if(e->host_address<r->ranges[0].address || e->host_address>previousEnd)return false;
++            unsigned lo=0,hi=r->count;
++            while(lo+1<hi) {
++                const unsigned mid=lo+(hi-lo)/2;
++                if(r->ranges[mid].address<=e->host_address)lo=mid;
++                else hi=mid;
++            }
++            const auto &range=r->ranges[lo];
++            const uint64_t offset=e->host_address-range.address;
++            if(offset>range.bytes || e->memory.bytes()>range.bytes-offset)return false;
++            if(!offset && e->memory.bytes()==range.bytes)exact=UINT64_C(1)<<lo;
++            return true;
++        });
++    } else {
++        status=maintain([&](const Entry *e,uint64_t &exact) {
++            bool matched=false;
++            for(unsigned j=0;j<r->count;++j) {
++                const auto &range=r->ranges[j];
++                if(e->host_address<range.address || e->host_address-range.address>range.bytes ||
++                   e->memory.bytes()>range.bytes-(e->host_address-range.address))continue;
++                matched=true;
++                if(e->host_address==range.address && e->memory.bytes()==range.bytes)exact|=UINT64_C(1)<<j;
++            }
++            return matched;
++        });
++    }
++    if(status)return status;
+     const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+     if(now>=began)result.elapsed_us=now-began;
+     native_adreno_explicit_sync_stats[0]++;native_adreno_explicit_sync_stats[1]+=result.bytes;

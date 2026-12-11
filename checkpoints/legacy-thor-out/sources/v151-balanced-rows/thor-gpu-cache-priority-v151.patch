@@ -1,0 +1,22 @@
+--- a/drivers/PongAdreno/submit/NativeAdrenoCpu.cpp
++++ b/drivers/PongAdreno/submit/NativeAdrenoCpu.cpp
+@@ -279,7 +279,7 @@
+     auto *lock=IOLockAlloc();
+     if(!lock)return false;
+     const auto call=thread_call_allocate_with_options(maintainOnCacheWorker,nullptr,
+-        THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
++        THREAD_CALL_PRIORITY_KERNEL_HIGH,THREAD_CALL_OPTIONS_ONCE);
+     if(!call) {
+         IOLockFree(lock);
+         return false;
+--- a/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
++++ b/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
+@@ -1377,7 +1377,7 @@
+     (void)PE_parse_boot_argn("pong_bo_prewarm",&prewarm,sizeof prewarm);
+     const bool thor=PE_parse_boot_argn("arp0",board,sizeof board) && !strcmp(board,"thor");
+     if(thor && NativeAdrenoStartParallelCacheWorker() && gBoTiming) {
+-        IOLog("PONG GPU CACHE WORKER: ready for disjoint imports\n");
++        IOLog("PONG GPU CACHE WORKER: ready for disjoint imports priority=kernel_high\n");
+     }
+     if(prewarm && thor) {
+         g.prewarm_call=thread_call_allocate_with_options(prepareRenderSpare,nullptr,

@@ -1,0 +1,26 @@
+--- a/PongAdreno/PongAdrenoScanout.cpp
++++ b/PongAdreno/PongAdrenoScanout.cpp
+@@
+-    if(waiting){IOLockUnlock(scanout_gate);return kIOReturnBusy;}
+-    uint64_t ms=static_cast<const PongScanoutWaitInfo *>(in)->timeout_ms;
+-    const uint64_t until=deadline(unsigned(ms>1000?1000:ms));waiting=true;workerReady=true;
++    if(waiting){IOLockUnlock(scanout_gate);return kIOReturnBusy;}
++    uint64_t ms=static_cast<const PongScanoutWaitInfo *>(in)->timeout_ms;
++    const uint64_t until=deadline(unsigned(ms>1000?1000:ms));waiting=true;workerReady=true;
++    // Wake a presenter that is waiting for the worker to re-enter its
++    // receive window. Without this notification, the producer can observe
++    // waiting=false during the present/complete-to-next-Wait handoff and
++    // fall back to a CPU copy for that frame.
++    IOLockWakeup(scanout_gate,&pending,false);
+@@
+-    if(!client || !workerReady || !waiting || pending.offered){IOLockUnlock(scanout_gate);return 0;}
++    // The Metal worker briefly leaves waiting while it retires the previous
++    // command buffer. Do not turn that scheduling window into a permanent CPU
++    // fallback: wait one bounded frame budget for it to re-enter the receive
++    // window. A timeout still permits safe CPU drawing.
++    const uint64_t readyUntil=deadline(12);
++    while(client && !poisoned && (!workerReady || !waiting || pending.offered)) {
++        const wait_result_t result=IOLockSleepDeadline(scanout_gate,&pending,readyUntil,THREAD_UNINT);
++        if(result!=THREAD_AWAKENED)break;
++    }
++    if(!client || poisoned || !workerReady || !waiting || pending.offered){IOLockUnlock(scanout_gate);return poisoned?2:0;}

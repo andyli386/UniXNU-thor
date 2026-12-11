@@ -1,0 +1,42 @@
+--- a/PongMetal/PongMetalScanout.h
++++ b/PongMetal/PongMetalScanout.h
+@@ -13,14 +13,20 @@
+ struct Context {unsigned connection,version;Call call;gpupresent::Presenter *presenter;};
+ static void *serve(void *opaque)
+ {
+-    auto *context=static_cast<Context *>(opaque);unsigned copies=0,refusals=0;
++    auto *context=static_cast<Context *>(opaque);unsigned copies=0,refusals=0,transient=0;
+     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+     for(;;) {
+         bool resetImports=false;
+         @autoreleasepool {
+             PongScanoutWaitInfo wait{500};PongScanoutFrame frame{};size_t bytes=sizeof(frame);
+             auto status=context->call(context->connection,PongScanoutWait,&wait,sizeof(wait),&frame,&bytes);
+-            if(unsigned(status)==0xe00002d6)continue;
++            if(unsigned(status)==0xe00002d6){transient=0;continue;}
++            // A short handoff window can report Busy/NotReady while the
++            // kernel worker is reconnecting. Keep the worker alive for a
++            // bounded interval; disconnect/poison still terminates it.
++            if(unsigned(status)==0xe00002d5 || unsigned(status)==0xe00002d8) {
++                if(++transient<=32){usleep(1000);continue;}
++            }
+             if(unsigned(status)==0xe00002eb) {
+                 native_bridge_metal_release_idle_imports();
+                 // The Pong display blanks the existing framebuffer; it does
+@@ -33,6 +39,7 @@
+             if(status || bytes!=sizeof(frame) || (context->version==1 && frame.source_id) || frame.format!=PongScanoutBgra) {
+                 report("scanout frame wait stopped",status?:-1);return nullptr;
+             }
++            transient=0;
+             auto result=context->presenter->present({reinterpret_cast<void *>(frame.address),size_t(frame.bytes),
+                 size_t(frame.stride),frame.width,frame.height,context->version>=2?frame.source_id:0});
+             // Presenter returns kOk only after waitUntilCompleted reports the
+@@ -94,7 +101,7 @@
+     kern_return_t status=KERN_FAILURE;bool ready=false;
+     const auto retryable=[](kern_return_t value) {
+         const unsigned code=static_cast<unsigned>(value);
+-        return code==0xe00002d8u /* kIOReturnNotReady */ || code==0xe00002c1u /* kIOReturnBusy */;
++        return code==0xe00002d8u /* kIOReturnNotReady */ || code==0xe00002d5u /* kIOReturnBusy */;
+     };
+     /* The kernel display object can register after the Metal device. Retry the
+      * complete open/mode/map handshake for a short bounded window; a single

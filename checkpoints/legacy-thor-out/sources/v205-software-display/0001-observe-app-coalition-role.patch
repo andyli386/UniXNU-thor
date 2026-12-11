@@ -1,0 +1,27 @@
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -1470,6 +1470,24 @@
+ 	if (pend_token->tpt_update_tg_ui_flag) {
+ 		task_coalition_thread_group_focal_update(task);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	/* The first UI-focal task entering or the last leaving its app coalition
++	 * sets this token. Record the current role after dropping both task and
++	 * coalition locks. This is an observation, never an input to task policy. */
++	if (pend_token->tpt_update_tg_ui_flag) {
++		const int pid = task_pid(task);
++		char name[32] = {};
++		uint64_t ns = 0;
++		if (pid > 0) {
++			task_procname(task, name, sizeof(name));
++			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			printf("THOR APP ROLE V205: at_us=%llu pid=%d foreground=%u name=%s\n",
++			    (unsigned long long)(ns / 1000), pid,
++			    proc_get_effective_task_policy(task, TASK_POLICY_ROLE) ==
++			    TASK_FOREGROUND_APPLICATION ? 1u : 0u, name);
++		}
++	}
++#endif
+ 	if (pend_token->tpt_update_tg_app_flag) {
+ 		task_coalition_thread_group_application_set(task);
+ 	}

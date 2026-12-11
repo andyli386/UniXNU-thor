@@ -1,0 +1,19 @@
+--- v240-unified/build-tree/.cache/xnu-work/osfmk/kern/thor_witness_v235.h	2026-11-27 00:01:29
++++ v241-unified/build-tree/.cache/xnu-work/osfmk/kern/thor_witness_v235.h	2026-11-27 01:31:51
+@@ -877,10 +877,12 @@
+ 	    thor_witness_function_count, thor_witness_symbol_count,
+ 	    thor_witness_symbol_count ? "" : " (no kernel symbol index)");
+ 	/* One line names what this image changes, so the console shows which one runs. */
+-	printf("THOR WITNESS V240: wifid starts only after configd has prepared en0 and a power source is on "
+-	    "the registry, and a wifid that never asks the driver for anything is stopped after 60 seconds; "
+-	    "carried: the interface-namer marker and the en0 service, the panic record slot (v238), data volume "
+-	    "classes A and B open for every process, the modem server's shared-memory host id (v237)\n");
++	printf("THOR WITNESS V241: the stock iPad wallpaper catalogs are opened for this phone identity "
++	    "(a small library in PosterBoard and in the extensions that render them); wifid is started as "
++	    "before and held by a small library until configd has prepared en0 and a power source is on the "
++	    "registry, and stopped when it never asks the driver; carried: the interface-namer marker and the "
++	    "en0 service, the panic record slot (v238), data volume classes A and B open for every process, "
++	    "the modem server's shared-memory host id (v237)\n");
+ }
+ 
+ /* ======================= symbols ======================= */

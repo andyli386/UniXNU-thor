@@ -1,0 +1,42 @@
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -29,6 +29,7 @@
+ #include <libkern/c++/OSString.h>
+ #include <libkern/c++/OSSymbol.h>
+ #include <libkern/c++/OSCollectionIterator.h>
++#include <kern/cpu_number.h>
+ #include <kern/thread_call.h>
+ #include <kern/thread.h>
+ #include <kern/clock.h>
+@@ -2676,6 +2677,9 @@
+ 	}
+ 	shown = began;
+ #if XNU_PONG_ADRENO_PLATFORM
++	// CPU snapshots bracket the framebuffer presentation phase.
++	const bool samplePresenterCpu = fThorRetainedCadence && desktop;
++	const int presenterCpuStart = samplePresenterCpu ? cpu_number() : -1;
+ 	uint64_t touchGapUs = 0, lastTouch = 0, previousFrame = 0;
+ #endif
+     IOLockLock(fLock);
+@@ -2814,6 +2818,7 @@
+ #endif
+ 	drawn = mach_absolute_time();
+ #if XNU_PONG_ADRENO_PLATFORM
++	const int presenterCpuEnd = samplePresenterCpu ? cpu_number() : -1;
+ 	fLastWriteback = drawn;
+ 	if (fThorRetainedCadence && desktop && surfaces[0]) {
+ 		__atomic_fetch_add(&gThorFrameWritebacks, 1, __ATOMIC_RELAXED);
+@@ -2993,9 +2998,10 @@
+ 	readers.release();
+ 	if (cadenceReceipt) {
+ 		IOLog("PONG TOUCH FRAME: swap=%u touch_us=%llu enqueue_us=%llu ready_us=%llu "
+-		    "start_us=%llu done_us=%llu fp=%016llx white=%u dark=%u samples=%u sample_us=%llu\n",
++		    "start_us=%llu done_us=%llu fp=%016llx white=%u dark=%u samples=%u sample_us=%llu cpu=%d/%d\n",
+ 		    swapID, micros(sampledTouch), micros(enqueued), micros(ready), micros(shown),
+-		    micros(drawn), frameFingerprint, nearWhite, nearBlack, samples, sampleUs);
++		    micros(drawn), frameFingerprint, nearWhite, nearBlack, samples, sampleUs,
++		    presenterCpuStart, presenterCpuEnd);
+ 	}
+ 	if (touchGapUs &&
+ 	    __atomic_fetch_add(&gTouchFrameGapReceipts, 1, __ATOMIC_RELAXED) < kDisplayReceiptLimit) {

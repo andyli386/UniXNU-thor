@@ -1,0 +1,127 @@
+--- a/console-v202.c
++++ b/console-v203.c
+@@ -38,6 +38,7 @@
+ }
+ 
+ #include "swipe_runtime.h"
++#include "motion_log_rotation.h"
+ 
+ static bool append_bytes(int file, const char *bytes, size_t count)
+ {
+@@ -192,6 +193,8 @@
+     else if (geteuid()!=0 || strcmp(program,"runningboardd")) return;
+     uid_t uid=geteuid();
+     if (uid!=0 && uid!=501) return;
++    if (role && strcmp(role,"SpringBoard")==0)
++        motion_prepare_receipt_log("/private/var/mobile/Library/Logs", 501);
+     pthread_attr_t attributes;
+     if (pthread_attr_init(&attributes) != 0) return;
+     pthread_t thread;
+--- /dev/null
++++ b/motion_log_rotation.h
+@@ -0,0 +1,68 @@
++/* v158 appends at most 48 records of at most 447 bytes per process, and
++ * stops writing its shared motion file at 128 KiB. Make room for both the
++ * SpringBoard and Preferences writers before UIApplicationMain starts. */
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static int
++motion_log_valid(const struct stat *st, uid_t owner)
++{
++    return S_ISREG(st->st_mode) && (st->st_mode & 07777) == 0600 &&
++        st->st_uid == owner && st->st_nlink == 1;
++}
++
++static void
++motion_prepare_receipt_log(const char *directory, uid_t owner)
++{
++    const int saved_errno = errno;
++    const off_t reserve = 2 * 48 * 448;
++    char current[PATH_MAX], previous[PATH_MAX], empty[PATH_MAX];
++    int existing = -1, replacement = -1;
++    int remove_empty = 0;
++    struct stat live, path, old;
++    if (snprintf(current, sizeof(current), "%s/PongMotion-v147.txt", directory) >= (int)sizeof(current) ||
++        snprintf(previous, sizeof(previous), "%s/PongMotion-v147.previous.txt", directory) >= (int)sizeof(previous) ||
++        snprintf(empty, sizeof(empty), "%s/.PongMotion-v203.XXXXXX", directory) >= (int)sizeof(empty))
++        goto done;
++
++    existing = open(current, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
++    if (existing < 0 || fstat(existing, &live) || !motion_log_valid(&live, owner) ||
++        live.st_size <= 128 * 1024 - reserve ||
++        flock(existing, LOCK_EX | LOCK_NB) || lstat(current, &path) ||
++        path.st_ino != live.st_ino || path.st_dev != live.st_dev)
++        goto done;
++    if (lstat(previous, &old) == 0) {
++        if (!motion_log_valid(&old, owner)) goto done;
++    } else if (errno != ENOENT) goto done;
++
++    replacement = mkstemp(empty);
++    if (replacement < 0) goto done;
++    remove_empty = 1;
++    if ((geteuid() != owner && fchown(replacement, owner, live.st_gid)) ||
++        fchmod(replacement, 0600) || fstat(replacement, &path) ||
++        !motion_log_valid(&path, owner))
++        goto done;
++    /* Both writers can append without taking our lock. Swap the two
++     * inodes so they always see an existing owner-501 file. Outstanding
++     * descriptors for the old inode follow it to the previous path. */
++    if (renamex_np(empty, current, RENAME_SWAP) != 0) goto done;
++    remove_empty = 0;
++    if (rename(empty, previous) != 0) {
++        /* Preserve both inodes if archiving fails, including any append
++         * since the exchange. The old file still has its temporary name. */
++        goto done;
++    }
++
++done:
++    if (remove_empty) (void)unlink(empty);
++    if (replacement >= 0) (void)close(replacement);
++    if (existing >= 0) (void)close(existing);
++    errno = saved_errno;
++}
+--- a/build-capture.sh
++++ b/build-capture.sh
+@@ -1,8 +1,8 @@
+ #!/bin/bash
+ set -euo pipefail
+ cd "$(dirname "$0")"
+-xcrun --sdk iphoneos clang -std=gnu11 -target arm64-apple-ios18.0 -Os -Wall -Wextra -Werror -dynamiclib -Wl,-no_fixup_chains -install_name /pong/libpong-console-v202.dylib console-v202.c -o libpong-console-v202.dylib
+-codesign --force --sign - --pagesize 4096 libpong-console-v202.dylib
+-codesign --verify --strict libpong-console-v202.dylib
+-xcrun dyld_info -validate_only libpong-console-v202.dylib
+-shasum -a 256 libpong-console-v202.dylib
++xcrun --sdk iphoneos clang -std=gnu11 -target arm64-apple-ios18.0 -Os -Wall -Wextra -Werror -dynamiclib -Wl,-no_fixup_chains -install_name /pong/libpong-console-v203.dylib console-v203.c -o libpong-console-v203.dylib
++codesign --force --sign - --pagesize 4096 libpong-console-v203.dylib
++codesign --verify --strict libpong-console-v203.dylib
++xcrun dyld_info -validate_only libpong-console-v203.dylib
++shasum -a 256 libpong-console-v203.dylib
+--- a/capture-reconnect.py
++++ b/capture-reconnect.py
+@@ -198,6 +198,7 @@
+                'logs/PongConsole-v172.txt','logs/PongConsole-v172.previous.txt',
+                'logs/PongDiag.txt',
+                'mobile/Library/Logs/PongMotion-v147.txt',
++               'mobile/Library/Logs/PongMotion-v147.previous.txt',
+                'mobile/Library/Logs/PongBoot-Preferences.txt',
+                'mobile/Library/Logs/Pong-Preferences18.log',
+                'logs/PongBoot-runningboardd.txt',
+--- a/capture-next-recovery.sh
++++ b/capture-next-recovery.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ set -euo pipefail
+ src=$(cd "$(dirname "$0")" && pwd)
+-out=$(mktemp -d "$src/../recovery-v202-freeze-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
++out=$(mktemp -d "$src/../recovery-v203-display-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+ printf 'Evidence directory: %s\n' "$out"
+ cp "$src"/{capture-readonly.sh,capture-reconnect.py,freeze-evidence.py,read-stall-events.py} "$out/"
+ cd "$out"

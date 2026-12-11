@@ -1,0 +1,729 @@
+diff --git a/ModemFirmwareAccess.h b/ModemFirmwareAccess.h
+new file mode 100644
+--- /dev/null
++++ b/ModemFirmwareAccess.h
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "ModemFirmwareFat.h"
++#include "ModemFirmwareGpt.h"
++#include "ModemFirmwareMetadata.h"
++
++struct ModemFirmwareProbe {
++  unsigned slot;
++  unsigned reads;
++  uint64_t cachedBlock;
++  uint8_t cache[kModemFirmwareBlockBytes];
++  uint8_t fatScratch[kModemFirmwareBlockBytes];
++  ThorModemFatMetadata metadata;
++  uint8_t primary[kModemFirmwareEntryBytes];
++};
++
++static int modemFirmwareGptVerifyLocked(ModemFirmwareProbe &probe)
++{
++  const uint8_t tur[6] = {}, capacity[10] = {0x25};
++  uint32_t scsi = 0;
++  if (hostScsi(kModemFirmwareLun, tur, sizeof(tur), false, 0, 200000, &scsi) != kIOReturnSuccess ||
++      hostScsi(kModemFirmwareLun, capacity, sizeof(capacity), true, 8, 200000, &scsi) != kIOReturnSuccess)
++    return ENXIO;
++  const auto *dma = gHost.virt + kDataOffset;
++  if (loadBe32(dma) != kModemFirmwareLunBlocks - 1 || loadBe32(dma + 4) != kModemFirmwareBlockBytes)
++    return ENXIO;
++  gHost.modemFirmwareBlocks = kModemFirmwareLunBlocks;
++
++  ModemFirmwareGptIdentity primary{}, backup{};
++  if (hostRead4kLocked(kModemFirmwareLun, 1, 1) != kIOReturnSuccess ||
++      !modemFirmwareGptHeader(dma, false, primary) ||
++      hostRead4kLocked(kModemFirmwareLun, kModemFirmwareLunBlocks - 1, 1) != kIOReturnSuccess ||
++      !modemFirmwareGptHeader(dma, true, backup) ||
++      primary.tableCrc != backup.tableCrc ||
++      memcmp(primary.diskGuid, backup.diskGuid, sizeof(primary.diskGuid)) ||
++      hostRead4kLocked(kModemFirmwareLun, kModemFirmwarePrimaryEntries,
++                       kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
++      !modemFirmwareGptEntries(dma, primary.tableCrc))
++    return EIO;
++  memcpy(probe.primary, dma, sizeof(probe.primary));
++  if (hostRead4kLocked(kModemFirmwareLun, kModemFirmwareBackupEntries,
++                       kModemFirmwareEntryBlocks) != kIOReturnSuccess ||
++      memcmp(probe.primary, dma, sizeof(probe.primary)))
++    return EIO;
++  gHost.modemFirmwareGptVerified = true;
++  return 0;
++}
++
++static bool modemFirmwareSlotRead(void *context, uint64_t offset, void *to, uint32_t bytes)
++{
++  auto &probe = *static_cast<ModemFirmwareProbe *>(context);
++  if (!to || !bytes || bytes > kModemFirmwareBlockBytes ||
++      offset > kModemFirmwareSlotBytes || bytes > kModemFirmwareSlotBytes - offset)
++    return false;
++  auto *out = static_cast<uint8_t *>(to);
++  while (bytes) {
++    const uint64_t lba = offset / kModemFirmwareBlockBytes + kModemFirmwareSlotStart[probe.slot];
++    const uint32_t inside = offset % kModemFirmwareBlockBytes;
++    uint32_t count = kModemFirmwareBlockBytes - inside;
++    if (count > bytes)
++      count = bytes;
++    if (probe.cachedBlock != lba) {
++      if (++probe.reads > 96 ||
++          hostRead4k(kModemFirmwareLun, lba, 1, probe.cache) != kIOReturnSuccess)
++        return false;
++      probe.cachedBlock = lba;
++    }
++    memcpy(out, probe.cache + inside, count);
++    out += count;
++    offset += count;
++    bytes -= count;
++  }
++  return true;
++}
++
++static void modemFirmwarePreflight()
++{
++  if (!__atomic_load_n(&gWifiUfsReady, __ATOMIC_ACQUIRE)) {
++    IOLog("THOR MODEM FW V163: state=transport-not-ready\n");
++    return;
++  }
++  auto *probe = static_cast<ModemFirmwareProbe *>(IOMallocData(sizeof(ModemFirmwareProbe)));
++  if (!probe) {
++    IOLog("THOR MODEM FW V163: state=allocation-failed\n");
++    return;
++  }
++
++  IOLockLock(gHost.lock);
++  int status = ENXIO;
++  if (gHost.ready && !gHost.poisoned)
++    status = modemFirmwareGptVerifyLocked(*probe);
++  IOLockUnlock(gHost.lock);
++  if (status) {
++    IOLog("THOR MODEM FW V163: state=gpt-unavailable status=%d\n", status);
++  } else {
++    IOLog("THOR MODEM FW V163: state=gpt-verified lun=4 slots=2 selected=none\n");
++    for (unsigned slot = 0; slot != 2; ++slot) {
++      probe->slot = slot;
++      probe->reads = 0;
++      probe->cachedBlock = UINT64_MAX;
++      const char *state = "fat-unavailable";
++      if (thorModemReadFat(modemFirmwareSlotRead, probe, kModemFirmwareSlotBytes,
++                           probe->metadata, probe->fatScratch)) {
++        SHA256_CTX hash;
++        uint8_t digest[sizeof(kThorModemMdtDigest)];
++        SHA256_Init(&hash);
++        SHA256_Update(&hash, probe->metadata.mdt, sizeof(probe->metadata.mdt));
++        SHA256_Final(digest, &hash);
++        if (memcmp(digest, kThorModemMdtDigest, sizeof(digest)))
++          state = "mdt-digest-mismatch";
++        else if (!thorModemMdtLayout(probe->metadata))
++          state = "mdt-layout-mismatch";
++        else
++          state = "mdt-and-piece-sizes-verified";
++      }
++      IOLog("THOR MODEM FW V163: slot=%c state=%s block-reads=%u\n", 'a' + slot, state, probe->reads);
++    }
++  }
++
++  IOLockLock(gHost.lock);
++  gHost.modemFirmwareGptVerified = false;
++  gHost.modemFirmwareBlocks = 0;
++  IOLockUnlock(gHost.lock);
++  bzero(probe, sizeof(*probe));
++  IOFreeData(probe, sizeof(*probe));
++}
+diff --git a/ModemFirmwareBounds.h b/ModemFirmwareBounds.h
+new file mode 100644
+--- /dev/null
++++ b/ModemFirmwareBounds.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++// Found on the Thor stock LUN4 GPT. Addresses are 4096-byte LBAs.
++static constexpr unsigned kModemFirmwareLun = 4;
++static constexpr uint32_t kModemFirmwareBlockBytes = 4096;
++static constexpr uint32_t kModemFirmwareSlotBlocks = 97280;
++static constexpr uint64_t kModemFirmwareSlotStart[] = {5126, 330539};
++static constexpr uint64_t kModemFirmwareSlotBytes =
++    uint64_t(kModemFirmwareSlotBlocks) * kModemFirmwareBlockBytes;
++
++static bool modemFirmwareWithin(uint64_t lba, uint32_t blocks, uint64_t first, uint64_t limit)
++{
++  return blocks && lba >= first && lba < limit && blocks <= limit - lba;
++}
++
++static constexpr uint64_t kModemFirmwareLunBlocks = 713728;
++static constexpr uint64_t kModemFirmwareFirstUsable = 6;
++static constexpr uint64_t kModemFirmwareLastUsable = 713722;
++static constexpr uint64_t kModemFirmwarePrimaryEntries = 2;
++static constexpr uint64_t kModemFirmwareBackupEntries = 713723;
++static constexpr uint32_t kModemFirmwareEntryCount = 96;
++static constexpr uint32_t kModemFirmwareEntrySize = 128;
++static constexpr uint32_t kModemFirmwareEntryBytes =
++    kModemFirmwareEntryCount * kModemFirmwareEntrySize;
++static constexpr uint32_t kModemFirmwareEntryBlocks =
++    kModemFirmwareEntryBytes / kModemFirmwareBlockBytes;
++static_assert(kModemFirmwareEntryBlocks * kModemFirmwareBlockBytes == kModemFirmwareEntryBytes);
++
++static bool modemFirmwareReadAllowed(uint64_t lba, uint32_t blocks, bool verified)
++{
++  if (modemFirmwareWithin(lba, blocks, 1, 2) ||
++      modemFirmwareWithin(lba, blocks, kModemFirmwareLunBlocks - 1, kModemFirmwareLunBlocks) ||
++      modemFirmwareWithin(lba, blocks, kModemFirmwarePrimaryEntries,
++                         kModemFirmwarePrimaryEntries + kModemFirmwareEntryBlocks) ||
++      modemFirmwareWithin(lba, blocks, kModemFirmwareBackupEntries,
++                         kModemFirmwareBackupEntries + kModemFirmwareEntryBlocks))
++    return true;
++  if (verified) {
++    for (const uint64_t start : kModemFirmwareSlotStart) {
++      if (modemFirmwareWithin(lba, blocks, start, start + kModemFirmwareSlotBlocks))
++        return true;
++    }
++  }
++  return false;
++}
+diff --git a/ModemFirmwareFat.h b/ModemFirmwareFat.h
+new file mode 100644
+--- /dev/null
++++ b/ModemFirmwareFat.h
+@@ -0,0 +1,306 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++using ThorModemFatRead = bool (*)(void *, uint64_t, void *, uint32_t);
++
++struct ThorModemFatMetadata {
++    uint8_t mdt[5884];
++    uint32_t pieceBytes[32];
++    uint32_t pieceMask;
++};
++
++namespace ThorModemFat {
++
++// Stock Thor modem_a and modem_b capacities. Every callback read is bounded
++// to the identified partition and the FAT volume described by its BPB.
++constexpr uint64_t imageSize = 398458880;
++constexpr uint32_t blockSize = 4096;
++constexpr uint32_t directoryLimit = 128 * 1024;
++
++static inline uint16_t read16(const uint8_t *p)
++{
++    return uint16_t(uint16_t(p[0]) | uint16_t(p[1]) << 8);
++}
++
++static inline uint32_t read32(const uint8_t *p)
++{
++    return uint32_t(read16(p)) | uint32_t(read16(p + 2)) << 16;
++}
++
++static inline bool matches(const uint8_t *entry, const char *name, size_t size)
++{
++    for (size_t i = 0; i < size; ++i) {
++        if (entry[i] != static_cast<uint8_t>(name[i])) return false;
++    }
++    return true;
++}
++
++// The stock image uses VFAT names with unrelated generated short aliases.
++struct LongName {
++    bool present = false;
++    bool valid = false;
++    uint8_t checksum = 0;
++    char value[14]{};
++
++    void observe(const uint8_t *entry)
++    {
++        present = true;
++        valid = false;
++        if (entry[0] != 0x41 || entry[12] || read16(entry + 26)) return;
++        static constexpr unsigned positions[] = {1,3,5,7,9,14,16,18,20,22,24,28,30};
++        unsigned length = 0;
++        bool ended = false;
++        for (const unsigned offset : positions) {
++            const uint16_t c = read16(entry + offset);
++            if (ended) {
++                if (c != 0xffff) return;
++            } else if (!c) {
++                ended = true;
++            } else {
++                if (c < 0x20 || c > 0x7e) return;
++                value[length++] = static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
++            }
++        }
++        value[length] = 0;
++        checksum = entry[13];
++        valid = length != 0;
++    }
++
++    bool name(const uint8_t *entry, char (&out)[14])
++    {
++        if (present) {
++            present = false;
++            uint8_t sum = 0;
++            for (unsigned i = 0; i != 11; ++i)
++                sum = uint8_t((sum >> 1) + ((sum & 1) << 7) + entry[i]);
++            if (!valid || sum != checksum) return false;
++            for (unsigned i = 0; i <= 13; ++i) out[i] = value[i];
++            return true;
++        }
++        unsigned length = 0;
++        for (unsigned i = 0; i != 8 && entry[i] != ' '; ++i) out[length++] = char(entry[i]);
++        if (entry[8] != ' ') {
++            out[length++] = '.';
++            for (unsigned i = 8; i != 11 && entry[i] != ' '; ++i) out[length++] = char(entry[i]);
++        }
++        out[length] = 0;
++        return true;
++    }
++};
++
++struct File {
++    uint16_t cluster;
++    uint32_t size;
++};
++
++struct Volume {
++    ThorModemFatRead read;
++    void *context;
++    uint64_t bytes;
++    uint64_t fatOffset;
++    uint64_t fatBytes;
++    uint64_t rootOffset;
++    uint64_t dataOffset;
++    uint32_t rootBytes;
++    uint32_t clusterBytes;
++    uint32_t clusters;
++    uint8_t fatCopies;
++
++    bool fetch(uint64_t offset, void *out, uint32_t size) const
++    {
++        return size && size <= blockSize && offset < bytes && size <= bytes - offset &&
++            read(context, offset, out, size);
++    }
++
++    bool valid(uint16_t cluster) const
++    {
++        return cluster >= 2 && cluster < 0xfff0 && cluster <= clusters + 1;
++    }
++
++    uint64_t clusterOffset(uint16_t cluster) const
++    {
++        return dataOffset + uint64_t(cluster - 2) * clusterBytes;
++    }
++
++    bool next(uint16_t cluster, uint16_t &value) const
++    {
++        uint8_t entry[2];
++        const uint64_t offset = fatOffset + uint32_t(cluster) * 2;
++        if (!valid(cluster) || !fetch(offset, entry, sizeof(entry))) return false;
++        value = read16(entry);
++        if (fatCopies == 2 &&
++            (!fetch(offset + fatBytes, entry, sizeof(entry)) || read16(entry) != value)) return false;
++        return value >= 0xfff8 || valid(value);
++    }
++
++    bool open(uint8_t (&scratch)[blockSize])
++    {
++        if (!fetch(0, scratch, 512) || !matches(scratch + 54, "FAT16   ", 8) ||
++            read16(scratch + 510) != 0xaa55) return false;
++        const uint32_t sectorBytes = read16(scratch + 11);
++        const uint32_t clusterSectors = scratch[13];
++        const uint32_t reservedSectors = read16(scratch + 14);
++        const uint32_t rootEntries = read16(scratch + 17);
++        const uint32_t shortSectors = read16(scratch + 19);
++        const uint32_t fatSectors = read16(scratch + 22);
++        const uint32_t longSectors = read32(scratch + 32);
++        fatCopies = scratch[16];
++        if (sectorBytes < 512 || sectorBytes > blockSize || (sectorBytes & (sectorBytes - 1)) ||
++            !clusterSectors || (clusterSectors & (clusterSectors - 1)) ||
++            clusterSectors * sectorBytes > 32768 || !reservedSectors ||
++            !rootEntries || rootEntries > 2048 || !fatSectors ||
++            (fatCopies != 1 && fatCopies != 2) || ((shortSectors == 0) == (longSectors == 0))) return false;
++        const uint32_t totalSectors = shortSectors ? shortSectors : longSectors;
++        const uint64_t volumeBytes = uint64_t(totalSectors) * sectorBytes;
++        rootBytes = rootEntries * 32;
++        const uint32_t rootSectors = (rootBytes + sectorBytes - 1) / sectorBytes;
++        const uint32_t rootSector = reservedSectors + fatCopies * fatSectors;
++        const uint32_t dataSector = rootSector + rootSectors;
++        if (volumeBytes > bytes || dataSector >= totalSectors) return false;
++        clusters = (totalSectors - dataSector) / clusterSectors;
++        if (clusters < 4085 || clusters > 65524 || uint64_t(fatSectors) * sectorBytes < (clusters + 2) * 2)
++            return false;
++        bytes = volumeBytes;
++        fatOffset = uint64_t(reservedSectors) * sectorBytes;
++        fatBytes = uint64_t(fatSectors) * sectorBytes;
++        rootOffset = uint64_t(rootSector) * sectorBytes;
++        dataOffset = uint64_t(dataSector) * sectorBytes;
++        clusterBytes = clusterSectors * sectorBytes;
++        return true;
++    }
++
++    bool readFile(File file, uint8_t *data) const
++    {
++        uint16_t seen[12];  // ceil(5884 / minimum 512-byte cluster)
++        unsigned visited = 0;
++        uint32_t remaining = file.size;
++        uint16_t cluster = file.cluster;
++        while (remaining) {
++            if (!valid(cluster) || visited == sizeof(seen) / sizeof(seen[0])) return false;
++            for (unsigned i = 0; i < visited; ++i) {
++                if (seen[i] == cluster) return false;
++            }
++            seen[visited++] = cluster;
++            const uint32_t bytesHere = remaining < clusterBytes ? remaining : clusterBytes;
++            for (uint32_t offset = 0; offset < bytesHere;) {
++                uint32_t chunk = bytesHere - offset;
++                if (chunk > blockSize) chunk = blockSize;
++                if (!fetch(clusterOffset(cluster) + offset, data, chunk)) return false;
++                data += chunk;
++                offset += chunk;
++                remaining -= chunk;
++            }
++            if (!next(cluster, cluster)) return false;
++        }
++        return cluster >= 0xfff8;
++    }
++};
++
++static inline bool regularEntry(const uint8_t *entry)
++{
++    return entry[0] != 0xe5 && !(entry[11] & 0x08);
++}
++
++static inline bool imageDirectory(const Volume &volume, uint8_t (&scratch)[blockSize], uint16_t &cluster)
++{
++    bool end = false;
++    LongName pending;
++    cluster = 0;
++    for (uint32_t offset = 0; offset < volume.rootBytes && !end;) {
++        uint32_t chunk = volume.rootBytes - offset;
++        if (chunk > blockSize) chunk = blockSize;
++        if (!volume.fetch(volume.rootOffset + offset, scratch, chunk)) return false;
++        for (uint32_t i = 0; i < chunk; i += 32) {
++            const auto *entry = scratch + i;
++            if (!entry[0]) {
++                end = true;
++                break;
++            }
++            if (entry[11] == 0x0f) {
++                pending.observe(entry);
++                continue;
++            }
++            char name[14]{};
++            if (!pending.name(entry, name) || !regularEntry(entry) ||
++                !matches(reinterpret_cast<const uint8_t *>(name), "IMAGE", 6)) continue;
++            const uint16_t candidate = read16(entry + 26);
++            if (cluster || !(entry[11] & 0x10) || read16(entry + 20) || !volume.valid(candidate)) return false;
++            cluster = candidate;
++        }
++        offset += chunk;
++    }
++    return cluster != 0;
++}
++
++static inline bool readDirectory(const Volume &volume, uint16_t cluster, ThorModemFatMetadata &metadata,
++                                 uint8_t (&scratch)[blockSize], File &mdt)
++{
++    bool end = false;
++    LongName pending;
++    // Continue to FAT end even after the first empty entry. The cap rejects
++    // circular chains even if their directory entries are all empty/deleted.
++    for (uint32_t bytes = 0; bytes < directoryLimit; bytes += volume.clusterBytes) {
++        if (!volume.valid(cluster)) return false;
++        for (uint32_t offset = 0; offset < volume.clusterBytes && !end;) {
++            uint32_t chunk = volume.clusterBytes - offset;
++            if (chunk > blockSize) chunk = blockSize;
++            if (!volume.fetch(volume.clusterOffset(cluster) + offset, scratch, chunk)) return false;
++            for (uint32_t i = 0; i < chunk; i += 32) {
++                const auto *entry = scratch + i;
++                if (!entry[0]) {
++                    end = true;
++                    break;
++                }
++                if (entry[11] == 0x0f) {
++                    pending.observe(entry);
++                    continue;
++                }
++                char name[14]{};
++                if (!pending.name(entry, name) || !regularEntry(entry) ||
++                    !matches(reinterpret_cast<const uint8_t *>(name), "MODEM.", 6)) continue;
++                const File file{read16(entry + 26), read32(entry + 28)};
++                const bool isMdt = matches(reinterpret_cast<const uint8_t *>(name + 6), "MDT", 4);
++                const bool isPiece = name[6] == 'B' && name[7] >= '0' && name[7] <= '9' &&
++                    name[8] >= '0' && name[8] <= '9' && name[9] == 0;
++                if (!isMdt && !isPiece) continue;
++                if (entry[11] & 0x10 || read16(entry + 20) || file.size > volume.bytes ||
++                    (file.size ? !volume.valid(file.cluster) : file.cluster != 0)) return false;
++                if (isMdt) {
++                    if (mdt.cluster || file.size != sizeof(metadata.mdt)) return false;
++                    mdt = file;
++                    continue;
++                }
++                const unsigned index = unsigned(name[7] - '0') * 10 + unsigned(name[8] - '0');
++                if (index >= 32 || metadata.pieceMask & (uint32_t(1) << index)) return false;
++                metadata.pieceMask |= uint32_t(1) << index;
++                metadata.pieceBytes[index] = file.size;
++            }
++            offset += chunk;
++        }
++        if (!volume.next(cluster, cluster)) return false;
++        if (cluster >= 0xfff8) return mdt.cluster != 0;
++    }
++    return false;
++}
++
++} // namespace ThorModemFat
++
++static inline bool thorModemReadFat(ThorModemFatRead read, void *context, uint64_t imageBytes,
++                                    ThorModemFatMetadata &metadata, uint8_t (&scratch)[4096])
++{
++    metadata.pieceMask = 0;
++    for (auto &size : metadata.pieceBytes) size = 0;
++    ThorModemFat::Volume volume{};
++    volume.read = read;
++    volume.context = context;
++    volume.bytes = imageBytes;
++    uint16_t directory = 0;
++    ThorModemFat::File mdt{};
++    return read && imageBytes == ThorModemFat::imageSize && volume.open(scratch) &&
++        ThorModemFat::imageDirectory(volume, scratch, directory) &&
++        ThorModemFat::readDirectory(volume, directory, metadata, scratch, mdt) &&
++        volume.readFile(mdt, metadata.mdt);
++}
+diff --git a/ModemFirmwareGpt.h b/ModemFirmwareGpt.h
+new file mode 100644
+--- /dev/null
++++ b/ModemFirmwareGpt.h
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++struct ModemFirmwareGptIdentity {
++  uint8_t diskGuid[16];
++  uint32_t tableCrc;
++};
++
++static bool modemFirmwareGptHeader(const uint8_t *p, bool backup, ModemFirmwareGptIdentity &identity)
++{
++  constexpr uint64_t lastBlock = kModemFirmwareLunBlocks - 1;
++  const uint32_t bytes = le32(p + 12);
++  if (memcmp(p, "EFI PART", 8) || le32(p + 8) != 0x10000 ||
++      bytes < 92 || bytes > kModemFirmwareBlockBytes || le32(p + 20) ||
++      rootCrc32(p, bytes, true) != le32(p + 16) ||
++      le64(p + 24) != (backup ? lastBlock : 1) ||
++      le64(p + 32) != (backup ? 1 : lastBlock) ||
++      le64(p + 40) != kModemFirmwareFirstUsable || le64(p + 48) != kModemFirmwareLastUsable ||
++      !rootEntryUsed(p + 56) ||
++      le64(p + 72) != (backup ? kModemFirmwareBackupEntries : kModemFirmwarePrimaryEntries) ||
++      le32(p + 80) != kModemFirmwareEntryCount || le32(p + 84) != kModemFirmwareEntrySize)
++    return false;
++  memcpy(identity.diskGuid, p + 56, sizeof(identity.diskGuid));
++  identity.tableCrc = le32(p + 88);
++  return true;
++}
++
++static bool modemFirmwareGptName(const uint8_t *name, const char *expected)
++{
++  for (unsigned i = 0; i != 36; ++i) {
++    const uint8_t low = name[2 * i], high = name[2 * i + 1];
++    if (high || low != static_cast<uint8_t>(expected[i]))
++      return false;
++    if (!low)
++      return true;
++  }
++  return false;
++}
++
++static bool modemFirmwareGptEntries(const uint8_t *table, uint32_t crc)
++{
++  if (rootCrc32(table, kModemFirmwareEntryBytes) != crc)
++    return false;
++  static constexpr const char *names[] = {"modem_a", "modem_b"};
++  unsigned found = 0;
++  for (unsigned i = 0; i < kModemFirmwareEntryCount; ++i) {
++    const auto *entry = table + i * kModemFirmwareEntrySize;
++    if (!rootEntryUsed(entry))
++      continue;
++    const uint64_t first = le64(entry + 32), last = le64(entry + 40);
++    if (first < kModemFirmwareFirstUsable || last < first ||
++        last > kModemFirmwareLastUsable || !rootEntryUsed(entry + 16))
++      return false;
++    for (unsigned j = 0; j < i; ++j) {
++      const auto *other = table + j * kModemFirmwareEntrySize;
++      if (rootEntryUsed(other) &&
++          ((first <= le64(other + 40) && le64(other + 32) <= last) ||
++           !memcmp(entry + 16, other + 16, 16)))
++        return false;
++    }
++    for (unsigned slot = 0; slot != sizeof(names) / sizeof(names[0]); ++slot) {
++      if (!modemFirmwareGptName(entry + 56, names[slot]))
++        continue;
++      if ((found & (1U << slot)) || first != kModemFirmwareSlotStart[slot] ||
++          last - first + 1 != kModemFirmwareSlotBlocks)
++        return false;
++      found |= 1U << slot;
++    }
++  }
++  return found == 3;
++}
+diff --git a/ModemFirmwareMetadata.h b/ModemFirmwareMetadata.h
+new file mode 100644
+--- /dev/null
++++ b/ModemFirmwareMetadata.h
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++// Pin the stock Thor metadata observed in both original slots. Validating
++// the directory lengths here does not validate any split payload contents.
++static const uint8_t kThorModemMdtDigest[] = {
++    0x11, 0x58, 0x0f, 0x3e, 0xea, 0x62, 0x14, 0x0d,
++    0x0e, 0x7f, 0x67, 0xfb, 0xbd, 0x79, 0x16, 0x69,
++    0x45, 0x34, 0x69, 0x6c, 0x96, 0xa9, 0xed, 0xa3,
++    0x02, 0xf6, 0xbe, 0x30, 0xf3, 0xe3, 0x35, 0xd9,
++};
++
++static uint16_t thorModemMdt16(const uint8_t *p)
++{
++  return uint16_t(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
++}
++
++static bool thorModemMdtLayout(const ThorModemFatMetadata &metadata)
++{
++  const auto *mdt = metadata.mdt;
++  constexpr uint64_t base = 0x8bc00000;
++  constexpr uint64_t end = 0x9ee00000;
++  constexpr unsigned headerCount = 32;
++  constexpr unsigned headerBytes = 32;
++  constexpr unsigned prefixBytes = 1076;
++  constexpr unsigned hashBytes = 4808;
++  if (sizeof(metadata.mdt) != prefixBytes + hashBytes ||
++      memcmp(mdt, "\x7f" "ELF\x01\x01\x01", 7) != 0 ||
++      thorModemMdt16(mdt + 18) != 164 || le32(mdt + 20) != 1 ||
++      le32(mdt + 24) != base || le32(mdt + 28) != 52 ||
++      thorModemMdt16(mdt + 40) != 52 ||
++      thorModemMdt16(mdt + 42) != headerBytes ||
++      thorModemMdt16(mdt + 44) != headerCount)
++    return false;
++
++  const auto *headers = mdt + 52;
++  if (le32(headers + 4) != 0 || le32(headers + 16) != prefixBytes)
++    return false;
++  const auto *hash = headers + (headerCount - 1) * headerBytes;
++  if (((le32(hash + 24) >> 24) & 7U) != 2 || le32(hash + 16) != hashBytes)
++    return false;
++
++  unsigned loads = 0, pieces = 0;
++  uint64_t bytes = 0, lowest = end, highest = base;
++  struct Range { uint64_t first, end; };
++  Range checked[headerCount] = {};
++  for (unsigned index = 0; index < headerCount - 1; ++index) {
++    const auto *ph = headers + index * headerBytes;
++    const uint32_t flags = le32(ph + 24);
++    const uint32_t mem = le32(ph + 20);
++    if (((flags >> 24) & 7U) == 2)
++      return false;
++    if (le32(ph) != 1 || !mem)
++      continue;
++    const uint64_t at = le32(ph + 12);
++    const uint32_t file = le32(ph + 16);
++    const uint64_t offset = le32(ph + 4);
++    if (at < base || at >= end || mem > end - at || file > mem ||
++        !(flags & (1U << 27)))
++      return false;
++    const uint64_t top = at + mem;
++    for (unsigned j = 0; j < loads; ++j) {
++      if (at < checked[j].end && checked[j].first < top)
++        return false;
++    }
++    checked[loads++] = {at, top};
++    if (at < lowest) lowest = at;
++    if (top > highest) highest = top;
++    if (file && offset + file > sizeof(metadata.mdt)) {
++      if (!(metadata.pieceMask & (1U << index)) || metadata.pieceBytes[index] != file)
++        return false;
++      ++pieces;
++      bytes += file;
++    }
++  }
++  return loads == 30 && lowest == base && highest == end &&
++      pieces == 27 && bytes == 109060028;
++}
+diff --git a/PongUfsTransport.cpp b/PongUfsTransport.cpp
+--- a/PongUfsTransport.cpp
++++ b/PongUfsTransport.cpp
+@@ -35,6 +35,7 @@
+ #include "RootDiagnostics.h"
+ #include "TransferPoll.h"
+ #include "SmmuTakeover.h"
++#include "ModemFirmwareBounds.h"
+ 
+ // Thor factory NV lives on an independent read-only UFS LUN.
+ static constexpr unsigned kFactoryNvLun = 5;
+@@ -46,10 +47,10 @@
+   uintptr_t hc = 0, smmu = 0, cb = 0;
+   IOBufferMemoryDescriptor *dma = nullptr;
+   uint8_t *virt = nullptr;
+-  uint64_t phys = 0, blocks = 0, factoryNvBlocks = 0;
++  uint64_t phys = 0, blocks = 0, factoryNvBlocks = 0, modemFirmwareBlocks = 0;
+   IOLock *lock = nullptr;
+   bool ready = false, poisoned = false;
+-  bool writable = false;
++  bool writable = false, modemFirmwareGptVerified = false;
+ };
+ static UfsHost gHost;
+ static uint32_t gWifiUfsReady;
+@@ -123,6 +124,7 @@
+ #include "RootLayout.h"
+ #include "FactoryNvLayout.h"
+ #include "FactoryNvAccess.h"
++#include "ModemFirmwareAccess.h"
+ 
+ static bool transportFailure(const char *why) {
+   gHost.ready = false;
+@@ -634,3 +636,8 @@
+ {
+   return factoryNvAccess(slot, offset, dst, count, bytes);
+ }
++
++extern "C" void pong_thor_modem_fw_preflight(void)
++{
++  modemFirmwarePreflight();
++}
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -211,6 +211,20 @@
+           blocks <= gHost.factoryNvBlocks - lba;
+     }
+   }
++  if (lun == kModemFirmwareLun) {
++    static constexpr uint8_t tur[6] = {}, capacity[10] = {0x25};
++    allowed = (cdbLength == sizeof(tur) && !direction && !dataBytes &&
++               memcmp(cdb, tur, sizeof(tur)) == 0) ||
++              (cdbLength == sizeof(capacity) && direction == 2 && dataBytes == 8 &&
++               memcmp(cdb, capacity, sizeof(capacity)) == 0);
++    if (cdb[0] == 0x28 && cdbLength == 10 && direction == 2 &&
++        !cdb[1] && !cdb[6] && !cdb[9] && gHost.modemFirmwareBlocks == kModemFirmwareLunBlocks) {
++      const uint64_t lba = loadBe32(cdb + 2);
++      const uint32_t blocks = (uint32_t(cdb[7]) << 8) | cdb[8];
++      allowed = dataBytes == blocks * kModemFirmwareBlockBytes &&
++          modemFirmwareReadAllowed(lba, blocks, gHost.modemFirmwareGptVerified);
++    }
++  }
+   if (!allowed) return kIOReturnUnsupported;
+   if (!hostClearUcd ()) return kIOReturnNotReady;
+   uint8_t *ucd = gHost.virt + kUcdOffset;
+@@ -288,7 +302,9 @@
+ static IOReturn hostRead4kLocked (uint8_t lun, uint64_t lba, uint32_t blocks)
+ {
+   if (!gHost.ready || gHost.poisoned) return kIOReturnNotReady;
+-  const uint64_t capacity = lun == kFactoryNvLun ? gHost.factoryNvBlocks : gHost.blocks;
++  uint64_t capacity = gHost.blocks;
++  if (lun == kFactoryNvLun) capacity = gHost.factoryNvBlocks;
++  if (lun == kModemFirmwareLun) capacity = gHost.modemFirmwareBlocks;
+   if (!blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1) ||
+       lba + blocks > capacity) {
+     return kIOReturnBadArgument;

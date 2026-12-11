@@ -1,0 +1,108 @@
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
+@@ -714,25 +714,29 @@
+ 
+ extern "C" volatile uint64_t native_adreno_vm_phase_us[2][8];
+ 
+-// Read both endpoints inside the same g.lock acquisition. Startup VM maps
+-// have finished before publication; all live client BO maps share this gate.
+-struct BoMapPhases {
+-    uint64_t count, bytes, tables, handoff, preflight;
+-
+-    static BoMapPhases read()
++// Live map and unmap updates serialize with both snapshots on the same g.lock.
++// Each row counts completed VM transactions. A free can succeed without any unmap.
++struct BoVmPhases {
++    enum Operation { Map, Unmap };
++    uint64_t count, bytes, tables, handoff, lastPhase, total;
++
++    static BoVmPhases read(Operation operation)
+     {
+-        const volatile uint64_t *row=native_adreno_vm_phase_us[0];
+-        return {row[0],row[7],row[3],row[2],row[5]};
+-    }
+-    bool finish(IOReturn status,uint64_t expectedBytes)
++        const volatile uint64_t *row=native_adreno_vm_phase_us[operation];
++        const uint64_t tables=row[3],handoff=row[2],lastPhase=row[5];
++        const uint64_t total=operation==Unmap?row[1]+handoff+tables+row[4]+lastPhase:0;
++        return {row[0],row[7],tables,handoff,lastPhase,total};
++    }
++    bool finish(Operation operation,IOReturn status,uint64_t expectedBytes)
+     {
+-        const BoMapPhases end=read();
++        const BoVmPhases end=read(operation);
+         if(status || end.count<=count || end.count-count!=1 ||
+            end.bytes<bytes || end.bytes-bytes!=expectedBytes ||
+-           end.tables<tables || end.handoff<handoff || end.preflight<preflight)return false;
++           end.tables<tables || end.handoff<handoff || end.lastPhase<lastPhase || end.total<total)return false;
+         tables=end.tables-tables;
+         handoff=end.handoff-handoff;
+-        preflight=end.preflight-preflight;
++        lastPhase=end.lastPhase-lastPhase;
++        total=end.total-total;
+         return true;
+     }
+ };
+@@ -746,8 +750,8 @@
+     uint64_t start=0, acquired=0, held=0, waited=0, prep=0, bytes=0;
+     uint64_t drain=0, unwire=0;
+     unsigned drain_passes=0, drain_wake_rechecks=0;
+-    BoMapPhases mapPhases{};
+-    bool largeMap=false, mapPhaseValid=false;
++    BoVmPhases phases{};
++    bool largeMap=false,largeFree=false,phaseValid=false;
+     bool unmapped_system=false,deferred_unwire=false;
+     size_t spans=0;
+ 
+@@ -808,10 +812,10 @@
+         char phaseText[128];
+         const char *suffix="";
+         if(largeMap) {
+-            if(mapPhaseValid) {
++            if(phaseValid) {
+                 snprintf(phaseText,sizeof phaseText," map_phase_valid=1 tables_us=%llu handoff_us=%llu preflight_us=%llu",
+-                    (unsigned long long)mapPhases.tables,(unsigned long long)mapPhases.handoff,
+-                    (unsigned long long)mapPhases.preflight);
++                    (unsigned long long)phases.tables,(unsigned long long)phases.handoff,
++                    (unsigned long long)phases.lastPhase);
+                 suffix=phaseText;
+             } else suffix=" map_phase_valid=0";
+         }
+@@ -820,10 +824,20 @@
+             (unsigned long long)elapsed,(unsigned long long)waited,
+             (unsigned long long)held,(unsigned long long)prep,
+             static_cast<unsigned>(status),suffix);
+-        if(!strcmp(operation,"free"))
+-            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u bofree_v177_rechecks=%u\n",
++        if(!strcmp(operation,"free")) {
++            suffix="";
++            if(largeFree) {
++                if(phaseValid) {
++                    snprintf(phaseText,sizeof phaseText," vm_us=%llu acquire_us=%llu tables_us=%llu retire_us=%llu",
++                        (unsigned long long)phases.total,(unsigned long long)phases.handoff,
++                        (unsigned long long)phases.tables,(unsigned long long)phases.lastPhase);
++                    suffix=phaseText;
++                } else suffix=" vm_unmap_unavailable=1";
++            }
++            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u bofree_v177_rechecks=%u%s\n",
+                 proc_selfpid(),(unsigned long long)bytes,(unsigned long long)drain,drain_passes,
+-                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u,drain_wake_rechecks);
++                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u,drain_wake_rechecks,suffix);
++        }
+     }
+ };
+ 
+@@ -1289,9 +1303,11 @@
+             connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
+             if(method==NativeAdrenoMethodBoFree)connection->core_->collectFreedPages(&freed);
+             timing.largeMap=method==NativeAdrenoMethodBoMap && timing.bytes>=32u*1024u*1024u;
+-            if(timing.largeMap)timing.mapPhases=BoMapPhases::read();
++            timing.largeFree=method==NativeAdrenoMethodBoFree && timing.bytes>=16u*1024u*1024u;
++            const auto operation=timing.largeFree?BoVmPhases::Unmap:BoVmPhases::Map;
++            if(timing.largeMap || timing.largeFree)timing.phases=BoVmPhases::read(operation);
+             status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
+-            if(timing.largeMap)timing.mapPhaseValid=timing.mapPhases.finish(status,timing.bytes);
++            if(timing.largeMap || timing.largeFree)timing.phaseValid=timing.phases.finish(operation,status,timing.bytes);
+             connection->core_->offerSystemPages(nullptr);
+             connection->core_->collectFreedPages(nullptr);
+             if(allocating && !status)timing.extent(connection->core_,output);

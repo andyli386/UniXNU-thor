@@ -1,0 +1,32 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -570,7 +570,14 @@
+ 	case FOURCC('L', '0', '0', '8'):
+ 	case FOURCC('A', '0', '0', '8'):
+ 	case 0x00000008:
++	case 0x00000028: /* 8-bit indexed gray */
+ 		return 1;
++	case 0x00000010: /* 16BE555 */
++	case FOURCC('5', '5', '5', '1'):
++	case FOURCC('b', '1', '6', 'g'):
++	case FOURCC('2', 'C', '0', '8'):
++	case FOURCC('L', '0', '1', '0'):
++	case FOURCC('L', '0', '1', '2'):
+ 	case FOURCC('L', '5', '6', '5'):
+ 	case FOURCC('B', '5', '6', '5'):
+ 	case FOURCC('L', '5', '5', '5'):
+@@ -580,6 +587,14 @@
+ 	case FOURCC('L', '0', '1', '6'):
+ 	case FOURCC('L', '0', '0', 'h'):
+ 		return 2;
++	case 0x00000018: /* 24-bit RGB */
++	case FOURCC('2', '4', 'B', 'G'):
++		return 3;
++	case FOURCC('b', '4', '8', 'r'):
++		return 6;
++	case FOURCC('2', 'C', '0', 'f'):
++	case FOURCC('b', '6', '4', 'a'):
++	case FOURCC('l', '6', '4', 'r'):
+ 	case FOURCC('R', 'G', 'h', 'A'):
+ 		return 8;
+ 	case FOURCC('R', 'G', 'f', 'A'):

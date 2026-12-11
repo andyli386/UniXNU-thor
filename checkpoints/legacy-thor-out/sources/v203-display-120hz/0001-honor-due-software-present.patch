@@ -1,0 +1,48 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -2705,6 +2705,8 @@
+ 	ThorDpuPhaseAudit fThorDpuPhase = {};
+ 	bool            fGpuColorReceipt;
+ 	bool            fThorRetainedCadence;
++	bool            fThorSoftware120Cadence;
++	uint32_t        fSoftwareBeatsAlreadyDue;
+ 	bool            fThorObserveFrames;
+ 	uint64_t        fThorLastCpuFrameReceipt;
+ 	ThorFrameReceiptQueue *fThorFrameReceiptQueue;
+@@ -2940,6 +2942,10 @@
+ 	fThorLastCpuFrameReceipt = 0;
+ 	fThorAreaScaling = thor && scaledWorkspace && fThorRetainedCadence && gThorArea != 0;
+ 	fThorNativeCpuCopy = nativeThorWorkspace && !fGpuOnly && gThorNativeGpuCopy == 0;
++	uint32_t softwareUI = 0;
++	fThorSoftware120Cadence = fThorNativeCpuCopy && fRefreshHz == 120 &&
++	    PE_parse_boot_argn("pong_ui_software", &softwareUI, sizeof(softwareUI)) && softwareUI == 1;
++	fSoftwareBeatsAlreadyDue = 0;
+ 	fReportedRetainedCadence = false;
+ 	fLastWriteback = fInteractionTraceUntil = 0;
+ 	/* Publish the direct presenter only when this framebuffer can enqueue
+@@ -4057,6 +4063,14 @@
+ 		fReady = began;
+ 		if (fBeat == 0 || began - next > period * 3 / 2) {
+ 			fBeat = began;
++#if XNU_PONG_ADRENO_PLATFORM
++		} else if (fThorSoftware120Cadence && desktop && surfaces[0] &&
++		    began >= fBeat && began - fBeat >= period) {
++			/* The ready frame has reached its software deadline. Reanchor to
++			 * this presentation so a missed tick cannot delay it another period. */
++			fBeat = began;
++			++fSoftwareBeatsAlreadyDue;
++#endif
+ 		} else {
+ 			for (next = fBeat + period; next < began; next += period) {
+ 			}
+@@ -4403,6 +4417,10 @@
+ 		fStatWaiting = fStatBeatWait = 0;
+ 		reportFrameTimes();
+ #if XNU_PONG_ADRENO_PLATFORM
++		if (fSoftwareBeatsAlreadyDue) {
++			IOLog("THOR SOFTWARE PACE: ready at or after deadline=%u\n", fSoftwareBeatsAlreadyDue);
++			fSoftwareBeatsAlreadyDue = 0;
++		}
+ 		if (fStatTouchFrameGaps) {
+ 			IOLog("PONG TOUCH FRAME GAPS: count=%u max_us=%llu\n",
+ 			    fStatTouchFrameGaps, fStatTouchFrameGapMaxUs);

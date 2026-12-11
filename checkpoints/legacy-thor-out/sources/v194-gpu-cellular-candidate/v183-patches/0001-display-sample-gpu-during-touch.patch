@@ -1,0 +1,36 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -172,6 +172,8 @@
+ static uint64_t gThorPresentStamp, gThorPresentIdleAt, gThorPresentIngress;
+ static uint32_t gThorPresentHelperMask;
+ static thread_call_t gThorPresentWatchCall;
++extern "C" void pong_gpu_swipe_snapshot(uint64_t, uint64_t, uint32_t, unsigned) __attribute__((weak_import));
++
+ 
+ static void
+ thorPresentStage(ThorPresentPhase phase)
+@@ -229,11 +231,19 @@
+ 		    __atomic_load_n(&gThorPresentHelperMask, __ATOMIC_RELAXED));
+ 	}
+ 
+-	if (activeReceipts < 16 || idleReceipts < 8) {
+-		uint64_t deadline;
+-		clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+-		thread_call_enter_delayed(gThorPresentWatchCall, deadline);
+-	}
++	// Keep a sample from *before* a lockup, even when the whole scheduler
++	// later stops and no unchanged-stage receipt can fire. The touch time
++	// and framebuffer stamp are sampled here without taking their locks.
++	static uint64_t previousSnapshot;
++	if (&pong_gpu_swipe_snapshot && touch && touch <= now &&
++	    thorSwitcherMicros(now - touch) <= 2000000 &&
++	    thorSwitcherMicros(now - previousSnapshot) >= 1000000) {
++		previousSnapshot = now;
++		pong_gpu_swipe_snapshot(now, touch, static_cast<uint32_t>(stamp >> 32), phase);
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(500, kMillisecondScale, &deadline);
++	thread_call_enter_delayed(gThorPresentWatchCall, deadline);
+ }
+ 
+ extern "C" bool

@@ -1,0 +1,301 @@
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoMemory.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoMemory.cpp
+@@ -281,6 +281,11 @@
+ 
+ IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,NativeAdrenoSystemPages *out)
+ {
++    return prepareSystem(bytes,out,nullptr);
++}
++
++IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,NativeAdrenoSystemPages *out,bool (*mayContinue)())
++{
+     if(!out || out->descriptor || !bytes || (bytes&4095) || bytes>256u*1024u*1024u)return kIOReturnBadArgument;
+     const bool measure=bytes>=32u*1024u*1024u;
+     const uint64_t began=measure?mach_absolute_time():0;
+@@ -288,6 +293,7 @@
+         IOOptionBits(kIOMemoryPageable)|IOOptionBits(kIOMapWriteCombineCache);
+     IOBufferMemoryDescriptor *descriptor=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,4096);
+     if(!descriptor)return kIOReturnNoMemory;
++    if(mayContinue && !mayContinue()) {descriptor->release();return kIOReturnAborted;}
+     IOReturn status=descriptor->prepare();
+     uint64_t checkpoint=measure?mach_absolute_time():0;
+     const uint64_t wireTicks=checkpoint-began;
+@@ -313,6 +319,9 @@
+     size_t savedCount=0;
+     NativeAdrenoPhysicalSpan spans[64];
+     for(size_t offset=0;offset<bytes && !status;) {
++        // VM wiring is synchronous. Check again after it and between cache
++        // batches to stop background work when input or pressure intervenes.
++        if(mayContinue && !mayContinue()) {status=kIOReturnAborted;break;}
+         const size_t batchStart=offset;
+         size_t count=0;
+         while(offset<bytes && count<sizeof spans/sizeof spans[0]) {
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoMemory.h
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoMemory.h
+@@ -119,6 +119,8 @@
+     // System VM object, no kernel VA or raw physical-pager alias. prepare()
+     // wires zero-filled WC pages; every client maps this same descriptor.
+     static IOReturn prepareSystem(size_t bytes,NativeAdrenoSystemPages *);
++    // The optional callback is used only when making an unpublished idle spare.
++    static IOReturn prepareSystem(size_t bytes,NativeAdrenoSystemPages *,bool (*mayContinue)());
+     static void discardSystem(NativeAdrenoSystemPages *);
+     IOReturn allocateSystem(size_t bytes,unsigned output_bits,size_t budget,NativeAdrenoSystemPages *prepared=nullptr);
+     // Only after real fence retirement, user unmapping and SMMU unmap.
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoPublish.cpp
+@@ -254,6 +254,11 @@
+     thread_call_t prewarm_call=nullptr;
+     NativeAdrenoSystemPages *prepared_spares[4]={};
+     bool prewarm_pending=false;
++    bool demand_spare=false;
++    unsigned quiet_deferrals=0;  // Only the single prewarm worker modifies this.
++    thread_call_t spare_reclaim=nullptr;
++    IOSimpleLock *spare_lock=nullptr; // Protects only demand-slot publication, reclamation and claim.
++    uint64_t spare_published_at=0;
+     IOService *service=nullptr;
+     bool slots[NativeAdrenoMaxClients]{};
+     NativeAdrenoClientWindow windows[NativeAdrenoMaxClients]{};
+@@ -879,15 +884,20 @@
+ static constexpr unsigned kRenderSpareRefillDelayMs=0;
+ static constexpr unsigned kRenderSpareQuietMs=500;
+ 
+-static bool renderSpareHasHeadroom()
++static constexpr unsigned kDemandQuietMs=3000;
++static constexpr unsigned kDemandReclaimMs=5000;
++static constexpr unsigned kDemandLifetimeMs=15u*60u*1000u;
++
++static bool renderSpareHasHeadroom(unsigned blocks=1)
+ {
+     const unsigned freePages=__atomic_load_n(&vm_page_free_count,__ATOMIC_RELAXED);
+     const unsigned target=__atomic_load_n(&vm_page_free_target,__ATOMIC_RELAXED);
+-    return freePages>target && freePages-target>kRenderSpareBytes/page_size;
++    return freePages>target && freePages-target>blocks*(kRenderSpareBytes/page_size);
+ }
+ 
+ static bool renderSpareNeedsFill()
+ {
++    if(g.demand_spare)return !__atomic_load_n(&g.prepared_spares[0],__ATOMIC_ACQUIRE);
+     for(auto &slot:g.prepared_spares)if(!__atomic_load_n(&slot,__ATOMIC_ACQUIRE))return true;
+     return false;
+ }
+@@ -905,31 +915,72 @@
+     bool idle=false;
+     if(!__atomic_compare_exchange_n(&g.prewarm_pending,&idle,true,false,
+         __ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
++    if(g.demand_spare)delayMs=kDemandQuietMs;
+     if(delayMs)enterRenderSpareAfter(delayMs);
+     else thread_call_enter(g.prewarm_call);
+ }
+ 
+-static bool renderSpareTouchActive()
++static bool renderSpareTouchActive(unsigned quietMs=kRenderSpareQuietMs)
+ {
+ #if PONG_GUEST_22H374
+-    if(!&pong_touch_last_event_time)return false;
++    if(!&pong_touch_last_event_time)return g.demand_spare;
+     const uint64_t touch=pong_touch_last_event_time();
+     if(!touch)return false;
+     const uint64_t now=mach_absolute_time();
+     if(touch>=now)return true;
+     uint64_t age;
+     absolutetime_to_nanoseconds(now-touch,&age);
+-    return age<uint64_t(kRenderSpareQuietMs)*NSEC_PER_MSEC;
++    return age<uint64_t(quietMs)*NSEC_PER_MSEC;
+ #else
+     return false;
+ #endif
+ }
+ 
++static bool demandSpareMayContinue()
++{
++    return renderSpareHasHeadroom(2) && !renderSpareTouchActive(kDemandQuietMs);
++}
++
++static void armSpareReclaim()
++{
++    uint64_t deadline;
++    clock_interval_to_deadline(kDemandReclaimMs,kMillisecondScale,&deadline);
++    thread_call_enter1_delayed(g.spare_reclaim,nullptr,deadline);
++}
++
++static void reclaimDemandSpare(thread_call_param_t,thread_call_param_t)
++{
++    NativeAdrenoSystemPages *discarded=nullptr;
++    uint64_t age=0;
++    IOSimpleLockLock(g.spare_lock);
++    auto *pages=__atomic_load_n(&g.prepared_spares[0],__ATOMIC_RELAXED);
++    if(pages) {
++        const uint64_t now=mach_absolute_time();
++        if(now>=g.spare_published_at)absolutetime_to_nanoseconds(now-g.spare_published_at,&age);
++        if(!renderSpareHasHeadroom() || age>=uint64_t(kDemandLifetimeMs)*NSEC_PER_MSEC) {
++            discarded=pages;
++            __atomic_store_n(&g.prepared_spares[0],nullptr,__ATOMIC_RELEASE);
++        }
++    }
++    IOSimpleLockUnlock(g.spare_lock);
++    if(discarded) {
++        NativeAdrenoMemory::discardSystem(discarded);
++        IODelete(discarded,NativeAdrenoSystemPages,1);
++        static unsigned receipts;
++        if(gBoTiming && BoTiming::take(receipts,8))
++            IOLog("PONG GPU DEMAND SPARE V219: reclaimed age_ms=%llu\n",(unsigned long long)(age/NSEC_PER_MSEC));
++    } else if(pages)armSpareReclaim();
++}
++
+ static void prepareRenderSpare(thread_call_param_t,thread_call_param_t)
+ {
+     bool published=false;
+-    if(pong_adreno_native_healthy() && renderSpareHasHeadroom() && renderSpareNeedsFill()) {
+-        if(renderSpareTouchActive()) {
++    if(pong_adreno_native_healthy() && renderSpareHasHeadroom(g.demand_spare?3:1) && renderSpareNeedsFill()) {
++        if(g.demand_spare && renderSpareTouchActive(kDemandQuietMs)) {
++            // Give an ongoing gesture two chances to go idle; later demand
++            // will request another attempt if this burst never goes quiet.
++            if(++g.quiet_deferrals<=2) {enterRenderSpareAfter(kDemandQuietMs);return;}
++        } else if(!g.demand_spare && renderSpareTouchActive()) {
+             static unsigned deferred;
+             if(gBoTiming && BoTiming::take(deferred,16))
+                 IOLog("PONG GPU PREWARM V176: phase=defer-touch retry_ms=%u\n",kRenderSpareQuietMs);
+@@ -937,37 +988,52 @@
+             // consumer cannot schedule another refill during the quiet window.
+             enterRenderSpareAfter(kRenderSpareQuietMs);
+             return;
+-        }
+-        const uint64_t began=gBoTiming?BoTiming::now():0;
+-        auto *pages=IONew(NativeAdrenoSystemPages,1);
+-        IOReturn status=kIOReturnNoMemory;
+-        if(pages) {
+-            *pages={};
+-            status=NativeAdrenoMemory::prepareSystem(kRenderSpareBytes,pages);
+-            if(!status) {
+-                // Transfer the entire backing, including any prepared spans.
+-                for(auto &slot:g.prepared_spares) {
+-                    NativeAdrenoSystemPages *expected=nullptr;
+-                    if(__atomic_compare_exchange_n(&slot,&expected,pages,false,
+-                        __ATOMIC_RELEASE,__ATOMIC_RELAXED)) {
+-                        published=true;
+-                        break;
++        } else {
++            const uint64_t began=gBoTiming?BoTiming::now():0;
++            auto *pages=IONew(NativeAdrenoSystemPages,1);
++            IOReturn status=kIOReturnNoMemory;
++            if(pages) {
++                *pages={};
++                status=g.demand_spare?NativeAdrenoMemory::prepareSystem(kRenderSpareBytes,pages,demandSpareMayContinue):
++                    NativeAdrenoMemory::prepareSystem(kRenderSpareBytes,pages);
++                if(!status && g.demand_spare && !demandSpareMayContinue())status=kIOReturnAborted;
++                if(!status) {
++                    if(g.demand_spare) {
++                        IOSimpleLockLock(g.spare_lock);
++                        if(!__atomic_load_n(&g.prepared_spares[0],__ATOMIC_RELAXED)) {
++                            g.spare_published_at=mach_absolute_time();
++                            __atomic_store_n(&g.prepared_spares[0],pages,__ATOMIC_RELEASE);
++                            published=true;
++                        }
++                        IOSimpleLockUnlock(g.spare_lock);
++                    } else {
++                        // Transfer the entire backing, including any prepared spans.
++                        for(auto &slot:g.prepared_spares) {
++                            NativeAdrenoSystemPages *expected=nullptr;
++                            if(__atomic_compare_exchange_n(&slot,&expected,pages,false,
++                                __ATOMIC_RELEASE,__ATOMIC_RELAXED)) {
++                                published=true;
++                                break;
++                            }
++                        }
+                     }
+                 }
++                if(!published) {
++                    NativeAdrenoMemory::discardSystem(pages);
++                    IODelete(pages,NativeAdrenoSystemPages,1);
++                }
+             }
+-            if(!published) {
+-                NativeAdrenoMemory::discardSystem(pages);
+-                IODelete(pages,NativeAdrenoSystemPages,1);
++            static unsigned reported;
++            if(gBoTiming && BoTiming::take(reported,16)) {
++                IOLog("PONG GPU PREWARM: 64 MiB status=0x%x ready=%u elapsed_us=%llu\n",
++                    static_cast<unsigned>(status),published?1u:0u,
++                    (unsigned long long)(BoTiming::now()-began));
+             }
+         }
+-        static unsigned reported;
+-        if(gBoTiming && BoTiming::take(reported,16)) {
+-            IOLog("PONG GPU PREWARM: 64 MiB status=0x%x ready=%u elapsed_us=%llu\n",
+-                static_cast<unsigned>(status),published?1u:0u,
+-                (unsigned long long)(BoTiming::now()-began));
+-        }
+-    }
++    }
++    g.quiet_deferrals=0;
+     __atomic_store_n(&g.prewarm_pending,false,__ATOMIC_RELEASE);
++    if(published && g.demand_spare)armSpareReclaim();
+     // Fill the other slot serially, including when a racing consumer
+     // took the freshly published buffer before pending was cleared.
+     if(published)scheduleRenderSpare(kRenderSpareRefillDelayMs);
+@@ -994,9 +1060,15 @@
+ static bool takeRenderSpare(NativeAdrenoSystemPages &pages)
+ {
+     NativeAdrenoSystemPages *claimed=nullptr;
+-    for(auto &slot:g.prepared_spares) {
+-        claimed=__atomic_exchange_n(&slot,nullptr,__ATOMIC_ACQ_REL);
+-        if(claimed)break;
++    if(g.demand_spare) {
++        IOSimpleLockLock(g.spare_lock);
++        claimed=__atomic_exchange_n(&g.prepared_spares[0],nullptr,__ATOMIC_ACQ_REL);
++        IOSimpleLockUnlock(g.spare_lock);
++    } else {
++        for(auto &slot:g.prepared_spares) {
++            claimed=__atomic_exchange_n(&slot,nullptr,__ATOMIC_ACQ_REL);
++            if(claimed)break;
++        }
+     }
+     if(!claimed)return false;
+     pages=*claimed;
+@@ -1252,7 +1324,8 @@
+                     if(gBoTiming && BoTiming::take(misses,24)) {
+                         reportRenderSpareRequest(false,prepared);
+                     }
+-                    scheduleRenderSpare(kRenderSpareRefillDelayMs);
++                    if(!g.demand_spare || prepared==kIOReturnSuccess)
++                        scheduleRenderSpare(kRenderSpareRefillDelayMs);
+                 }
+                 if(timing.operation)timing.prep=BoTiming::now()-prepStart;
+                 if(prepared) {timing.report(prepared);return prepared;}
+@@ -1897,13 +1970,29 @@
+             ready?"parallel":"single",requested?1u:0u);
+     }
+     if(prewarm && thor) {
+-        g.prewarm_call=thread_call_allocate_with_options(prepareRenderSpare,nullptr,
+-            THREAD_CALL_PRIORITY_LOW,THREAD_CALL_OPTIONS_ONCE);
++        g.demand_spare=prewarm==2;
++        if(g.demand_spare) {
++            g.spare_lock=IOSimpleLockAlloc();
++            if(g.spare_lock)
++                g.spare_reclaim=thread_call_allocate_with_options(reclaimDemandSpare,nullptr,
++                    THREAD_CALL_PRIORITY_LOW,THREAD_CALL_OPTIONS_ONCE);
++        }
++        if(!g.demand_spare || g.spare_reclaim)
++            g.prewarm_call=thread_call_allocate_with_options(prepareRenderSpare,nullptr,
++                THREAD_CALL_PRIORITY_LOW,THREAD_CALL_OPTIONS_ONCE);
++        if(g.demand_spare && !g.prewarm_call && g.spare_lock) {
++            if(g.spare_reclaim) {thread_call_free(g.spare_reclaim);g.spare_reclaim=nullptr;}
++            IOSimpleLockFree(g.spare_lock);
++            g.spare_lock=nullptr;
++        }
+         if(g.prewarm_call && gBoTiming) {
+-            IOLog("PONG GPU PREWARM: policy slots=%zu refill_delay_ms=%u\n",
+-                sizeof(g.prepared_spares)/sizeof(g.prepared_spares[0]),kRenderSpareRefillDelayMs);
+-        }
+-        scheduleRenderSpare(2000);
++            if(g.demand_spare)
++                IOLog("PONG GPU DEMAND SPARE V219: slots=1 quiet_ms=%u reclaim_ms=%u lifetime_ms=%u\n",
++                    kDemandQuietMs,kDemandReclaimMs,kDemandLifetimeMs);
++            else IOLog("PONG GPU PREWARM: policy slots=%zu refill_delay_ms=%u\n",
++                    sizeof(g.prepared_spares)/sizeof(g.prepared_spares[0]),kRenderSpareRefillDelayMs);
++        }
++        if(!g.demand_spare)scheduleRenderSpare(2000);
+     }
+     gpuTraceEvent(GpuTraceConfig,0,1,0,0,input_bits,output_bits,0);
+     service->setName("NativeAdrenoGpu");

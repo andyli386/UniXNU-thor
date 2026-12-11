@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+using ThorModemFatRead = bool (*)(void *, uint64_t, void *, uint32_t);
+
+struct ThorModemFatMetadata {
+    uint8_t mdt[5884];
+    uint32_t pieceBytes[32];
+    uint32_t pieceMask;
+};
+
+namespace ThorModemFat {
+
+// Stock Thor modem_a and modem_b capacities. Every callback read is bounded
+// to the identified partition and the FAT volume described by its BPB.
+constexpr uint64_t imageSize = 398458880;
+constexpr uint32_t blockSize = 4096;
+constexpr uint32_t directoryLimit = 128 * 1024;
+
+static inline uint16_t read16(const uint8_t *p)
+{
+    return uint16_t(p[0]) | uint16_t(p[1]) << 8;
+}
+
+static inline uint32_t read32(const uint8_t *p)
+{
+    return uint32_t(read16(p)) | uint32_t(read16(p + 2)) << 16;
+}
+
+static inline bool matches(const uint8_t *entry, const char *name, size_t size)
+{
+    for (size_t i = 0; i < size; ++i) {
+        if (entry[i] != static_cast<uint8_t>(name[i])) return false;
+    }
+    return true;
+}
+
+struct File {
+    uint16_t cluster;
+    uint32_t size;
+};
+
+struct Volume {
+    ThorModemFatRead read;
+    void *context;
+    uint64_t bytes;
+    uint64_t fatOffset;
+    uint64_t fatBytes;
+    uint64_t rootOffset;
+    uint64_t dataOffset;
+    uint32_t rootBytes;
+    uint32_t clusterBytes;
+    uint32_t clusters;
+    uint8_t fatCopies;
+
+    bool fetch(uint64_t offset, void *out, uint32_t size) const
+    {
+        return size && size <= blockSize && offset < bytes && size <= bytes - offset &&
+            read(context, offset, out, size);
+    }
+
+    bool valid(uint16_t cluster) const
+    {
+        return cluster >= 2 && cluster < 0xfff0 && cluster <= clusters + 1;
+    }
+
+    uint64_t clusterOffset(uint16_t cluster) const
+    {
+        return dataOffset + uint64_t(cluster - 2) * clusterBytes;
+    }
+
+    bool next(uint16_t cluster, uint16_t &value) const
+    {
+        uint8_t entry[2];
+        const uint64_t offset = fatOffset + uint32_t(cluster) * 2;
+        if (!valid(cluster) || !fetch(offset, entry, sizeof(entry))) return false;
+        value = read16(entry);
+        if (fatCopies == 2 &&
+            (!fetch(offset + fatBytes, entry, sizeof(entry)) || read16(entry) != value)) return false;
+        return value >= 0xfff8 || valid(value);
+    }
+
+    bool open(uint8_t (&scratch)[blockSize])
+    {
+        if (!fetch(0, scratch, 512) || !matches(scratch + 54, "FAT16   ", 8) ||
+            read16(scratch + 510) != 0xaa55) return false;
+        const uint32_t sectorBytes = read16(scratch + 11);
+        const uint32_t clusterSectors = scratch[13];
+        const uint32_t reservedSectors = read16(scratch + 14);
+        const uint32_t rootEntries = read16(scratch + 17);
+        const uint32_t shortSectors = read16(scratch + 19);
+        const uint32_t fatSectors = read16(scratch + 22);
+        const uint32_t longSectors = read32(scratch + 32);
+        fatCopies = scratch[16];
+        if (sectorBytes < 512 || sectorBytes > blockSize || (sectorBytes & (sectorBytes - 1)) ||
+            !clusterSectors || (clusterSectors & (clusterSectors - 1)) ||
+            clusterSectors * sectorBytes > 32768 || !reservedSectors ||
+            !rootEntries || rootEntries > 2048 || !fatSectors ||
+            (fatCopies != 1 && fatCopies != 2) || ((shortSectors == 0) == (longSectors == 0))) return false;
+        const uint32_t totalSectors = shortSectors ? shortSectors : longSectors;
+        const uint64_t volumeBytes = uint64_t(totalSectors) * sectorBytes;
+        rootBytes = rootEntries * 32;
+        const uint32_t rootSectors = (rootBytes + sectorBytes - 1) / sectorBytes;
+        const uint32_t rootSector = reservedSectors + fatCopies * fatSectors;
+        const uint32_t dataSector = rootSector + rootSectors;
+        if (volumeBytes > bytes || dataSector >= totalSectors) return false;
+        clusters = (totalSectors - dataSector) / clusterSectors;
+        if (clusters < 4085 || clusters > 65524 || uint64_t(fatSectors) * sectorBytes < (clusters + 2) * 2)
+            return false;
+        bytes = volumeBytes;
+        fatOffset = uint64_t(reservedSectors) * sectorBytes;
+        fatBytes = uint64_t(fatSectors) * sectorBytes;
+        rootOffset = uint64_t(rootSector) * sectorBytes;
+        dataOffset = uint64_t(dataSector) * sectorBytes;
+        clusterBytes = clusterSectors * sectorBytes;
+        return true;
+    }
+
+    bool readFile(File file, uint8_t *data) const
+    {
+        uint16_t seen[12];  // ceil(5884 / minimum 512-byte cluster)
+        unsigned visited = 0;
+        uint32_t remaining = file.size;
+        uint16_t cluster = file.cluster;
+        while (remaining) {
+            if (!valid(cluster) || visited == sizeof(seen) / sizeof(seen[0])) return false;
+            for (unsigned i = 0; i < visited; ++i) {
+                if (seen[i] == cluster) return false;
+            }
+            seen[visited++] = cluster;
+            const uint32_t bytesHere = remaining < clusterBytes ? remaining : clusterBytes;
+            for (uint32_t offset = 0; offset < bytesHere;) {
+                uint32_t chunk = bytesHere - offset;
+                if (chunk > blockSize) chunk = blockSize;
+                if (!fetch(clusterOffset(cluster) + offset, data, chunk)) return false;
+                data += chunk;
+                offset += chunk;
+                remaining -= chunk;
+            }
+            if (!next(cluster, cluster)) return false;
+        }
+        return cluster >= 0xfff8;
+    }
+};
+
+static inline bool regularEntry(const uint8_t *entry)
+{
+    return entry[0] != 0xe5 && !(entry[11] & 0x08);
+}
+
+static inline bool imageDirectory(const Volume &volume, uint8_t (&scratch)[blockSize], uint16_t &cluster)
+{
+    bool end = false;
+    cluster = 0;
+    for (uint32_t offset = 0; offset < volume.rootBytes && !end;) {
+        uint32_t chunk = volume.rootBytes - offset;
+        if (chunk > blockSize) chunk = blockSize;
+        if (!volume.fetch(volume.rootOffset + offset, scratch, chunk)) return false;
+        for (uint32_t i = 0; i < chunk; i += 32) {
+            const auto *entry = scratch + i;
+            if (!entry[0]) {
+                end = true;
+                break;
+            }
+            if (!regularEntry(entry) || !matches(entry, "IMAGE      ", 11)) continue;
+            const uint16_t candidate = read16(entry + 26);
+            if (cluster || !(entry[11] & 0x10) || read16(entry + 20) || !volume.valid(candidate)) return false;
+            cluster = candidate;
+        }
+        offset += chunk;
+    }
+    return cluster != 0;
+}
+
+static inline bool readDirectory(const Volume &volume, uint16_t cluster, ThorModemFatMetadata &metadata,
+                                 uint8_t (&scratch)[blockSize], File &mdt)
+{
+    bool end = false;
+    // Continue to FAT end even after the first empty entry. The cap rejects
+    // circular chains even if their directory entries are all empty/deleted.
+    for (uint32_t bytes = 0; bytes < directoryLimit; bytes += volume.clusterBytes) {
+        if (!volume.valid(cluster)) return false;
+        for (uint32_t offset = 0; offset < volume.clusterBytes && !end;) {
+            uint32_t chunk = volume.clusterBytes - offset;
+            if (chunk > blockSize) chunk = blockSize;
+            if (!volume.fetch(volume.clusterOffset(cluster) + offset, scratch, chunk)) return false;
+            for (uint32_t i = 0; i < chunk; i += 32) {
+                const auto *entry = scratch + i;
+                if (!entry[0]) {
+                    end = true;
+                    break;
+                }
+                if (!regularEntry(entry) || !matches(entry, "MODEM   ", 8)) continue;
+                const File file{read16(entry + 26), read32(entry + 28)};
+                const bool isMdt = matches(entry + 8, "MDT", 3);
+                const bool isPiece = entry[8] == 'B' && entry[9] >= '0' && entry[9] <= '9' &&
+                    entry[10] >= '0' && entry[10] <= '9';
+                if (!isMdt && !isPiece) continue;
+                if (entry[11] & 0x10 || read16(entry + 20) || file.size > volume.bytes ||
+                    (file.size ? !volume.valid(file.cluster) : file.cluster != 0)) return false;
+                if (isMdt) {
+                    if (mdt.cluster || file.size != sizeof(metadata.mdt)) return false;
+                    mdt = file;
+                    continue;
+                }
+                const unsigned index = (entry[9] - '0') * 10 + entry[10] - '0';
+                if (index >= 32 || metadata.pieceMask & (uint32_t(1) << index)) return false;
+                metadata.pieceMask |= uint32_t(1) << index;
+                metadata.pieceBytes[index] = file.size;
+            }
+            offset += chunk;
+        }
+        if (!volume.next(cluster, cluster)) return false;
+        if (cluster >= 0xfff8) return mdt.cluster != 0;
+    }
+    return false;
+}
+
+} // namespace ThorModemFat
+
+static inline bool thorModemReadFat(ThorModemFatRead read, void *context, uint64_t imageBytes,
+                                    ThorModemFatMetadata &metadata, uint8_t (&scratch)[4096])
+{
+    metadata.pieceMask = 0;
+    for (auto &size : metadata.pieceBytes) size = 0;
+    ThorModemFat::Volume volume{};
+    volume.read = read;
+    volume.context = context;
+    volume.bytes = imageBytes;
+    uint16_t directory = 0;
+    ThorModemFat::File mdt{};
+    return read && imageBytes == ThorModemFat::imageSize && volume.open(scratch) &&
+        ThorModemFat::imageDirectory(volume, scratch, directory) &&
+        ThorModemFat::readDirectory(volume, directory, metadata, scratch, mdt) &&
+        volume.readFile(mdt, metadata.mdt);
+}

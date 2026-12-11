@@ -1,0 +1,33 @@
+--- a/device/drivers/PongPower/ThorPas4Kernel.inc
++++ b/device/drivers/PongPower/ThorPas4Kernel.inc
+@@ -209,7 +209,7 @@
+         if (pong_smem_lock(mutex)) {
+             uint32_t word = 0;
+             rc = set ? qcom_smem_mss_inbound(&smem,&word) : QcomSmemOk;
+-            if (!rc && set && (word & (QcomMssStopAck | QcomMssFatal))) rc = QcomSmemInvalidSignal;
++            if (!rc && set && (word & (QcomMssStopAck | QcomMssShutdownAck | QcomMssFatal))) rc = QcomSmemInvalidSignal;
+             if (!rc) rc = qcom_smem_mss_owned_stop(&smem,&stopOffset,set ? 1 : 0);
+             if (!rc) {
+                 auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
+@@ -223,7 +223,7 @@
+         return rc == QcomSmemOk;
+     }
+     bool authenticate() { return pasCommand(QCOM_SCM_PAS_AUTH_AND_RESET,ThorPas4::authAndReset(4)); }
+-    void observeReady() { (void)pasWaitReady(); }
++    bool observeReady() { return pasWaitReady(); }
+     bool requestStop() { return changeStop(true); }
+     bool clearStop() { return changeStop(false); }
+     void waitStopAck() {
+--- a/device/drivers/PongPower/ThorPasProbe.h
++++ b/device/drivers/PongPower/ThorPasProbe.h
+@@ -16,8 +16,8 @@
+     // Missing ACK or FATAL cannot invalidate ownership established by a
+     // successful AUTH. Always issue one owned SHUTDOWN on that path.
+     if (!ops.authenticate()) return End::AuthUnknown;
+-    ops.observeReady();
+-    bool stopSent = ops.requestStop();
++    bool ready = ops.observeReady();
++    bool stopSent = ready && ops.requestStop();
+     bool cleared = true;
+     if (stopSent) { ops.waitStopAck(); cleared = ops.clearStop(); }
+     bool shut = ops.shutdown();

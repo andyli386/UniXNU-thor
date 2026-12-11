@@ -1,0 +1,43 @@
+--- a/crates/metal2vulkan-runtime/src/render/shadows.rs
++++ b/crates/metal2vulkan-runtime/src/render/shadows.rs
+@@ -53,6 +53,7 @@
+ use crate::clear_reach::DrawnArea;
+ use crate::encoder::EncoderCore;
+ use crate::error::Error;
++use crate::key_hash::KeyMap;
+ use crate::render_pass::{ColorTarget, PassLayout, Target};
+ use crate::render_target;
+ use crate::render_values::{LoadAction, StoreAction};
+@@ -260,11 +261,28 @@
+     gathered: impl IntoIterator<Item = &'a InstanceShadows>,
+ ) -> Vec<Arc<ShadowCopies>> {
+     let attachments = attachment_shadows(layout, true, None, None);
+-    let used = (attachments.iter()).chain(gathered.into_iter().flat_map(|g| g.shadows.iter()));
++    let mut used = (attachments.iter()).chain(gathered.into_iter().flat_map(|g| g.shadows.iter()));
+     let mut shadows: Vec<Arc<ShadowCopies>> = Vec::new();
+-    for used in used {
+-        if !shadows.iter().any(|had| Arc::ptr_eq(had, &used.copies)) {
+-            shadows.push(Arc::clone(&used.copies));
++    // Common passes need only the ordered result. Index by the same Arc allocation
++    // once the pass grows large; the result keeps each indexed pointer alive.
++    const LINEAR_LIMIT: usize = 64;
++    loop {
++        let Some(entry) = used.next() else {
++            return shadows;
++        };
++        if !shadows.iter().any(|had| Arc::ptr_eq(had, &entry.copies)) {
++            shadows.push(Arc::clone(&entry.copies));
++            if shadows.len() > LINEAR_LIMIT {
++                break;
++            }
++        }
++    }
++    let mut seen: KeyMap<*const ShadowCopies, ()> =
++        KeyMap::with_capacity_and_hasher(2 * LINEAR_LIMIT, Default::default());
++    seen.extend(shadows.iter().map(|copies| (Arc::as_ptr(copies), ())));
++    for entry in used {
++        if seen.insert(Arc::as_ptr(&entry.copies), ()).is_none() {
++            shadows.push(Arc::clone(&entry.copies));
+         }
+     }
+     shadows

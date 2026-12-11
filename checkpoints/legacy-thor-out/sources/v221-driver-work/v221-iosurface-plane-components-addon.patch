@@ -1,0 +1,62 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -647,6 +647,51 @@
+ 	default:
+ 		return false;
+ 	}
++}
++
++/* CoreVideo can describe the channels in each Y/CbCr plane explicitly.
++ * Plain IOSurfaceCreate callers with no component arrays report zero.
++ * Preserve only complete arrays representable in the existing result ABI. */
++static void
++readYCbCrComponents(OSDictionary *props, uint32_t format, minisurf_plane *plane)
++{
++	if (props == NULL) return;
++	switch (format) {
++	case FOURCC('4','2','0','v'): case FOURCC('4','2','0','f'):
++	case FOURCC('x','4','2','0'): case FOURCC('x','f','2','0'):
++		break;
++	default:
++		return;
++	}
++	struct Field { const char *key; uint8_t *values; };
++	const Field fields[] = {
++		{ "IOSurfacePlaneComponentNames", plane->componentName },
++		{ "IOSurfacePlaneComponentTypes", plane->componentType },
++		{ "IOSurfacePlaneComponentRanges", plane->componentRange },
++		{ "IOSurfacePlaneComponentBitDepths", plane->componentBitDepth },
++		{ "IOSurfacePlaneComponentBitOffsets", plane->componentBitOffset },
++	};
++	uint8_t values[5][4] = {};
++	uint32_t count = 0;
++	for (unsigned f = 0; f < sizeof(fields) / sizeof(fields[0]); ++f) {
++		OSObject *property = props->getObject(fields[f].key);
++		if (property == NULL) continue;
++		OSArray *array = OSDynamicCast(OSArray, property);
++		if (!array) return;
++		const unsigned length = array->getCount();
++		if (!length || length > 4 || (count && count != length)) return;
++		count = length;
++		for (unsigned i = 0; i < length; ++i) {
++			OSNumber *value = OSDynamicCast(OSNumber, array->getObject(i));
++			if (!value || value->unsigned64BitValue() > UINT8_MAX) return;
++			values[f][i] = (uint8_t)value->unsigned64BitValue();
++		}
++	}
++	if (!count) return;
++	for (unsigned f = 0; f < sizeof(fields) / sizeof(fields[0]); ++f) {
++		memcpy(fields[f].values, values[f], count);
++	}
++	plane->componentCount = (uint8_t)count;
+ }
+ 
+ static void
+@@ -806,6 +851,7 @@
+ 			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
+ 			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
+ 			p->extendedPixels[3] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
++			readYCbCrComponents(pd, format, p);
+ 			if ((uint64_t) p->offset + p->size > needed) {
+ 				needed = (uint64_t) p->offset + p->size;
+ 			}

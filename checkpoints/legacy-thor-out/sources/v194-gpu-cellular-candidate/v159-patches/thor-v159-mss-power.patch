@@ -1,0 +1,203 @@
+diff --git a/PongPlatformResources.cpp b/PongPlatformResources.cpp
+index de7f9de..ec80e63 100644
+--- a/PongPlatformResources.cpp
++++ b/PongPlatformResources.cpp
+@@ -5,6 +5,7 @@
+ #include <IOKit/IODeviceMemory.h>
+ #include <kern/clock.h>
+ #include "PongPlatformResources.h"
++#include "QcomSmem.h"
+ 
+ namespace {
+ IOLock *powerLock, *smmuLeaseLock, *scmCallLock;
+@@ -82,6 +83,46 @@ bool rawVote(uint32_t addr, uint32_t value) {
+ }
+ }
+ 
++/* Snapshot existing MSS state after IOKit mapping is ready. This does not
++ * negotiate SMP2P, ring an IPCC doorbell, or start the remote processor. */
++extern "C" void pong_thor_mss_probe(void)
++{
++    constexpr uint64_t address = 0x80900000;
++    constexpr uint32_t size = 0x200000;
++    auto memory = IODeviceMemory::withRange(address, size);
++    if (!memory) {
++        IOLog("THOR MODEM V159: observation-only state=descriptor-failed\n");
++        return;
++    }
++    auto map = memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
++    memory->release();
++    if (!map || !map->getVirtualAddress() || map->getLength() != size) {
++        if (map) {
++            map->release();
++        }
++        IOLog("THOR MODEM V159: observation-only state=map-failed\n");
++        return;
++    }
++    QcomSmem smem{reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()), size};
++    uint32_t ready = 0;
++    const int status = qcom_smem_mss_ready(&smem, &ready);
++    map->release();
++    if (status == QcomSmemOk) {
++        IOLog("THOR MODEM V159: observation-only state=bit-observed item=435 ready_bit=%u\n", ready);
++        return;
++    }
++    const char *state = "invalid-layout";
++    switch (status) {
++    case QcomSmemNoTable: state = "no-toc"; break;
++    case QcomSmemNoPartition: state = "no-apps-mss-partition"; break;
++    case QcomSmemMissing: state = "uncached-item-missing"; break;
++    case QcomSmemUnpublished: state = "inbound-not-published"; break;
++    case QcomSmemNoSignal: state = "slave-kernel-missing"; break;
++    case QcomSmemUnstable: state = "unstable-snapshot"; break;
++    }
++    IOLog("THOR MODEM V159: observation-only state=%s item=435 status=%d\n", state, status);
++}
++
+ extern "C" void pong_rpmh_init(void) {
+     initLock(&powerLock); initLock(&smmuLeaseLock);
+ }
+diff --git a/QcomSmem.c b/QcomSmem.c
+index 515c63f..33bc678 100644
+--- a/QcomSmem.c
++++ b/QcomSmem.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ #include "QcomSmem.h"
++#include "QcomSmp2p.h"
+ 
+ #define TOC_MAGIC 0x434f5424u   /* "$TOC" */
+ #define PART_MAGIC 0x54525024u  /* "$PRT" */
+@@ -91,6 +92,107 @@ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t it
+     return QcomSmemMissing;
+ }
+ 
++/* Snapshot the remote-owned allocation bounds and item header exactly once.
++ * The MSS probe intentionally uses the uncached private item layout. */
++static int find_mss_inbound(const QcomSmem *smem, const QcomSmemPartition *part,
++    uint32_t *offset, uint32_t *length)
++{
++    const uint32_t end = rd(smem, part->offset + 12);
++    const uint32_t cached = rd(smem, part->offset + 16);
++    if (end < PART_HEADER || end > cached || cached > part->size) {
++        return QcomSmemCorrupt;
++    }
++    uint32_t at = PART_HEADER;
++    for (unsigned count = 0; at < end; ++count) {
++        if (count >= 4096 || (at & 3) || !fits(at, ENTRY, end)) {
++            return QcomSmemCorrupt;
++        }
++        const uint32_t address = part->offset + at;
++        const uint32_t id = rd(smem, address);
++        const uint32_t bytes = rd(smem, address + 4);
++        const uint32_t pads = rd(smem, address + 8);
++        const uint64_t data = (uint64_t)at + ENTRY + (pads >> 16);
++        const uint32_t padding_data = pads & 0xffff;
++        if ((id & 0xffff) != CANARY || padding_data > bytes ||
++            (data & 3) || !fits(data, bytes, end)) {
++            return QcomSmemCorrupt;
++        }
++        if ((id >> 16) == 435) {
++            *offset = part->offset + (uint32_t)data;
++            *length = bytes - padding_data;
++            return QcomSmemOk;
++        }
++        at = (uint32_t)data + bytes;
++    }
++    return QcomSmemMissing;
++}
++
++static void smem_snapshot_barrier(void)
++{
++#if defined(__aarch64__) && defined(KERNEL)
++    __asm__ volatile("dmb oshld" ::: "memory");
++#endif
++}
++
++int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready)
++{
++    if (!ready) {
++        return QcomSmemInvalidSignal;
++    }
++    *ready = 0;
++    QcomSmemPartition part;
++    int status = qcom_smem_partition(smem, QCOM_SMEM_HOST_APPS, 1, &part);
++    if (status) {
++        return status;
++    }
++    uint32_t data, bytes;
++    status = find_mss_inbound(smem, &part, &data, &bytes);
++    if (status) {
++        return status;
++    }
++
++    const uint32_t header_bytes = 20, entry_bytes = 20;
++    if (bytes < header_bytes) {
++        return QcomSmemInvalidSignal;
++    }
++    const uint32_t magic = rd(smem, data);
++    const uint32_t version = rd(smem, data + 4);
++    if ((!magic && !version) || (magic == QCOM_SMP2P_MAGIC && !(version & 0xff))) {
++        return QcomSmemUnpublished;
++    }
++    smem_snapshot_barrier();
++    const uint32_t pids = rd(smem, data + 8);
++    const uint32_t counts = rd(smem, data + 12);
++    const uint32_t capacity = counts & 0xffff;
++    const uint32_t valid = counts >> 16;
++    if (magic != QCOM_SMP2P_MAGIC || (version & 0xff) != QCOM_SMP2P_VERSION ||
++        pids != 1 || !capacity || capacity > QCOM_SMP2P_MAX_ENTRIES ||
++        valid > capacity || !fits(header_bytes, valid * entry_bytes, bytes)) {
++        return QcomSmemInvalidSignal;
++    }
++
++    uint32_t matches = 0, value = 0;
++    for (uint32_t i = 0; i < valid; ++i) {
++        const uint32_t at = data + header_bytes + i * entry_bytes;
++        /* Match the NUL-terminated name "slave-kernel", including its terminator. */
++        if (rd(smem, at) == 0x76616c73u && rd(smem, at + 4) == 0x656b2d65u &&
++            rd(smem, at + 8) == 0x6c656e72u && !(rd(smem, at + 12) & 0xffu)) {
++            value = rd(smem, at + 16);
++            ++matches;
++        }
++    }
++    smem_snapshot_barrier();
++    if (rd(smem, data) != magic || rd(smem, data + 4) != version ||
++        rd(smem, data + 8) != pids || rd(smem, data + 12) != counts) {
++        return QcomSmemUnstable;
++    }
++    if (matches != 1) {
++        return matches ? QcomSmemInvalidSignal : QcomSmemNoSignal;
++    }
++    *ready = (value >> 1) & 1;
++    return QcomSmemOk;
++}
++
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t size)
+ {
+     uint32_t at;
+diff --git a/QcomSmem.h b/QcomSmem.h
+index facab04..141b8ca 100644
+--- a/QcomSmem.h
++++ b/QcomSmem.h
+@@ -32,6 +32,10 @@ enum {
+     QcomSmemExists = -5,
+     QcomSmemNoSpace = -6,
+     QcomSmemMissing = -7,
++    QcomSmemUnpublished = -8,
++    QcomSmemNoSignal = -9,
++    QcomSmemInvalidSignal = -10,
++    QcomSmemUnstable = -11,
+ };
+ 
+ /* The partition shared by the two hosts (QCOM_SMEM_HOST_GLOBAL twice for the global one). */
+@@ -42,6 +46,9 @@ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t
+  * only need it to exist). Hardware mutex held by the caller. */
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t size);
+ 
++/* Snapshot Thor's private APSS/MSS item 435 and decode slave-kernel bit 1. */
++int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready);
++
+ uint32_t qcom_smem_read32(const QcomSmem *smem, uint32_t offset);
+ void qcom_smem_write32(const QcomSmem *smem, uint32_t offset, uint32_t value);
+ 

@@ -1,0 +1,80 @@
+--- a/drivers/PongPower/ThorActiveTcs.h
++++ b/drivers/PongPower/ThorActiveTcs.h
+@@ -12,6 +12,9 @@
+     uint32_t version = 0, caps = 0, irqMask = 0, pending = 0;
+     unsigned idleMask = 0, enabledMask = 0, armedMask = 0;
+     bool retained = false;
++    // Only a read can leave an entry here. Do not reuse its slot or target
++    // after an ambiguous response. ACTIVE0 stays available to GPU/board votes.
++    uint32_t pendingRead[3]{};
+     int selected = -1;
+ 
+     template<class Io>
+@@ -32,6 +35,8 @@
+         if (major == 0 || major >= 3 || ((caps >> 12) & 63) < 8 || !commands || commands > 16)
+             return "layout-unverified";
+ 
++        if (address && (pendingRead[1] == address || pendingRead[2] == address))
++            return "prior-read-address-quarantined";
+         pending = io.read(irqStatus);
+         irqMask = io.read(irqEnable);
+         idleMask = enabledMask = armedMask = 0;
+@@ -43,12 +48,12 @@
+             if (idle) idleMask |= 1u << id;
+             if (enabled) enabledMask |= 1u << id;
+             if (ctl & ~mode) armedMask |= 1u << id;
+-            if (enabled >> commands || (!idle && !enabled)) return "active-state-unverified";
++            if (enabled >> commands || (!idle && !enabled && !pendingRead[id])) return "active-state-unverified";
+             for (unsigned i = 0; i < commands; ++i) {
+                 if ((enabled & (1u << i)) && io.read(b + 0x34 + 20 * i) == address)
+                     return "active-address-in-use";
+             }
+-            if (selected < 0 && idle && !enabled && !(pending & (1u << id)) && !(ctl & ~mode))
++            if (selected < 0 && !pendingRead[id] && (!response || id != 0) && idle && !enabled && !(pending & (1u << id)) && !(ctl & ~mode))
+                 selected = int(id);
+         }
+         if (selected < 0) return "no-empty-active-slot";
+@@ -58,14 +63,22 @@
+             return "active-slot-changed";
+         const unsigned oldWait = io.read(b + 0x10);
+         const bool irqWasEnabled = (io.read(irqEnable) & bit) != 0;
+-        // After touching a slot, any ambiguous failure quarantines the sender
+-        // for this boot. Never abort, clear, or reissue an uncertain vote.
+-        retained = true;
++        // A failed write can have changed a rail. Preserve the write sender's
++        // original fail-closed policy. A read cannot change the rail: quarantine
++        // only its slot and target. Never abort or reuse an unfinished command.
++        if (response) pendingRead[selected] = address;
++        else retained = true;
++        unsigned readDelays = 0;
++        auto pause = [&]() {
++            if (response && readDelays++ >= 200) return false;
++            io.delay();
++            return true;
++        };
+         auto sync = [&](unsigned reg, unsigned data) {
+             io.write(reg, data);
+             for (unsigned n = 0; n < 1000; ++n) {
+                 if (io.read(reg) == data) return true;
+-                io.delay();
++                if (!pause()) break;
+             }
+             return false;
+         };
+@@ -101,11 +114,13 @@
+                     io.write(irqEnable, io.read(irqEnable) | bit);
+                     if (!(io.read(irqEnable) & bit)) return "irq-restore-unconfirmed";
+                 }
+-                retained = false;
+-                if (response) *response = word;
++                if (response) {
++                    pendingRead[selected] = 0;
++                    *response = word;
++                } else retained = false;
+                 return nullptr;
+             }
+-            io.delay();
++            if (!pause()) break;
+         }
+         return "response-timeout-retained";
+     }

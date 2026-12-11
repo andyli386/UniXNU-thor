@@ -1,0 +1,301 @@
+--- a/scripts/build-pong-power-native.py
++++ b/scripts/build-pong-power-native.py
+@@ -45,17 +45,18 @@
+   print(f'Audio firmware not found at {audio_container}; writing empty profile header')
+   (out/'PongAmpProfiles.h').write_text('#pragma once\n#define PONG_AMP_PROFILE_COUNT 0\n')
+  objects=[]
+- for name in ('QcomSmem.c','PongPlatformResources.cpp'):
++ for name in ('QcomSmem.c','QcomGlink.c','QcomSmp2p.c','ThorBatterySource.cpp','PongPlatformResources.cpp'):
+   source=ROOT/'drivers/PongPower'/name;obj=out/(source.stem+'.o');cpp=source.suffix=='.cpp'
+   cmd=['xcrun','clang++' if cpp else 'clang',*flags,*(['-std=gnu++17','-fno-exceptions','-fno-rtti'] if cpp else []),'-c',str(source),'-o',str(obj)]
+   r=subprocess.run(cmd,env=env,capture_output=True,text=True);(out/(source.stem+'.log')).write_text(r.stdout+r.stderr)
+   if r.returncode:raise SystemExit(r.stderr)
++  if name=='ThorBatterySource.cpp':obj=late_init(obj,name,'ThorBatteryStaticInit')
+   if name=='PongBattery.cpp':obj=late_init(obj,name,'PongBatteryStaticInit')
+   if name=='PongAudioService.cpp':obj=late_init(obj,name,'PongAudioServiceStaticInit')
+   if name=='PongBacklight.cpp':obj=late_init(obj,name,'PongBacklightStaticInit')
+   objects.append(obj)
+  archive=out/'libPongPower.a';archive.unlink(missing_ok=True)
+  subprocess.run(['xcrun','libtool','-static','-o',str(archive),*map(str,objects)],env=env,check=True)
+- (out/'build-report.json').write_text(json.dumps(dict(board='SM8475 Pong',guest='22H374',adsp_pas=1,adsp_carveout=[0x85700000,0x2800000],ipcc=0xed18000,smem=0x80900000,battery='Nothing standard PMIC GLINK, single pack, read only',audio='adsp_apps APM graphs, SID1801, TFA9873 stereo PCM ring; no microphone endpoint',firmware='Local REC image staged to /pong/firmware/adsp.mbn',runtime_observed=False),indent=2)+'\n')
++ (out/'build-report.json').write_text(json.dumps(dict(board='SM8475 Pong',guest='22H374',adsp_pas=1,adsp_carveout=[0x85700000,0x2800000],ipcc=0xed18000,smem=0x80900000,battery='Thor PMIC GLINK, read-only on a ready APSS/ADSP edge',audio='adsp_apps APM graphs, SID1801, TFA9873 stereo PCM ring; no microphone endpoint',firmware='Local REC image staged to /pong/firmware/adsp.mbn',runtime_observed=False),indent=2)+'\n')
+  print(archive)
+ if __name__=='__main__':main()
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -20,6 +20,7 @@
+ #include "ThorModemAossChannel.h"
+ #include "../PongProbe.h"
+ 
++extern "C" void thor_battery_start();
+ extern "C" void pong_thor_pas4_resources_ready(void);
+ 
+ namespace {
+@@ -1143,6 +1144,7 @@
+ }
+ 
+ extern "C" void pong_rpmh_init(void) {
++    thor_battery_start();
+     initLock(&powerLock); initLock(&smmuLeaseLock);
+ }
+ extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value) {
+--- /dev/null
++++ b/drivers/PongPower/ThorBatteryReading.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++#include "ShengBattmgr.h"
++
++namespace ThorGauge {
++enum Field : unsigned { Present, Capacity, Status, UsbOnline, FieldCount };
++struct Property { uint32_t opcode, id; };
++constexpr Property fields[FieldCount] = {
++    {SHENG_BATTMGR_OP_BATTERY_GET, 2}, {SHENG_BATTMGR_OP_BATTERY_GET, 4},
++    {SHENG_BATTMGR_OP_BATTERY_GET, 0}, {SHENG_BATTMGR_OP_USB_GET, 0},
++};
++inline uint32_t read32(const uint8_t *p)
++{
++    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++struct Cycle {
++    unsigned cursor = 0;
++    bool sent = false;
++    uint32_t valid = 0, values[FieldCount] = {};
++    void request(uint32_t (&p)[6]) const {
++        p[0] = SHENG_BATTMGR_OWNER;
++        p[1] = SHENG_BATTMGR_TYPE_REQUEST;
++        p[2] = fields[cursor].opcode;
++        p[3] = 0; // battery 0
++        p[4] = fields[cursor].id;
++        p[5] = 0;
++    }
++    bool answer(const uint8_t *p, unsigned n) {
++        if (!sent || cursor >= FieldCount || n != 24 || read32(p) != SHENG_BATTMGR_OWNER ||
++            read32(p+4) != SHENG_BATTMGR_TYPE_REQUEST || read32(p+8) != fields[cursor].opcode ||
++            read32(p+12) != fields[cursor].id) return false;
++        const uint32_t value = read32(p+16);
++        const uint32_t limit[FieldCount] = {1, 10000, 4, 1};
++        if (!read32(p+20) && value <= limit[cursor]) {
++            values[cursor] = value;
++            valid |= 1u << cursor;
++        }
++        ++cursor;
++        sent = false;
++        return true;
++    }
++    bool has(Field f) const { return (valid & (1u << f)) != 0; }
++    bool measured() const { return has(Present) && values[Present] == 1 && has(Capacity); }
++    unsigned percent() const { return (values[Capacity] + 50) / 100; }
++};
++// Require a new peer VERSION at the start of an otherwise unowned AP transport.
++// Resuming firmware-owned AP FIFO indices would steal another client's channel.
++inline bool initialVersion(const uint32_t (&d)[4], uint32_t txBytes, uint32_t rxBytes, uint32_t header) {
++    return txBytes == 0x4000 && rxBytes == 0x4000 && !d[0] && !d[1] && !d[2] &&
++        d[3] >= 8 && d[3] < rxBytes && !(d[3] & 7) && header == (1u << 16);
++}
++}
+--- /dev/null
++++ b/drivers/PongPower/ThorBatterySource.cpp
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Thor's APSS/ADSP private SMEM edge, as described by cape-adsp-pas in the shipping DT.
++// A bounded, nonblocking boot probe never loads firmware or resets an existing AP edge.
++#include <IOKit/IOLib.h>
++#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <libkern/c++/OSDictionary.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <libkern/OSKextLib.h>
++#include <mach/kmod.h>
++#include <pexpert/pexpert.h>
++#include "QcomGlink.h"
++#include "QcomScm.h"
++#include "QcomSmem.h"
++#include "QcomSmp2p.h"
++#include "ThorBatteryReading.h"
++
++extern kmod_info_t g_kernel_kmod_info;
++extern "C" void ThorBatteryStaticInit();
++using ThorGauge::Cycle;
++
++class ThorBatterySource : public IOPMPowerSource {
++    OSDeclareDefaultStructors(ThorBatterySource)
++    void clearOptional(const OSSymbol *key) {
++        if (!properties->getObject(key)) return;
++        properties->removeObject(key);
++        removeProperty(key);
++        settingsChangedSinceUpdate = true;
++    }
++public:
++    void apply(const Cycle &s) {
++        setBatteryInstalled(true);
++        setMaxCapacity(100);
++        setCurrentCapacity(s.percent());
++        if (s.has(ThorGauge::Status) && s.values[ThorGauge::Status] != 0)
++            setIsCharging(s.values[ThorGauge::Status] == 1);
++        else clearOptional(chargingKey);
++        if (s.has(ThorGauge::UsbOnline)) setExternalConnected(s.values[ThorGauge::UsbOnline] == 1);
++        else clearOptional(externalConnectedKey);
++        updateStatus();
++    }
++};
++OSDefineMetaClassAndStructors(ThorBatterySource, IOPMPowerSource)
++
++namespace {
++constexpr uint32_t smemBytes = 0x200000;
++struct Edge {
++    QcomSmem smem{};
++    QcomGlink link{};
++    QcomGlinkChannel *channel = nullptr;
++    uint8_t intents[4*1024] = {};
++    IOMemoryMap *smemMap = nullptr, *ipccMap = nullptr;
++    ThorBatterySource *battery = nullptr;
++    bool down = false;
++    Cycle cycle{};
++    uint32_t peerBits = 0, found = 0;
++    bool checkedGlink = false;
++} edge;
++
++IOMemoryMap *map(uint64_t pa, uint32_t bytes) {
++    IODeviceMemory *mem = IODeviceMemory::withRange(pa, bytes);
++    if (!mem) return nullptr;
++    auto result = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
++    mem->release();
++    return result;
++}
++bool item(const QcomSmemPartition &p, uint16_t id, uint32_t &offset, uint32_t &bytes) {
++    if (qcom_smem_find(&edge.smem, &p, id, &offset, &bytes)) return false;
++    return !(offset & 3) && offset >= p.offset && offset < smemBytes &&
++        bytes <= smemBytes-offset && offset-p.offset <= p.size && bytes <= p.size-(offset-p.offset);
++}
++bool inbound(const QcomSmemPartition &p) {
++    uint32_t at, bytes;
++    if (!item(p,443,at,bytes) || bytes < 20) return false;
++    QcomSmp2p peer{};
++    peer.in = reinterpret_cast<volatile uint32_t *>(edge.smem.base + at);
++    if (qcom_smp2p_check_in(peer.in,0,2) || (peer.in[3] & 0xffffu) > (bytes-20)/20) return false;
++    const int idx = qcom_smp2p_find_in(&peer,"slave-kernel");
++    if (idx < 0) return false;
++    edge.peerBits = qcom_smp2p_in_value(&peer,idx);
++    return (edge.peerBits & 3) == 2; // ready=1, fatal=0
++}
++void doorbell(void *) {
++    auto regs = reinterpret_cast<volatile uint32_t *>(edge.ipccMap->getVirtualAddress());
++    regs[QCOM_IPCC_SEND/4] = qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS,QCOM_IPCC_SIGNAL_GLINK_QMP);
++    __asm__ volatile("dsb oshst" ::: "memory");
++}
++void state(void *, QcomGlinkChannel *, int up) { if (!up) edge.down = true; }
++void receive(void *, QcomGlinkChannel *, const uint8_t *p, uint32_t bytes) { edge.cycle.answer(p,bytes); }
++
++bool connect(const QcomSmemPartition &p) {
++    uint32_t pos[3] = {}, bytes[3] = {};
++    edge.checkedGlink = true;
++    edge.found = 0;
++    for (unsigned i=0; i<3; ++i)
++        if (item(p,478+i,pos[i],bytes[i])) edge.found |= 1u << i;
++    if (edge.found != 7 || bytes[0] < 16 || bytes[1]!=0x4000 || bytes[2]!=0x4000) return false;
++    auto desc = reinterpret_cast<volatile uint32_t *>(edge.smem.base + pos[0]);
++    uint32_t d[4] = {desc[0],desc[1],desc[2],desc[3]};
++    __asm__ volatile("dmb oshld" ::: "memory");
++    if (!ThorGauge::initialVersion(d,bytes[1],bytes[2],qcom_smem_read32(&edge.smem,pos[2]))) return false;
++    edge.ipccMap = map(0xed18000,0x1000);
++    if (!edge.ipccMap) return false;
++    QcomGlinkFifo tx{desc+1,desc,edge.smem.base+pos[1],bytes[1]};
++    QcomGlinkFifo rx{desc+3,desc+2,edge.smem.base+pos[2],bytes[2]};
++    qcom_glink_init(&edge.link,tx,rx,doorbell,nullptr);
++    const QcomGlinkClient client{state,receive};
++    edge.channel = qcom_glink_channel(&edge.link,"PMIC_RTR_ADSP_APPS",1024,4,edge.intents,&client,nullptr,0);
++    return edge.channel != nullptr;
++}
++bool startClass() {
++    void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
++    if (!module) return false;
++    ThorBatteryStaticInit();
++    return OSMetaClass::postModLoad(module) == 0;
++}
++void withdraw() {
++    if (!edge.battery) return;
++    edge.battery->terminate();
++    edge.battery->release();
++    edge.battery = nullptr;
++}
++bool publish() {
++    if (!edge.cycle.measured()) { withdraw(); return false; }
++    const bool first = !edge.battery;
++    if (first) {
++        static bool initialized, ready;
++        if (!initialized) { ready = startClass(); initialized = true; }
++        if (!ready) return false;
++        auto *b = OSTypeAlloc(ThorBatterySource);
++        auto *provider = IOService::getPlatform();
++        if (!b || !provider || !b->init() || !b->attach(provider)) {
++            if (b) b->release();
++            return false;
++        }
++        edge.battery = b;
++        b->setName("ThorBattery");
++    }
++    edge.battery->apply(edge.cycle);
++    if (first) {
++        edge.battery->registerService();
++        IOLog("THOR BATTERY V226: published source=pmic-glink percent=%u\n",edge.cycle.percent());
++    }
++    return true;
++}
++void worker(void *, wait_result_t) {
++    edge.smemMap = map(0x80900000,smemBytes);
++    if (!edge.smemMap) { IOLog("THOR BATTERY V226: no SMEM mapping\n"); return; }
++    edge.smem = {reinterpret_cast<volatile uint8_t *>(edge.smemMap->getVirtualAddress()),smemBytes};
++    QcomSmemPartition p{};
++    bool connected = false;
++    int partition = 0;
++    for (unsigned i=0; i<31 && !connected; ++i) {
++        partition = qcom_smem_partition(&edge.smem,0,2,&p);
++        if (!partition && inbound(p)) connected = connect(p);
++        if (!connected && i!=30) IOSleep(1000);
++    }
++    IOLog("THOR BATTERY V226: edge=%u partition=%d slave=%#x glink_checked=%u glink_items=%#x\n",
++          unsigned(connected),partition,edge.peerBits,unsigned(edge.checkedGlink),edge.found);
++    const char *reason = "no-adsp-edge";
++    unsigned idle = 0;
++    // No transaction ID in this PMIC protocol. After a timeout, close the
++    // session rather than allowing a late response to match a later request.
++    while (connected && !edge.down && inbound(p)) {
++        if (qcom_glink_poll(&edge.link)<0) { reason="invalid-frame"; break; }
++        if (edge.down) { reason="channel-closed"; break; }
++        if (edge.channel->up && edge.cycle.cursor == ThorGauge::FieldCount) {
++            publish();
++            edge.cycle = {};
++            idle = 0;
++            IOSleep(10000);
++            continue;
++        }
++        if (edge.channel->up && !edge.cycle.sent) {
++            uint32_t request[6];
++            edge.cycle.request(request);
++            if (qcom_glink_send(&edge.link,edge.channel,request,sizeof(request)) == QcomGlinkOk) {
++                edge.cycle.sent = true;
++                idle = 0;
++            }
++        }
++        if (++idle >= 150) { reason="peer-timeout"; break; }
++        IOSleep(20);
++    }
++    withdraw();
++    IOLog("THOR BATTERY V226: stop=%s peer=%#x published=0\n",reason,edge.peerBits);
++    OSSafeReleaseNULL(edge.ipccMap);
++    OSSafeReleaseNULL(edge.smemMap);
++}
++}
++extern "C" void thor_battery_start() {
++    static uint32_t once;
++    if (__atomic_exchange_n(&once,1,__ATOMIC_ACQ_REL)) return;
++    char board[16] = {};
++    if (!PE_parse_boot_argn("arp0",board,sizeof(board)) || strcmp(board,"thor")) return;
++    thread_t thread = nullptr;
++    if (kernel_thread_start(worker,nullptr,&thread) == KERN_SUCCESS) thread_deallocate(thread);
++    else IOLog("THOR BATTERY V226: worker unavailable\n");
++}

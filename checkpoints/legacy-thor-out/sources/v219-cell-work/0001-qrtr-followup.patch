@@ -1,0 +1,194 @@
+--- a/device/drivers/PongPower/ThorMssChannel.h
++++ b/device/drivers/PongPower/ThorMssChannel.h
+@@ -8,7 +8,7 @@
+ enum class Result { Waiting, Closed, EarlyClose, Blocked, Invalid, Epoch, NoVersion, Timeout };
+ constexpr uint16_t LocalId=1; // First and only channel on this cold, exclusively owned edge.
+ constexpr unsigned MaxDeferred=4, MaxName=64, MaxIntents=64, MaxIntentRuns=8, MaxRefusals=4;
+-constexpr unsigned MaxRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+6+ThorQrtrProbe::MaxFragments;
++constexpr unsigned MaxRecords=8+MaxDeferred+MaxIntentRuns+2*MaxRefusals+10+2*ThorQrtrProbe::MaxFragments;
+ struct DeferredOpen {
+     uint16_t cid{}, priority{};
+     unsigned length{};
+@@ -20,9 +20,10 @@
+     uint32_t txHead, rxTail;
+     unsigned held{}, intentPackets{}, intentCount{};
+     uint32_t value{};
++    bool followup{};
+ };
+ struct Session {
+-    ThorQrtrProbe::Receiver one{};
++    ThorQrtrProbe::Receiver one{}, followup{};
+     uint32_t localNode{ThorQrtrProbe::Broadcast};
+     uint32_t peerIntent{}, peerCapacity{}, creditFrame{}, replyEnd{};
+     unsigned replyDone{};
+@@ -148,9 +149,14 @@
+     // Revoke promptly even if unrelated messages have arrived since the ACK.
+     auto &one=s.one;
+     const bool replyWindow=one.completed && one.addressedHello(s.localNode) && s.peerCapacity && !s.replyDone;
+-    const bool listen=one.selected && !one.stop && (!one.completed || replyWindow) &&
++    // A second, distinct nonreusable local buffer is available only after
++    // the peer has confirmed consumption of our HELLO using its own intent.
++    const bool next=s.followup.selected && s.replyDone;
++    auto &receiver=next ? s.followup : one;
++    const auto localIntent=next ? ThorQrtrProbe::FollowupIntent : ThorQrtrProbe::LocalIntent;
++    const bool listen=one.selected && !one.stop && (!receiver.completed || replyWindow) &&
+                       !s.closeEnd && !s.remoteClose;
+-    if (one.grantPending) {
++    if (receiver.grantPending) {
+         tx=IntentReqAck; cid=LocalId;
+     } else if (!s.closeEnd && s.openEnd && ((s.established && !listen) || s.remoteClose)) {
+         tx=Close; cid=LocalId;
+@@ -193,20 +199,20 @@
+             if (tail<s.replyEnd) return Result::Waiting;
+             break;
+         case Data: case DataCont:
+-            if (!one.selected || !one.grantEnd || one.completed || s.remoteClose || id!=s.remoteId ||
+-                packet.param!=ThorQrtrProbe::LocalIntent || !one.fits(packet.cmd(),packet.body[0],packet.body[1])) {
++            if (!one.selected || !receiver.grantEnd || receiver.completed || s.remoteClose || id!=s.remoteId ||
++                packet.param!=localIntent || !receiver.fits(packet.cmd(),packet.body[0],packet.body[1])) {
+                 s.blockedCmd=uint16_t(packet.cmd()); return Result::Blocked;
+             }
+-            if (tail<one.grantEnd) return Result::Waiting;
++            if (tail<receiver.grantEnd) return Result::Waiting;
+             if (!packet.body[1]) { tx=Done; cid=LocalId; }
+             break;
+         case IntentReq:
+-            if (listen && s.established && id==s.remoteId && packet.param && !one.size &&
++            if (listen && s.established && id==s.remoteId && packet.param && !receiver.size &&
+                 packet.param<=ThorQrtrProbe::Capacity) {
+                 tx=Intent; cid=LocalId; break;
+             }
+             if (listen && s.established && id==s.remoteId && packet.param) {
+-                // Re-enter the known close path. No grant for an oversized or second request.
++                // Re-enter the close path for an oversized or additional request.
+                 one.stop=true;
+                 return Result::Waiting;
+             }
+@@ -308,15 +314,17 @@
+             s.log[s.count++]={false,uint16_t(packet.cmd()),packet.cid(),s.txHead,s.rxTail,defer?s.heldCount:0};
+             auto &event=s.log[s.count-1];
+             if (packet.cmd()==IntentReq || packet.cmd()==Done || packet.cmd()==DoneReuse) event.value=packet.param;
++            event.followup=next && ((packet.cmd()==IntentReq && tx==Intent) ||
++                                    packet.cmd()==Data || packet.cmd()==DataCont);
+             if (packet.cmd()==Data || packet.cmd()==DataCont) {
+                 event.value=packet.param;
+                 event.intentCount=packet.body[0];
+                 event.intentPackets=packet.body[1];
+-                for (unsigned i=0;i<event.intentCount;i++) one.bytes[one.used+i]=packet.octet(8+i);
+-                one.used+=event.intentCount;
+-                one.remaining=event.intentPackets;
+-                ++one.fragments;
+-                one.completed=!one.remaining;
++                for (unsigned i=0;i<event.intentCount;i++) receiver.bytes[receiver.used+i]=packet.octet(8+i);
++                receiver.used+=event.intentCount;
++                receiver.remaining=event.intentPackets;
++                ++receiver.fragments;
++                receiver.completed=!receiver.remaining;
+             }
+         }
+         if (!defer) switch (packet.cmd()) {
+@@ -332,13 +340,13 @@
+         p.write(at,(uint32_t(cid)<<16)|tx);
+         uint32_t param=0;
+         if (tx==Open) param=7;
+-        if (tx==Intent || (tx==IntentReqAck && one.grantPending)) param=1;
+-        if (tx==Done) param=ThorQrtrProbe::LocalIntent;
++        if (tx==Intent || (tx==IntentReqAck && receiver.grantPending)) param=1;
++        if (tx==Done) param=localIntent;
+         if (tx==Data) param=s.peerIntent;
+         p.write(at+4,param);
+         if (tx==Intent) {
+             p.write(at+8,packet.param);
+-            p.write(at+12,ThorQrtrProbe::LocalIntent);
++            p.write(at+12,localIntent);
+         }
+         if (tx==Data) {
+             // GLINK chunk/remaining, QRTR v1 header, HELLO command, zeroed union and alignment.
+@@ -356,9 +364,10 @@
+         p.write(r.desc_offset+4,s.txHead);
+         s.log[s.count++]={true,tx,cid,s.txHead,s.rxTail};
+         auto &event=s.log[s.count-1];
++        event.followup=next && (tx==Done || tx==Intent || (tx==IntentReqAck && receiver.grantPending));
+         if (tx==Intent) {
+-            one.size=packet.param;
+-            one.grantPending=true;
++            receiver.size=packet.param;
++            receiver.grantPending=true;
+             event.value=packet.param;
+         }
+         if (tx==Done) event.value=param;
+@@ -372,7 +381,7 @@
+         case Close:s.closeEnd=s.txHead;break;
+         case IntentReqAck:
+             event.value=param;
+-            if (one.grantPending) { one.grantPending=false; one.grantEnd=s.txHead; }
++            if (receiver.grantPending) { receiver.grantPending=false; receiver.grantEnd=s.txHead; }
+             else ++s.refusals;
+             break;
+         }
+--- a/device/drivers/PongPower/ThorMssVersionKernel.inc
++++ b/device/drivers/PongPower/ThorMssVersionKernel.inc
+@@ -46,6 +46,8 @@
+         clock_interval_to_deadline(250,NSEC_PER_MSEC,&port.deadline);
+         channel.one.selected=pasGlinkFlag("thor-qrtr-rx-one");
+         channel.localNode=pasGlinkValue("thor-qrtr-ap-node",ThorQrtrProbe::Broadcast);
++        channel.followup.selected=channel.one.selected && channel.localNode!=ThorQrtrProbe::Broadcast &&
++                                  pasGlinkFlag("thor-qrtr-rx-followup");
+         uint64_t receiveDeadline=0;
+         clock_interval_to_deadline(150,NSEC_PER_MSEC,&receiveDeadline);
+         channelResult=Result::Timeout;
+@@ -71,6 +73,11 @@
+         }
+         for(unsigned i=0;i<channel.count;i++) {
+             const auto &event=channel.log[i];
++            if (event.followup) {
++                IOLog("THOR IPCRTR V219: frame=%u op=%s cmd=%u cid=%u value=%u chunk=%u left=%u tx_head=%u rx_tail=%u\n",
++                      i+1,event.tx?"tx":"rx",event.cmd,event.cid,event.value,event.intentCount,event.intentPackets,event.txHead,event.rxTail);
++                continue;
++            }
+             if ((event.tx && event.cmd==ThorMssChannel::Data) ||
+                 (!event.tx && (event.cmd==ThorMssChannel::Done || event.cmd==ThorMssChannel::DoneReuse))) {
+                 IOLog("THOR IPCRTR V218: frame=%u op=%s cmd=%u cid=%u value=%u chunk=%u left=%u tx_head=%u rx_tail=%u\n",
+@@ -120,6 +127,17 @@
+         if (channel.one.selected && channel.localNode!=ThorQrtrProbe::Broadcast)
+             IOLog("THOR QRTR V218: local=%u credit_frame=%u credit_id=%u credit_size=%u tx_end=%u done=%u\n",
+                   channel.localNode,channel.creditFrame,channel.peerIntent,channel.peerCapacity,channel.replyEnd,channel.replyDone);
++        if (channel.followup.selected) {
++            const auto &q=channel.followup;
++            const bool hdr=q.used>=32;
++            const auto control=q.control();
++            const bool server=control==4;
++            IOLog("THOR QRTR V219: credit=%u grant_end=%u fragments=%u bytes=%u complete=%u version=%u type=%u length=%u src_node=%u src_port=%u dst_node=%u dst_port=%u confirm=%u command=%u control=%u service=%u instance=%u node=%u port=%u valid_server=%u\n",
++                  q.size,q.grantEnd,q.fragments,q.used,unsigned(q.completed),hdr?q.word(0):0,hdr?q.word(4):0,hdr?q.word(20):0,
++                  hdr?q.word(8):0,hdr?q.word(12):0,hdr?q.word(24):0,hdr?q.word(28):0,hdr?q.word(16):0,
++                  q.used>=36?q.word(32):0,control,server?q.word(36):0,server?q.word(40):0,
++                  server?q.word(44):0,server?q.word(48):0,unsigned(channel.replyDone && q.peerServer(channel.localNode,channel.one.word(8))));
++        }
+         if (channel.sawBlockedRequest)
+             IOLog("THOR IPCRTR V215: request_head cid=%u size=%u available=%u\n",
+                   channel.blockedRequestCid,channel.blockedRequestSize,channel.blockedRequestAvail);
+--- a/device/drivers/PongPower/ThorQrtrProbe.h
++++ b/device/drivers/PongPower/ThorQrtrProbe.h
+@@ -4,7 +4,7 @@
+ constexpr uint32_t Broadcast=0xffffffffu, ControlPort=0xfffffffeu;
+ constexpr unsigned HelloBytes=52;
+ // Socket address is configured from Thor's stock AF_QIPCRTR getsockname result.
+-constexpr unsigned Capacity=64, MaxFragments=4, LocalIntent=1;
++constexpr unsigned Capacity=64, MaxFragments=4, LocalIntent=1, FollowupIntent=2;
+ struct Receiver {
+     bool selected{}, stop{}, grantPending{}, completed{};
+     unsigned size{}, grantEnd{}, used{}, remaining{}, fragments{};
+@@ -26,6 +26,13 @@
+                word(8)!=local && word(8)!=ControlPort && word(12)==ControlPort && word(28)==ControlPort &&
+                (word(24)==local || word(24)==Broadcast) && word(16)==0;
+     }
++    // Accept only an announcement for an endpoint on the directly identified peer.
++    bool peerServer(uint32_t local,uint32_t peer) const {
++        return control()==4 && local!=Broadcast && local!=ControlPort && peer!=local &&
++               peer!=Broadcast && peer!=ControlPort && word(8)==peer && word(12)==ControlPort &&
++               (word(24)==local || word(24)==Broadcast) && word(28)==ControlPort &&
++               word(16)==0 && word(36)!=0 && word(44)==peer && word(48)!=0 && word(48)<ControlPort;
++    }
+     bool fits(unsigned cmd,unsigned n,unsigned left) const {
+         if (!n || n>size-used || left>size-used-n || fragments>=MaxFragments ||
+             (left && fragments+1==MaxFragments)) return false;

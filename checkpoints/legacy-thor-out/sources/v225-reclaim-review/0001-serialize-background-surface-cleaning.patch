@@ -1,0 +1,14 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -1267,7 +1267,10 @@
+ 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
+ 		gSurfaceTraceOf[0] = 0;
+ 	}
+-	gSurfaceClearing = thread_call_allocate(surfaceMemoryClear, NULL);
++	/* Pool zeroing has its own synchronous fallback on demand. Keep this
++	 * background call preemptible and serialize rearming during a pass. */
++	gSurfaceClearing = thread_call_allocate_with_options(surfaceMemoryClear, NULL,
++	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+ 	if (gSurfaceClearing == NULL) {
+ 		IOLog("MiniIOSurface: cannot allocate the surface cleanup call\n");
+ 		goto failed;

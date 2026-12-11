@@ -1,0 +1,16 @@
+--- v240-unified/build-tree/.cache/xnu-work/bsd/kern/kern_exit.c	2026-11-27 00:11:30
++++ v241-unified/build-tree/.cache/xnu-work/bsd/kern/kern_exit.c	2026-11-27 01:36:14
+@@ -183,7 +183,12 @@
+ 	/* v238: the passive probe injected into PosterBoard, wifid and airportd. */
+ 	bool probe = strcmp(process->p_comm, "PosterBoard") == 0 ||
+ 	    strcmp(process->p_comm, "wifid") == 0 || strcmp(process->p_comm, "airportd") == 0 ||
+-	    strcmp(process->p_comm, "configd") == 0;
++	    strcmp(process->p_comm, "configd") == 0 ||
++	    /* v241: the wallpaper catalog library reports through the same lines from the processes that
++	     * link WallpaperKit.  A process name is cut to 16 characters: CollectionsPoster appears shortened. */
++	    strcmp(process->p_comm, "chronod") == 0 ||
++	    strcmp(process->p_comm, "CollectionsPoste") == 0 ||
++	    strcmp(process->p_comm, "SpringBoard") == 0;
+ 	if (!settings && !renderer && !probe) return EPERM;
+ 	if (!req->newptr || !req->newlen || req->newlen >= sizeof(text)) return EINVAL;
+ 	int error = SYSCTL_IN(req, text, req->newlen);

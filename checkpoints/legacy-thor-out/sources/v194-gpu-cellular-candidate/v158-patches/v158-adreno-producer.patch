@@ -1,0 +1,31 @@
+diff --git a/submit/NativeAdrenoPublish.cpp b/submit/NativeAdrenoPublish.cpp
+--- a/submit/NativeAdrenoPublish.cpp
++++ b/submit/NativeAdrenoPublish.cpp
+@@ -42,6 +42,9 @@ extern "C" const NativeAdrenoStatus *pong_adreno_native_status(void);
+ extern "C" bool pong_adreno_native_healthy(void);
+ 
+ extern "C" void proc_selfname(char *, int);
++#if PONG_GUEST_22H374
++extern "C" void thor_switcher_producer_record(const uint64_t *) __attribute__((weak_import));
++#endif
+ /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
+ extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}
+ 
+@@ -1018,6 +1021,17 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_s
+     if(method==NativeGpuTraceMethod) {
+         if(!input || input_size!=sizeof(NativeGpuTraceRecord) || output_size)return kIOReturnBadArgument;
+         const auto *record=static_cast<const NativeGpuTraceRecord *>(input);
++#if PONG_GUEST_22H374
++        if (record->event == 64) {
++            if (!&thor_switcher_producer_record) return kIOReturnUnsupported;
++            char caller[20] = {};
++            proc_selfname(caller, sizeof(caller));
++            if (strcmp(caller, "backboardd")) return kIOReturnNotPermitted;
++            /* This bounded switcher receipt is independent of full GPU trace. */
++            thor_switcher_producer_record(record->value);
++            return kIOReturnSuccess;
++        }
++#endif
+         if(record->event<30 || record->event>63)return kIOReturnBadArgument;
+         native_gpu_trace_record(record->event,proc_selfpid(),record->value,12);return kIOReturnSuccess;
+     }

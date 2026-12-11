@@ -1,0 +1,77 @@
+--- a/verify-channel-receipt.py
++++ b/verify-channel-receipt.py
+@@ -105,7 +105,18 @@
+ def check_qmi(row, sent, completed, followups, tail):
+     def reject(message):
+         raise ValueError("SSCTL query: "+message)
+-    if [row[k] for k in ('selected','local_port','txn','msg','queried')]!=[1,16384,1,31,34]:
++    pd='state_valid' in row
++    if pd:
++        if (row['local_port'],row['txn'],row['msg'])!=(16384,2,33):
++            reject("unrecognized SERVREG request")
++        valid=row['state_valid']
++        if valid not in (0,1) or valid!=int(row['state'] in (0x0fffffff,0x1fffffff,0x2fffffff,0x7fffffff)):
++            reject("invalid process domain state")
++        if not valid and row['state']:
++            reject("unexpected process domain state without validity")
++        if valid and (not row['response_intent'] or row['result'] or row['body']<21 or row['tlvs']<2):
++            reject("domain state without a successful response")
++    elif [row[k] for k in ('selected','local_port','txn','msg','queried')]!=[1,16384,1,31,34]:
+         reject("unrecognized service request")
+     if row['tx_end']!=sent or row['done']!=completed:
+         reject("summary contradicts transmit events")
+@@ -128,7 +139,7 @@
+     if not (14<=length<=128 and rx['complete'] and tail>=sent and rx['bytes']==32+((length+3)//4)*4 and
+             rx['type']==1 and rx['version']==1 and rx['length']==length and not rx['confirm'] and
+             (rx['src_node'],rx['src_port'])==(row['peer_node'],row['peer_port']) and
+-            (rx['dst_node'],rx['dst_port'])==(1,16384) and rx['command']==0x1f000102 and not rx['control']):
++            (rx['dst_node'],rx['dst_port'])==(1,16384) and rx['command']==(0x21000202 if pd else 0x1f000102) and not rx['control']):
+         reject("invalid response endpoint, header, or extent")
+     if (row['tlvs']==1 and length!=14) or not 1<=row['tlvs']<=1+(length-14)//3 or not (
+         (row['result']==0 and row['error']==0) or (row['result']==1 and 0<row['error']<=65535)):
+@@ -166,6 +177,13 @@
+             directory=parse(line.removeprefix('THOR QRTR V223: '),'response grants announcements'.split())
+             directory_at=at
+             continue
++        if line.startswith('THOR QMI V224: '):
++            if query is not None or probe is None or reply is None or followup is None or end:
++                raise ValueError("out-of-order SERVREG QMI summary")
++            query=parse(line.removeprefix('THOR QMI V224: '),
++                        'source_intent peer_node peer_port local_port txn msg tx_end send_tail done response_intent body tlvs result error state_valid state'.split())
++            query_at=at
++            continue
+         if line.startswith('THOR QMI V222: '):
+             if query is not None or probe is None or reply is None or followup is None or end:
+                 raise ValueError("out-of-order SSCTL QMI summary")
+@@ -303,6 +321,10 @@
+             detail['one_rx']=probe
+             if query is not None:
+                 detail['qmi']=dict(query,status=query_status)
++                if 'state_valid' in query:
++                    detail['qmi']['service']='servreg-query-state'
++                    detail['qmi']['domain']='msm/modem/root_pd'
++                    detail['qmi']['domain_state']={0x0fffffff:'down',0x1fffffff:'up',0x2fffffff:'early-down',0x7fffffff:'uninitialized'}.get(query['state'])
+                 if directory is not None:
+                     detail['post_qmi_directory']=directory
+             if reply is not None:
+@@ -363,13 +385,17 @@
+                 raise ValueError("QMI used an unproven peer intent")
+             if (f['op'],cmd)==('tx',9):
+                 src=followup if active_intent==2 else extra.get(active_intent)
+-                if (sent or closeend or id!=1 or f['chunk']!=44 or reply['credit_size']<44 or
+-                    not src or not src['valid_server'] or src['service']!=43 or src['instance']&255!=2 or
++                pd='state_valid' in query
++                size=60 if pd else 44
++                if (sent or closeend or id!=1 or f['chunk']!=size or reply['credit_size']<size or
++                    not src or not src['valid_server'] or
++                    (pd and (src['service'],src['instance'])!=(66,0xb401)) or
++                    (not pd and (src['service']!=43 or src['instance']&255!=2)) or
+                     (src['node'],src['port'])!=(query['peer_node'],query['peer_port']) or
+                     not transfers[active_intent].done or query['source_intent']!=active_intent or active_intent>4 or
+                     query['send_tail']!=tx or query['send_tail']<transfers[active_intent].done_end):
+                     raise ValueError("QMI route, previous RX_DONE or request credit not proven")
+-                tx+=64
++                tx+=16+((size+7)&~7)
+                 sent=tx
+             elif f['op']=='rx' and cmd in (6,14):
+                 if not sent or completed or id!=remote or f['chunk']:

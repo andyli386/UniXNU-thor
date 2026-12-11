@@ -1,0 +1,212 @@
+diff --git a/drivers/PongPower/PongPlatformResources.cpp b/drivers/PongPower/PongPlatformResources.cpp
+index 74ef8ab..bd655d6 100644
+--- a/drivers/PongPower/PongPlatformResources.cpp
++++ b/drivers/PongPower/PongPlatformResources.cpp
+@@ -10,6 +10,7 @@
+ #include "QcomSmem.h"
+ #include "ThorModemCmdDb.h"
+ #include "ThorModemAoss.h"
++#include "ThorModemAossChannel.h"
+ 
+ namespace {
+ IOLock *powerLock, *smmuLeaseLock, *scmCallLock;
+@@ -276,6 +277,79 @@ void thorModemAossPreflight()
+         status.state, status.version, status.box, status.boxBytes, status.aopUp, status.appsUp);
+ }
+ 
++/* Thor's stock FDT routes AOSS messages to IPCC (0,0). Poll the shared
++ * descriptor for ACKs, so this owner does not mask or clear receiver IRQs. */
++void thorModemAossOpenChannel()
++{
++    static unsigned attempted;
++    unsigned idle = 0;
++    if (!__atomic_compare_exchange_n(&attempted, &idle, 1u, false,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        return;
++    }
++    constexpr uint64_t aossAddress = 0x0c300000;
++    constexpr uint64_t ipccAddress = 0x0ed18000;
++    constexpr uint32_t ipccBytes = 0x1000;
++    const auto map = [](uint64_t address, uint32_t bytes) -> IOMemoryMap * {
++        auto memory = IODeviceMemory::withRange(address, bytes);
++        if (!memory) {
++            return nullptr;
++        }
++        auto mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
++        memory->release();
++        if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() != bytes)) {
++            mapping->release();
++            return nullptr;
++        }
++        return mapping;
++    };
++    auto aossMap = map(aossAddress, kThorAossRamBytes);
++    auto ipccMap = aossMap ? map(ipccAddress, ipccBytes) : nullptr;
++    ThorAossChannelResult result{"map-failed", 0, 0};
++    if (aossMap && ipccMap) {
++        auto *regs = reinterpret_cast<volatile uint32_t *>(aossMap->getVirtualAddress());
++        auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
++        const auto read = [regs](ThorAossSnapshot &out) {
++            ThorAossSnapshot samples[2]{};
++            for (auto &sample : samples) {
++                for (unsigned i = 0; i < sizeof(sample.words) / sizeof(sample.words[0]); ++i) {
++                    sample.words[i] = regs[i];
++                }
++                __asm__ volatile("dmb oshld" ::: "memory");
++            }
++            out = samples[1];
++            for (unsigned i = 0; i < sizeof(out.words) / sizeof(out.words[0]); ++i) {
++                if (samples[0].words[i] != out.words[i]) {
++                    return false;
++                }
++            }
++            return true;
++        };
++        const auto write = [regs](unsigned word, uint32_t value) {regs[word] = value;};
++        const auto kick = [send]() {
++            __asm__ volatile("dsb sy" ::: "memory");
++            *send = qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);
++            __asm__ volatile("dsb oshst" ::: "memory");
++        };
++        uint64_t deadline = 0;
++        clock_interval_to_deadline(250, kMillisecondScale, &deadline);
++        const auto wait = [deadline]() {
++            if (mach_absolute_time() >= deadline) {
++                return false;
++            }
++            IOSleep(1);
++            return mach_absolute_time() < deadline;
++        };
++        result = thorAossOpenChannel(read, write, kick, wait);
++        ipccMap->release();
++    }
++    if (aossMap) {
++        aossMap->release();
++    }
++    IOLog("THOR MODEM AOSS V177: state=%s ap-channel=0x%x ap-ack=0x%x mode=handshake-only\n",
++          result.state, result.apChannel, result.apAck);
++}
++
+ void thorPas4Probe()
+ {
+     if (!pong_scm_call_lock()) {
+@@ -426,6 +500,7 @@ extern "C" void pong_thor_rmtfs_preflight(void)
+         thorPas4Probe();
+         thorModemPowerPreflight();
+         thorModemAossPreflight();
++        thorModemAossOpenChannel();
+     }
+ }
+ 
+diff --git a/drivers/PongPower/ThorModemAossChannel.h b/drivers/PongPower/ThorModemAossChannel.h
+new file mode 100644
+index 0000000..06607b9
+--- /dev/null
++++ b/drivers/PongPower/ThorModemAossChannel.h
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "ThorModemAoss.h"
++
++constexpr unsigned kThorAossAopChannelAck = 6;
++constexpr unsigned kThorAossApChannel = 11;
++constexpr unsigned kThorAossApChannelAck = 12;
++
++struct ThorAossChannelResult {
++    const char *state;
++    uint32_t apChannel;
++    uint32_t apAck;
++};
++
++static bool thorAossClosed(uint32_t state)
++{
++    return state == 0 || state == 0xffff0000;
++}
++
++// AP channel and peer acknowledgement are the only fields that may change.
++static bool thorAossSameChannel(const ThorAossSnapshot &initial, const ThorAossSnapshot &next)
++{
++    for (unsigned i = 0; i < sizeof(initial.words) / sizeof(initial.words[0]); ++i) {
++        if (i != kThorAossApChannel && i != kThorAossApChannelAck &&
++            next.words[i] != initial.words[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++template <typename Read, typename Write, typename Kick, typename Wait>
++static ThorAossChannelResult thorAossOpenChannel(Read read, Write write, Kick kick, Wait wait)
++{
++    ThorAossSnapshot initial{};
++    if (!read(initial)) {
++        return {"unstable", 0, 0};
++    }
++    const auto status = thorAossStatus(initial, initial);
++    const uint32_t originalChannel = initial.words[kThorAossApChannel];
++    const uint32_t originalAck = initial.words[kThorAossApChannelAck];
++    if (status.version != 1 || status.box != 0x128 || status.boxBytes != 0x2d8 ||
++        status.aopUp != 0xf) {
++        return {"descriptor-not-admitted", originalChannel, originalAck};
++    }
++    if (status.appsUp == 0xf) {
++        return {"existing-open", originalChannel, originalAck};
++    }
++    if (status.appsUp != 0x3 || !thorAossClosed(originalChannel) ||
++        !thorAossClosed(originalAck)) {
++        return {"state-not-admitted", originalChannel, originalAck};
++    }
++
++    // Complete the already-acknowledged link using the vendor channel order.
++    // The AP owns D_MCORE_CH and D_UCORE_CH_ACK. The AOP owns D_MCORE_CH_ACK.
++    write(kThorAossApChannel, kThorAossUp);
++    kick();
++    ThorAossSnapshot current{};
++    bool acknowledgedAop = false;
++    do {
++        if (!read(current)) {
++            continue;
++        }
++        const uint32_t channel = current.words[kThorAossApChannel];
++        const uint32_t ack = current.words[kThorAossApChannelAck];
++        if (!thorAossSameChannel(initial, current) || channel != kThorAossUp ||
++            (ack != kThorAossUp && !thorAossClosed(ack))) {
++            return {"peer-state-changed", channel, ack};
++        }
++        if (!acknowledgedAop) {
++            write(kThorAossAopChannelAck, kThorAossUp);
++            kick();
++            acknowledgedAop = true;
++        }
++        if (ack == kThorAossUp) {
++            return {"open-acked", channel, ack};
++        }
++    } while (wait());
++
++    // Verify ownership and identity again before undoing our sole changed
++    // word. Never reset the inherited AP link or write the AOP's ACK.
++    if (!read(current) || !thorAossSameChannel(initial, current) ||
++        current.words[kThorAossApChannel] != kThorAossUp) {
++        return {"rollback-not-admitted", current.words[kThorAossApChannel],
++            current.words[kThorAossApChannelAck]};
++    }
++    const uint32_t ack = current.words[kThorAossApChannelAck];
++    if (ack == kThorAossUp) {
++        return {acknowledgedAop ? "open-acked-at-deadline" : "peer-ack-unadopted", kThorAossUp, ack};
++    }
++    if (!thorAossClosed(ack)) {
++        return {"rollback-not-admitted", kThorAossUp, ack};
++    }
++    write(kThorAossApChannel, originalChannel);
++    kick();
++    ThorAossSnapshot rolledBack{};
++    if (!read(rolledBack) || !thorAossSameChannel(initial, rolledBack) ||
++        rolledBack.words[kThorAossApChannel] != originalChannel ||
++        !thorAossClosed(rolledBack.words[kThorAossApChannelAck])) {
++        return {"rollback-unverified", rolledBack.words[kThorAossApChannel],
++            rolledBack.words[kThorAossApChannelAck]};
++    }
++    return {"timeout-rolled-back", rolledBack.words[kThorAossApChannel],
++        rolledBack.words[kThorAossApChannelAck]};
++}

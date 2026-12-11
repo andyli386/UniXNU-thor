@@ -1,0 +1,122 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -183,6 +183,23 @@
+ // The wait takes a strong snapshot of already-committed buffers; new commits require the
+ // caller's usual resource synchronization. Storage dependency checks are in the runtime.
+ static NSMutableSet *gInFlight;
++// Client handlers can run on a caller-provided GCD queue outside the Rust
++// callback context. Keep the set of nested completions on this thread so an
++// inner handler cannot wait for an outer handler to return.
++namespace {
++struct NBDeliveringCompletion {
++ const void *command;
++ NBDeliveringCompletion *previous;
++ static thread_local NBDeliveringCompletion *current;
++ explicit NBDeliveringCompletion(const void *object):command(object),previous(current){current=this;}
++ ~NBDeliveringCompletion(){current=previous;}
++ static bool contains(const void *object){
++  for(auto p=current;p;p=p->previous)if(p->command==object)return true;
++  return false;
++ }
++};
++thread_local NBDeliveringCompletion *NBDeliveringCompletion::current=nullptr;
++}
+ // The resource SPI waits for GPU/host ownership retirement. Its caller may be
+ // running on the very serial queue needed by public command-buffer handlers.
+ static pthread_mutex_t gResourceHandoffMutex=PTHREAD_MUTEX_INITIALIZER;
+@@ -1110,6 +1127,7 @@
+ // Darwin24 QuartzCore attaches a uint32 task-attribution list before encoding.
+ // Preserve that metadata without changing ownership of kernel BOs or tasks.
+ @property(atomic,copy) NSData *responsibleTaskIDs;
++@property(atomic,strong) NSObject *serialHandlerMarker;
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+ @property(nonatomic) BOOL schedulingDelivered,resourceHandoffFinished;
+@@ -1127,6 +1145,25 @@
+ @property(nonatomic) std::vector<SingleSampleCopy> resolveCopies;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+ @end
++// Each actual serial handler destination has a distinct dispatch-specific key.
++// A lookup searches the current queue's target hierarchy. The marker carries
++// no reference to its queue and never changes once installed.
++static NSObject *serialCompletionMarker(dispatch_queue_t queue) {
++ if(!queue || ![queue conformsToProtocol:@protocol(OS_dispatch_queue_serial)])return nil;
++ static char association;
++ NSObject *marker=objc_getAssociatedObject(queue,&association);
++ if(marker)return marker;
++ @synchronized([NBQueue class]){
++  marker=objc_getAssociatedObject(queue,&association);
++  if(!marker){
++   marker=[NSObject new];
++   void *key=(__bridge void *)marker;
++   dispatch_queue_set_specific(queue,key,key,nullptr);
++   objc_setAssociatedObject(queue,&association,marker,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  }
++ }
++ return marker;
++}
+ static void waitForResource(id resource) {
+  const uint64_t began=nowUs();
+  NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
+@@ -1874,21 +1911,25 @@
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+  // All terminal paths have processed host cache acquire, IOSurface writer
+  // release, and resource retention cleanup before publishing this predicate.
+- pthread_mutex_lock(&gResourceHandoffMutex);
+- _resourceHandoffFinished=YES;
+- if(_resourceHandoffWaiters)pthread_cond_broadcast(&gResourceHandoffChanged);
+- pthread_mutex_unlock(&gResourceHandoffMutex);
+  NSArray *completedHandlers;
+  @synchronized(self){
+   // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
+   if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
++ // Capture the actual destination together with its handlers. A queue's
++ // completionQueue property may be reassigned after this publication.
++ dispatch_queue_t queue=_queue.completionQueue;
++ self.serialHandlerMarker=completedHandlers.count?serialCompletionMarker(queue):nil;
++ pthread_mutex_lock(&gResourceHandoffMutex);
++ _resourceHandoffFinished=YES;
++ if(_resourceHandoffWaiters)pthread_cond_broadcast(&gResourceHandoffChanged);
++ pthread_mutex_unlock(&gResourceHandoffMutex);
+  void (^run)(void)=^{
++  NBDeliveringCompletion delivering((__bridge const void *)self);
+   for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);
+   dispatch_group_leave(self->_handlers);
+  };
+- dispatch_queue_t queue=_queue.completionQueue;
+  // An empty handler list has no client work to dispatch. A waiter may
+  // itself be running on the client's serial completion queue.
+  if(queue && completedHandlers.count)dispatch_async(queue,run);else run();
+@@ -1960,7 +2001,29 @@
+ - (void)waitUntilCompleted {
+  if(!self.committed)return;
+  const uint64_t began=nowUs();
+- if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
++ // Our own GCD-dispatched handler is part of _handlers. The runtime may
++ // already be done, but the group cannot finish until this call returns.
++ if(NBDeliveringCompletion::contains((__bridge const void *)self)){
++  NBLOG(@"native-metal: waitUntilCompleted refused inside its own completed handler");
++  return;
++ }
++ // A runtime refusal (own handler, dependency cycle, thread cap or process
++ // exit) means this thread cannot make the requested wait safely. Waiting
++ // again on the frontend group would reintroduce the rejected deadlock.
++ if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0){
++  NBLOG(@"native-metal: waitUntilCompleted refused: %@",lastError());
++  return;
++ }
++ // Locally refused commands have no runtime completion gate. Wait until
++ // host cleanup and handler destination publication have both taken place.
++ if(self.failedLocally)[self waitForResourceHandoff];
++ NSObject *marker=self.serialHandlerMarker;
++ const void *key=(__bridge const void *)marker;
++ if(key && dispatch_get_specific(key)==key &&
++    dispatch_group_wait(_handlers,DISPATCH_TIME_NOW)!=0){
++  NBLOG(@"native-metal: waitUntilCompleted refused on its serial completion queue");
++  return;
++ }
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
+  gTimeWaitCompleted.add(began);
+ }

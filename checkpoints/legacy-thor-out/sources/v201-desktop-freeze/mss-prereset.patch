@@ -1,0 +1,55 @@
+diff --git a/device/drivers/PongPower/README.md b/device/drivers/PongPower/README.md
+index 2ed7e58..ece26d7 100644
+--- a/device/drivers/PongPower/README.md
++++ b/device/drivers/PongPower/README.md
+@@ -79,3 +79,5 @@ A real admission implementation still needs a documented baseline readback or ex
+ ## Thor PAS4 SMP2P
+ 
+ At the ICC admission gate, PongPower samples the stock MSS inbound item 435 and outbound APSS STOP item 428 through a read-only mapping. Its console record distinguishes missing entries from clear bits and reports FATAL, READY, HANDOVER, STOP_ACK and SHUTDOWN_ACK from the same inbound word. After an accepted signed PAS4 reset, the READY wait retains one mapping for up to five seconds, logs state changes, and treats a sampled FATAL as a failed boot even if READY is also set. These samples observe levels. The direct watchdog IRQ remains a separate signal.
++
++Immediately before signed PAS4 authentication, the driver checks the current AP STOP and remote item again. It proceeds only when AP STOP is readable and clear and the inbound MSS item is still absent. A peer which becomes visible while segments are loaded retains its ownership.
+diff --git a/device/drivers/PongPower/ThorPas4Kernel.inc b/device/drivers/PongPower/ThorPas4Kernel.inc
+index 3461972..5505019 100644
+--- a/device/drivers/PongPower/ThorPas4Kernel.inc
++++ b/device/drivers/PongPower/ThorPas4Kernel.inc
+@@ -120,18 +120,19 @@ static void pasLogMss(const char *phase, int host, uint32_t stop, int remote, ui
+           valid ? !!(word & QcomMssShutdownAck) : -1);
+ }
+ 
+-static void pasObserveMss(const char *phase)
++static bool pasCheckColdMss(const char *phase)
+ {
+     auto map = thorMapMss();
+     if (!map) {
+         IOLog("THOR PAS4 SMP2P: phase=%s state=map-failed\n", phase);
+-        return;
++        return false;
+     }
+     int host, remote;
+     uint32_t stop, word;
+     thorReadMssWords(map, host, stop, remote, word);
+     map->release();
+     pasLogMss(phase, host, stop, remote, word);
++    return host == QcomSmemOk && !stop && remote == QcomSmemMissing;
+ }
+ 
+ static bool pasWaitReady()
+@@ -294,11 +295,17 @@ static void pasWorker(void *, wait_result_t)
+         // Do not authenticate a modem while the shared APSS ICC baseline is
+         // unknown. Keep the PAS session, metadata and carveout owned for this
+         // boot; a later owner-aware implementation may resume this phase.
+-        pasObserveMss("auth-gate");
++        pasCheckColdMss("auth-gate");
+         IOLog("THOR PAS4 V188: state=auth-gated icc=baseline-unknown "
+               "auth-reset=not-issued\n");
+         return;
+     }
++    // Staging the signed segments can take several seconds. The AP STOP
++    // request and inbound MSS item may have changed since the initial check.
++    if (!pasCheckColdMss("pre-auth")) {
++        IOLog("THOR PAS4 SMP2P: phase=pre-auth state=cold-owner-unconfirmed session=retained\n");
++        return;
++    }
+     if (!pasCommand(QCOM_SCM_PAS_AUTH_AND_RESET, ThorPas4::authAndReset(4))) {
+         IOLog("THOR PAS4 V188: state=auth-reset-failed ready=not-observed stop=not-observed "
+               "fatal=not-probed\n");

@@ -1,0 +1,92 @@
+--- a/translator/crates/metal2vulkan-runtime/src/memory.rs
++++ b/translator/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2217,17 +2217,22 @@
+     let mut failure = Error::OutOfMemory(MemoryKind::Device);
+     for type_index in candidates {
+         let pool = (holds, type_index);
+-        let block_size = match dedicated {
+-            true => size,
+-            false => lock(memory).next_block_bytes(pool, size),
+-        };
+-        if fit == Fit::Pooled {
++        let block_size = if fit == Fit::Pooled {
++            let mut memory = lock(memory);
+             if let Some(placement) =
+-                lock(memory).place_pooled(device, pool, (size, align), addressed, class)?
++                memory.place_pooled(device, pool, (size, align), addressed, class)?
+             {
+                 return Ok(placement);
+             }
+-        }
++            // Only a pooled miss needs to scan the blocks to size a new one.
++            if dedicated {
++                size
++            } else {
++                memory.next_block_bytes(pool, size)
++            }
++        } else {
++            size
++        };
+         // A dedicated image takes a spare block of its pool where one fits ([`SPARE_FOR`]); one
+         // placed apart takes memory no submission has used ([`Fit`]).
+         if dedicated && fit == Fit::Pooled && holds == Holds::Images && addressed.is_none() {
+@@ -2271,37 +2276,34 @@
+ /// `counts`) where blocks carry one. A block that fails to be made, or a pool the query fails for,
+ /// is left to the placement that needs it.
+ pub(super) fn keep_room(memory: &Mutex<Memory>, device: &ash::Device, counts: &Counters) {
+-    let (lacking, maker) = {
+-        let mut memory = lock(memory);
+-        let Ok(kept) = memory.kept(device) else {
+-            return;
+-        };
+-        // Room for half of the pool's next block: a growing pool keeps room for what its blocks
+-        // have held, rather than half of the largest block from its first encoding on.
+-        let sized: Vec<((Holds, u32), u64)> = (kept.into_iter())
+-            .map(|pool| (pool, memory.next_block_bytes(pool, 1)))
+-            .collect();
+-        let lacking: Vec<((Holds, u32), u64)> = (sized.into_iter())
+-            .filter(|&((holds, type_index), bytes)| {
+-                !memory.pool(holds, type_index).has_room(bytes / 2)
+-            })
+-            .collect();
+-        (lacking, memory.maker())
++    let mut pools = lock(memory);
++    let Ok(kept) = pools.kept(device) else {
++        return;
+     };
+-    for (pool, bytes) in lacking {
++    let maker = pools.maker();
++    for pool in kept {
++        // A previous allocation ran without the lock. Check this pool's current
++        // size and free space just before asking the driver to wire a new block.
++        let bytes = pools.next_block_bytes(pool, 1);
++        if pools.pool(pool.0, pool.1).has_room(bytes / 2) {
++            continue;
++        }
+         let addressed = (pool.0 == Holds::Buffers).then_some(counts);
+-        let Ok(block) = maker.make(device, pool.1, bytes, addressed) else {
++        drop(pools);
++        let made = maker.make(device, pool.1, bytes, addressed);
++        pools = lock(memory);
++        let Ok(block) = made else {
+             continue;
+         };
+-        let mut memory = lock(memory);
+-        if memory.pool(pool.0, pool.1).has_room(bytes / 2) {
++        if pools.pool(pool.0, pool.1).has_room(bytes / 2) {
+             let what = "made a pooled block and freed it at once, its pool having room";
+-            memory.say_block(what, &block);
+-            drop(memory);
++            pools.say_block(what, &block);
++            drop(pools);
+             // SAFETY: nothing is placed in the block, which no command reads.
+             unsafe { block.release(device) };
++            pools = lock(memory);
+             continue;
+         }
+-        memory.add_block(pool, block, bytes, false, 0);
+-    }
+-}
++        pools.add_block(pool, block, bytes, false, 0);
++    }
++}

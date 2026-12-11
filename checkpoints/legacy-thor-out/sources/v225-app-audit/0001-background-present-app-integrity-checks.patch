@@ -1,0 +1,43 @@
+--- a/userland/thor-apps/thor-apps-install.m
++++ b/userland/thor-apps/thor-apps-install.m
+@@ -3,6 +3,7 @@
+ #include <CommonCrypto/CommonDigest.h>
+ #include <copyfile.h>
+ #include <dlfcn.h>
++#include <dispatch/dispatch.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <objc/message.h>
+@@ -111,6 +112,23 @@
+     return [manifest[@"CFBundleIdentifier"] isEqual:@(app->identifier)] &&
+            [manifest[@"CFBundleExecutable"] isEqual:@(app->executable)] &&
+            application_digest(exePath.fileSystemRepresentation, app->digest);
++}
++
++/* This path only reports integrity for an already registered app. Keep
++ * the caller's QoS for installation, coordinator callbacks and checkpoints. */
++static bool verify_present_bundle(NSString *path, const struct Application *app)
++{
++    __block bool verified = false;
++    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0),
++        dispatch_block_create(DISPATCH_BLOCK_DETACHED, ^{
++            @autoreleasepool {
++                verified = valid_bundle(path, app);
++            }
++            dispatch_semaphore_signal(finished);
++        }));
++    dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
++    return verified;
+ }
+ 
+ static NSString *normalize_path(NSString *path)
+@@ -218,7 +236,7 @@
+     id state = read_state(proxy, appID, &path);
+     // Any valid installed version is left alone, including a user update.
+     if (ready_state(state)) {
+-        bool verified = ([path isEqual:source] || data_location(path,app)) && valid_bundle(path,app);
++        bool verified = ([path isEqual:source] || data_location(path,app)) && verify_present_bundle(path,app);
+         receipt("PONG APPS: id=%s state=present stock_verified=%d path=%.260s\n",
+                 app->identifier, verified, path.UTF8String ?: "-");
+         return Present;

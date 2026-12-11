@@ -1,0 +1,24 @@
+--- a/device/drivers/PongAdreno/submit/NativeAdrenoUserClient.cpp
++++ b/device/drivers/PongAdreno/submit/NativeAdrenoUserClient.cpp
+@@ -534,7 +534,9 @@
+             e->memory.publishForDevice(0,e->memory.bytes(),true,true);
+         if(status)return status;
+         const bool exact=e->host_address==r->address && e->memory.bytes()==r->bytes;
+-        if(r->after!=1) {
++        // Containment covers this cache walk only. A separately imported BO
++        // inside the range can be used later without the caller's wrapper.
++        if(exact && r->after!=1) {
+             const bool enroll=r->after==2 && !e->memory.explicitAcquire();
+             e->memory.useExplicitSync(r->after==2);
+             if(enroll)reportFullscreenImport(e->handle,e->host_address,e->iova,
+@@ -583,7 +585,9 @@
+             const IOReturn status=r->after==1?e->memory.acquireDeviceWrites(0,e->memory.bytes()):
+                 e->memory.publishForDevice(0,e->memory.bytes(),true,true);
+             if(status)return status;
+-            if(r->after!=1) {
++            // Only a request for this full extent opts the BO into future
++            // explicit ownership. Nested imports keep their implicit walks.
++            if(exact && r->after!=1) {
+                 const bool enroll=r->after==2 && !e->memory.explicitAcquire();
+                 e->memory.useExplicitSync(r->after==2);
+                 if(enroll)reportFullscreenImport(e->handle,e->host_address,e->iova,

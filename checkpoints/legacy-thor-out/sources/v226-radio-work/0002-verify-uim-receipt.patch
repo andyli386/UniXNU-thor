@@ -1,0 +1,129 @@
+--- a/verify-channel-receipt.py
++++ b/verify-channel-receipt.py
+@@ -165,12 +165,20 @@
+     query=None
+     query_at=None
+     sent=completed=0
++    uim=None
++    u_sent=u_done=0
+     query_status=None
+     directory=None
+     directory_at=None
+     for at,line in lines:
+         if probe and line.startswith('THOR IPCRTR V') and ': frame=' in line:
+             raise ValueError('frame after printed RX summary')
++        if line.startswith('THOR UIM V226: '):
++            if uim is not None or directory is None or end or 'state_valid' not in query:
++                raise ValueError("unexpected UIM receipt")
++            uim=parse(line.removeprefix('THOR UIM V226: '),
++                      'directory_ms announced node port tx_end done response result error status slots present absent fault'.split())
++            continue
+         if line.startswith('THOR QRTR V223: '):
+             if directory is not None or query is None or end or head or intent_head or request_head:
+                 raise ValueError("out-of-order post-QMI directory receipt")
+@@ -205,7 +213,7 @@
+                 raise ValueError('extra announcement outside HELLO and first follow-up')
+             row=parse(line.removeprefix('THOR QRTR V221: '), follow_keys+['intent'])
+             intent=row['intent']
+-            if intent!=3+len(extra) or intent>13:
++            if intent!=3+len(extra) or intent>14:
+                 raise ValueError('out-of-order extra announcement')
+             extra[intent]=row
+             extra_times[intent]=at
+@@ -214,9 +222,9 @@
+             if end or head or intent_head or request_head or probe or reply:
+                 raise ValueError('late extra transport frame')
+             row=parse(line.removeprefix('THOR IPCRTR V221: '),frame_keys+['value','chunk','left','intent','grant_tail'])
+-            if not 3<=row['intent']<=13:
++            if not 3<=row['intent']<=14:
+                 raise ValueError('invalid extra intent')
+-            max_frames=max(max_frames,136 if row['intent']>5 else 70)
++            max_frames=max(max_frames,146 if row['intent']>5 else 74)
+             frames.append(dict(at_us=at,followup=True,**row))
+             if len(frames)>max_frames:raise ValueError('oversized trace')
+             continue
+@@ -327,6 +335,7 @@
+                     detail['qmi']['domain_state']={0x0fffffff:'down',0x1fffffff:'up',0x2fffffff:'early-down',0x7fffffff:'uninitialized'}.get(query['state'])
+                 if directory is not None:
+                     detail['post_qmi_directory']=directory
++            if uim is not None:detail['uim']=uim
+             if reply is not None:
+                 detail['hello_reply']=dict(reply,packet_sent=bool(reply['tx_end']),
+                         peer_rx_done=bool(reply['done']),
+@@ -383,7 +392,24 @@
+                 raise ValueError("QMI lacks a live acknowledged channel and reusable HELLO credit")
+             if f['value']!=reply['credit_id'] or f['left']:
+                 raise ValueError("QMI used an unproven peer intent")
+-            if (f['op'],cmd)==('tx',9):
++            if f['op']=='tx' and cmd==9 and sent:
++                announced=uim['announced'] if uim else 0
++                origin=followup if announced==2 else extra.get(announced)
++                if (not uim or u_sent or completed!=14 or query['state']!=0x1fffffff or
++                    not query['response_intent'] or active_intent<query['response_intent'] or
++                    announced>active_intent or not origin or not origin['valid_server'] or
++                    origin['service']!=11 or origin['instance']&255!=1 or
++                    (origin['node'],origin['port'])!=(uim['node'],uim['port']) or
++                    not transfers[active_intent].done or closeend or id!=1 or f['chunk']!=40):
++                    raise ValueError("unproven UIM request")
++                tx+=56
++                u_sent=tx
++            elif f['op']=='rx' and cmd in (6,14) and u_sent:
++                if u_done or id!=remote or f['chunk']:
++                    raise ValueError("unproven UIM TX completion")
++                u_done=cmd
++                rx+=8
++            elif (f['op'],cmd)==('tx',9):
+                 src=followup if active_intent==2 else extra.get(active_intent)
+                 pd='state_valid' in query
+                 size=60 if pd else 44
+@@ -419,15 +445,16 @@
+                 previous_summary=followup if active_intent==2 else extra.get(active_intent)
+                 response=directory['response'] if directory else 0
+                 after_reply=sent and query and response and response==query['response_intent']
+-                if intent>5 and (not after_reply or intent>response+8):
++                if intent>5 and (not after_reply or intent>response+8+int(uim is not None)):
+                     raise ValueError('unproven directory extent')
+-                via_response=after_reply and active_intent==response
++                via_response=after_reply and (active_intent==response or (u_sent and active_intent==uim["response"]))
+                 if (intent!=active_intent+1 or (f['op'],cmd)!=('rx',7) or
+                     not previous_rx.done or not previous_summary or not (previous_summary['valid_server'] or via_response) or
+                     closeend or rc or intent not in extra):
+                     raise ValueError('new credit without completed preceding peer service')
+                 active_intent=intent
+                 capacity=160 if sent and query and (not query['response_intent'] or intent<=query['response_intent']) else 64
++                if u_sent and (not uim['response'] or intent<=uim['response']):capacity=504
+                 transfers[intent]=FollowupRx(intent,capacity)
+             dtx,drx=transfers[intent].step(f,frames[n-2] if n>=2 else {},frames[n] if n<len(frames) else {},
+                                 tx,remote,reply_done,rc,closeend)
+@@ -572,9 +599,30 @@
+         response=query['response_intent']
+         after=[r for i,r in extra.items() if response and i>response]
+         if (directory_at<query_at or directory_at>end['at_us'] or directory['response']!=response or
+-            directory['grants']!=len(after) or len(after)>8 or
++            directory['grants']!=len(after) or len(after)>8+int(uim is not None) or
+             directory['announcements']!=sum(r['valid_server'] for r in after)):
+             raise ValueError("post-QMI directory counters/route/time inconsistent")
++    if uim is not None:
++        u=uim
++        origin=followup if u['announced']==2 else extra.get(u['announced'])
++        if u['announced']:
++            if (not origin or not origin['valid_server'] or origin['service']!=11 or origin['instance']&255!=1 or
++                (origin['node'],origin['port'])!=(u['node'],u['port'])):raise ValueError("unproven UIM server")
++        elif u['node'] or u['port']:raise ValueError("unadvertised UIM address")
++        if (u['tx_end'],u['done'])!=(u_sent,u_done):raise ValueError("UIM transport summary mismatch")
++        if u['directory_ms'] and (not query['state_valid'] or query['state']!=0x1fffffff):
++            raise ValueError("extended window without an UP relay")
++        if u['response']:
++            r=extra.get(u['response'])
++            if (not u_sent or not r or not r['complete'] or tail<u_sent or r['type']!=1 or r['version']!=1 or
++                not 14<=r['length']<=472 or r['bytes']!=32+((r['length']+3)&~3) or r['confirm'] or
++                r['command']!=0x2f000302 or (r['src_node'],r['src_port'])!=(u['node'],u['port']) or
++                (r['dst_node'],r['dst_port'])!=(reply['local'],16385) or
++                u['result'] not in (0,1) or (u['result']==0)!=(u['error']==0) or
++                u['error']>65535 or u['result'] and u['status']):raise ValueError("unproven UIM reply")
++        elif any(u[k] for k in ('result','error','status')):raise ValueError("UIM result without a reply")
++        if (u['status'] not in (0,1) or u['slots']!=u['present']+u['absent']+u['fault'] or
++            u['slots']>255 or u['slots'] and not u['status']):raise ValueError("unproven SIM status")
+     if ack and tail<openend or ca and tail<closeend:raise ValueError('ACK predates remote consumption')
+     if head and (state!='blocked' or end['blocked_cmd']!=2 or head['available']!=end['rx_head']-rx or
+                  head['available']<8 or not last<=head['at_us']<=end['at_us']):

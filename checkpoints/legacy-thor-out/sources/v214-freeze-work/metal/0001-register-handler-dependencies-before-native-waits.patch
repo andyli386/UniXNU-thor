@@ -1,0 +1,46 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -201,7 +201,7 @@
+ thread_local NBDeliveringCompletion *NBDeliveringCompletion::current=nullptr;
+ 
+ // dispatch_group_wait below can depend on a completed handler on another queue.
+-// The native completion gate is already open and cannot see these GCD waits.
++// The runtime cannot see callers dispatched to client completion queues.
+ // Each active waiter holds its handler stack alive until its group wait returns.
+ class NBHandlerWait {
+  const NBDeliveringCompletion *owners=NBDeliveringCompletion::current;
+@@ -222,7 +222,7 @@
+   if(!owners)return true;
+   std::lock_guard<std::mutex> guard(lock);
+   // A command delivers its completed handlers serially. While that thread is
+-  // in dispatch_group_wait, each active handler frame has one outgoing wait.
++  // waiting for completion, each active handler frame has one outgoing wait.
+   for(const void *command=target;command;) {
+    if(owns(command))return false;
+    auto *wait=first;
+@@ -2084,6 +2084,13 @@
+   NBLOG(@"native-metal: waitUntilCompleted refused inside its own completed handler");
+   return;
+  }
++ // An inline handler keeps its native completion gate closed until it
++ // returns. Record the dependency before waiting on either completion gate.
++ NBHandlerWait wait((__bridge const void *)self);
++ if(!wait.begin()){
++  NBLOG(@"native-metal: waitUntilCompleted refused a completed-handler cycle");
++  return;
++ }
+  // A runtime refusal (own handler, dependency cycle, thread cap or process
+  // exit) means this thread cannot make the requested wait safely. Waiting
+  // again on the frontend group would reintroduce the rejected deadlock.
+@@ -2100,11 +2107,6 @@
+  if(key && dispatch_get_specific(key)==key &&
+     dispatch_group_wait(_handlers,DISPATCH_TIME_NOW)!=0){
+   NBLOG(@"native-metal: waitUntilCompleted refused on its serial completion queue");
+-  return;
+- }
+- NBHandlerWait wait((__bridge const void *)self);
+- if(!wait.begin()){
+-  NBLOG(@"native-metal: waitUntilCompleted refused a completed-handler cycle");
+   return;
+  }
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
