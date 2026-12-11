@@ -7,6 +7,7 @@
 #include "QcomGlink.h"
 #include "QcomSmem.h"
 #include "ThorUimStatus.h"
+#include "ThorBasebandState.h"
 #include "ThorMssServe.inc"
 using namespace ThorServe;
 
@@ -86,6 +87,15 @@ static const Sent &only() { static Sent empty{}; return gSent.size() == 1 ? gSen
 
 int main()
 {
+    expect(thorMssRunning(QcomSmemOk, 0, QcomSmemOk, QcomMssReady), "baseband READY proves out of reset");
+    expect(!thorMssRunning(QcomSmemMissing, 0, QcomSmemOk, QcomMssReady), "missing host stop signal is unknown");
+    expect(!thorMssRunning(QcomSmemOk, 0, QcomSmemUnstable, QcomMssReady), "unstable remote state is unknown");
+    expect(!thorMssRunning(QcomSmemOk, 1, QcomSmemOk, QcomMssReady), "stop requested overrides stale READY");
+    expect(!thorMssRunning(QcomSmemOk, 0, QcomSmemOk, 0), "lack of READY does not establish reset state");
+    expect(!thorMssRunning(QcomSmemOk, 0, QcomSmemOk, QcomMssReady | QcomMssFatal), "fatal overrides READY");
+    expect(!thorMssRunning(QcomSmemOk, 0, QcomSmemOk, QcomMssReady | QcomMssStopAck), "STOP_ACK overrides READY");
+    expect(!thorMssRunning(QcomSmemOk, 0, QcomSmemOk, QcomMssReady | QcomMssShutdownAck), "SHUTDOWN_ACK overrides READY");
+
     setvbuf(stdout, nullptr, _IONBF, 0);   // a line is not lost when a run dies
     chan.up = 1; gIpcrtr = &chan;
     expect(rfsSetup(), "RMTFS buffer mapped and assigned");
@@ -219,6 +229,20 @@ int main()
     expect(gSent.empty() && pending() == 2, "two replies wait while the remote has no intent");
     gAccept = true; pump();
     expect(gSent.size() == 2 && gSent[0].body[1] == 20 && gSent[1].body[1] == 21 && pending() == 0, "both leave in order once it can send");
+
+    {
+        const uint8_t query[] = {0,1,0,0x24,0,0,0};
+        bool accepted = false;
+        const auto dropped = gDropped;
+        gAccept = false;
+        for (unsigned i=0; i<4; ++i) {
+            bool onWire = send(1,kModem,3,kNasPort,query,sizeof query,&accepted);
+            expect(!onWire && accepted, "queued NAS query stays eligible for its matching response");
+        }
+        send(1,kModem,3,kNasPort,query,sizeof query,&accepted);
+        expect(!accepted && gDropped == dropped+1, "a rejected NAS query cannot create a pending transaction");
+        gAccept = true; pump(); gSent.clear();
+    }
 
     {   // HELLO while the remote has no intent: nothing is announced before it leaves
         const unsigned count = unsigned(gSent.size());
@@ -373,6 +397,29 @@ int main()
         if (!(hex && setLine && modeLine)) for (const auto &l : gLogs) if (l.find("V267: dms answer") != string::npos || l.find("V264: nas answer") != string::npos) printf("  %s", l.c_str());
         expect(hex && setLine && modeLine,
                "they are logged as they came (the network's answer and the modem's refusals in hexadecimal, to decode offline)");
+        {
+            const auto fields = tlv(1, vector<uint8_t>{2,2,2,2,1,4});
+            const auto result = tlv(2,u32(0));
+            const auto txn = gNasTxn;
+            const auto deadline = gNextNas;
+            auto nasReply = [&](unsigned peer, unsigned id, const vector<uint8_t> &fields) {
+                deliver(packet(1,0,peer,1,kNasPort,qmi(2,id,0x24,fields)));
+            };
+            nasPeer(3); gNasTxn=txn; gNasPending=true;
+            nasReply(4,txn,result+fields); nasReply(3,txn+1,result+fields);
+            expect(!gNasStatus.version && gNasPending, "another peer or transaction cannot publish serving state");
+            nasReply(3,txn,result+fields+fields);
+            nasReply(3,txn,result+tlv(1,vector<uint8_t>{2,2,2,2,1}));
+            expect(!gNasStatus.version && gNasPending, "duplicate serving data and truncated interfaces are rejected");
+            nasReply(3,txn,result+fields);
+            expect(!gNasPending && gNasStatus.version && gNasStatus.registration==2 && gNasStatus.cs==2 && gNasStatus.ps==2,
+                   "matched hardware reply publishes searching and both detached domains");
+            nasReply(3,txn,result+tlv(1,vector<uint8_t>{1,1,1,2,0}));
+            expect(gNasStatus.registration==2, "a duplicate response cannot replace an accepted one");
+            nasPeer(4);
+            expect(!gNasStatus.version && !gNasPending, "replacing the modem endpoint clears the published report");
+            nasPeer(3); gNextNas = deadline;
+        }
         gSent.clear(); keep(25000);
         expect(dms() == 1 && asks() == 0, "three seconds after the last ask the mode is read; the modem is online, so it is not asked again");
         gSent.clear(); keep(26000); keep(31000);

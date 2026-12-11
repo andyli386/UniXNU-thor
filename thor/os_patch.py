@@ -93,6 +93,24 @@ class ImageTarget:
             os.fsync(image.fileno())
 
 
+def os_window(directory, device_bytes):
+    """Decode the SHNGROOT v1 directory as written by the layout builder."""
+    assert len(directory) == BLOCK and directory[:8] == b'SHNGROOT'
+    version, count, total = struct.unpack_from('<IIQ', directory, 8)
+    assert version == 1 and 1 <= count <= 8 and BLOCK <= total <= device_bytes
+    windows = {}
+    for index in range(count):
+        name, offset, size, sector, flags = struct.unpack_from('<32sQQII', directory, 24 + 128 * index)
+        name = name.split(b'\0', 1)[0]
+        assert name and name not in windows and sector == 512 and flags == 1
+        assert offset >= BLOCK and offset % BLOCK == 0 and size > 0 and size % sector == 0
+        assert offset + size <= total
+        assert all(offset >= other + length or other >= offset + size for other, length in windows.values())
+        windows[name] = (offset, size)
+    assert b'OS' in windows and windows[b'OS'][1] % BLOCK == 0
+    return windows[b'OS']
+
+
 class PhoneTarget:
     """the phone in TWRP: the OS window inside the userdata partition, read and written through adb (identity first)"""
 
@@ -102,17 +120,9 @@ class PhoneTarget:
         assert self.shell('getprop ro.product.device').strip() == 'thor', 'not thor'
         assert self.shell('id -u').strip() == '0', 'not root in TWRP'
         head = self.read_bytes('/dev/block/sda36', 0, BLOCK)
-        assert head[:8] == b'SHNGROOT', 'userdata does not start with a SHNGROOT directory'
-        version, count = struct.unpack_from('<II', head, 8)
-        assert version == 1 and 1 <= count <= 8, (version, count)
-        found = None
-        for index in range(count):
-            name, offset, size = struct.unpack_from('<8s8x8xQQ', head, 0x18 + 0x80 * index)
-            if name.rstrip(b'\0') == b'OS':
-                found = (offset, size)
-        assert found, 'the SHNGROOT directory names no OS window'
-        self.device_offset, self.window_bytes = found
-        assert self.device_offset % BLOCK == 0 and self.window_bytes % BLOCK == 0
+        assert self.adb_run(['get-state']).stdout.strip() == b'recovery'
+        assert self.shell('readlink -f /dev/block/by-name/userdata') == '/dev/block/sda36'
+        self.device_offset, self.window_bytes = os_window(head, int(self.shell('blockdev --getsize64 /dev/block/sda36')))
 
     def adb_run(self, args, timeout=180):
         command = [self.adb, '-s', self.serial] + args
@@ -300,7 +310,7 @@ def apply(patch_path, target, dry_run=False, say=None):
     say(f'verified every block: {len(records) - to_write} already new, {to_write} to write ({to_write * BLOCK} bytes)')
     if dry_run or not to_write:
         say('dry run: nothing written' if dry_run else 'nothing to write: the window already holds the new content')
-        return dict(written=0, already=len(records), records=len(records))
+        return dict(written=0, already=len(records) - to_write, records=len(records))
     for kind in (KIND_DATA, KIND_COMMIT, KIND_SUPERBLOCK):
         for first, count in groups(records, lambda i, r, k=kind: r['kind'] == k and todo[i]):
             piece = data(first, count)

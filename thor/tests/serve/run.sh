@@ -11,7 +11,7 @@ repo=${1:-$(cd "$here/../../.." && pwd)}
 inc=$repo/drivers/PongPower
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp "$here"/{mock.h,test.cc,QcomUimStatusStub.h} "$tmp"/ || exit 2
-cp "$inc"/{ThorMssServe.inc,QcomGlink.h,QcomScm.h,QcomSmem.h,ThorPdLocator.h,ThorQrtrProbe.h,ThorSsctlFields.h,ThorUimStatus.h} "$tmp"/ || exit 2
+cp "$inc"/{ThorMssServe.inc,QcomGlink.h,QcomScm.h,QcomSmem.h,ThorPdLocator.h,ThorQrtrProbe.h,ThorSsctlFields.h,ThorUimStatus.h,ThorBasebandState.h} "$tmp"/ || exit 2
 clang++ -std=c++17 -stdlib=libc++ -g -O1 -fsanitize=address,undefined -Wno-everything -I"$tmp" "$tmp"/test.cc -o "$tmp"/t 2>"$tmp"/cc.log
 rc=$?
 if [ $rc -ne 0 ]; then grep -E "error" "$tmp"/cc.log | head -30; exit 2; fi

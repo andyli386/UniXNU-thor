@@ -30,7 +30,7 @@
 	url = git@github.com:andyli386/pong-power.git
 [submodule "drivers/PongUsb"]
 	path = drivers/PongUsb
-	url = https://github.com/Chengdong-Yu/pong-usb.git
+	url = https://github.com/andyli386/pong-usb.git
 [submodule "drivers/PongWifi"]
 	path = drivers/PongWifi
 	url = git@github.com:andyli386/pong-wifi.git

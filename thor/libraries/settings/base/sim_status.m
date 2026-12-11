@@ -9,7 +9,7 @@
 
 // Read the same two-slot snapshot that the modem worker updates atomically.
 // Dynamic lookup also lets Settings run on systems without the IOKit framework.
-static NSData *readSlots(void) {
+static NSData *readSnapshot(CFStringRef key) {
     typedef mach_port_t (*EntryFromPath)(mach_port_t, const char *);
     typedef CFTypeRef (*ReadProperty)(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
     typedef kern_return_t (*ReleaseEntry)(mach_port_t);
@@ -27,11 +27,29 @@ static NSData *readSlots(void) {
     if (!fromPath || !readProperty || !releaseEntry) return nil;
     mach_port_t entry = fromPath(MACH_PORT_NULL, "IODeviceTree:/chosen");
     if (!entry) return nil;
-    CFTypeRef result = readProperty(entry, CFSTR("thor-sim-status-v1"), NULL, 0);
+    CFTypeRef result = readProperty(entry, key, NULL, 0);
     releaseEntry(entry);
     if (!result) return nil;
     NSData *data = CFGetTypeID(result) == CFDataGetTypeID() ? [[(NSData *)result copy] autorelease] : nil;
     CFRelease(result);
+    return data;
+}
+
+static NSData *readServingState(void) {
+    return readSnapshot(CFSTR("thor-nas-status-v1"));
+}
+
+static NSString *describeServingState(NSData *network) {
+    if (network.length != 4) return nil;
+    const uint8_t *b = network.bytes;
+    if (b[0] != 1 || b[1] > 4 || b[2] > 2 || b[3] > 2) return nil;
+    NSArray *registration = @[@"未注册", @"已注册", @"正在搜网", @"注册被拒绝", @"注册状态未知"];
+    NSArray *attach = @[@"状态未知", @"已附着", @"未附着"];
+    return [NSString stringWithFormat:@"基带网络：%@。电路域%@，分组域%@。", registration[b[1]], attach[b[2]], attach[b[3]]];
+}
+
+static NSData *readSlots(void) {
+    NSData *data = readSnapshot(CFSTR("thor-sim-status-v1"));
     if (data.length != 22) return nil;
     const uint8_t *bytes = data.bytes;
     return bytes[0] == 1 && bytes[1] <= 2 ? data : nil;
@@ -102,7 +120,91 @@ static NSString *describeSlot(const uint8_t *s) {
     return @"SIM 应用正在初始化或状态未知";
 }
 
-static char entryKey;
+// Read only the service classes visible to this process. A missing lookup API or
+// failed enumeration is unknown (-1), distinct from an empty registry match.
+static void reportRadioPrerequisites(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LOCAL | RTLD_LAZY);
+        typedef CFTypeRef (*Answer)(CFStringRef);
+        Answer answer = mg ? (Answer)dlsym(mg, "MGCopyAnswer") : NULL;
+        CFTypeRef value = answer ? answer(CFSTR("HasBaseband")) : NULL;
+        int capability = -1;
+        if (value && CFGetTypeID(value) == CFBooleanGetTypeID())
+            capability = CFBooleanGetValue((CFBooleanRef)value);
+        if (value) CFRelease(value);
+
+        void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LOCAL | RTLD_LAZY);
+        typedef CFMutableDictionaryRef (*Match)(const char *);
+        typedef kern_return_t (*Services)(mach_port_t, CFDictionaryRef, mach_port_t *);
+        typedef mach_port_t (*Next)(mach_port_t);
+        typedef kern_return_t (*Release)(mach_port_t);
+        Match match = io ? (Match)dlsym(io, "IOServiceMatching") : NULL;
+        Services services = io ? (Services)dlsym(io, "IOServiceGetMatchingServices") : NULL;
+        Next next = io ? (Next)dlsym(io, "IOIteratorNext") : NULL;
+        Release release = io ? (Release)dlsym(io, "IOObjectRelease") : NULL;
+        const char *classes[] = {"AppleBasebandPCIControl", "AppleBasebandPCIInterface", "AppleBaseband", "IOResources"};
+        int available[] = {-1, -1, -1, -1};
+        kern_return_t status[] = {KERN_FAILURE, KERN_FAILURE, KERN_FAILURE, KERN_FAILURE};
+        if (match && services && next && release) {
+            for (unsigned i = 0; i < 4; ++i) {
+                CFMutableDictionaryRef query = match(classes[i]);
+                mach_port_t iterator = MACH_PORT_NULL;
+                if (!query) continue;
+                status[i] = services(MACH_PORT_NULL, query, &iterator);
+                if (status[i] != KERN_SUCCESS) continue;
+                // Darwin 24 also returns success with a null iterator for an empty match.
+                if (!iterator) { available[i] = 0; continue; }
+                mach_port_t first = next(iterator);
+                available[i] = first != MACH_PORT_NULL;
+                if (first) release(first);
+                release(iterator);
+            }
+        }
+        char line[240];
+        int n = snprintf(line, sizeof line,
+                         "Pong Settings: v299 SIM radio hasBaseband=%d pciControl=%d pciInterface=%d board=%d resources=%d kr=%x/%x/%x/%x",
+                         capability, available[0], available[1], available[2], available[3],
+                         (unsigned)status[0], (unsigned)status[1], (unsigned)status[2], (unsigned)status[3]);
+        if (n > 0 && (size_t)n < sizeof line)
+            (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
+    });
+}
+
+// Read the port's native telephony capability table in the calling process.
+static BOOL reportsNoCellularModule(void) {
+    static BOOL unavailable;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/usr/lib/libTelephonyCapabilities.dylib", RTLD_LOCAL | RTLD_LAZY);
+        typedef int (*ModuleType)(void);
+        typedef bool (*SupportsCell)(void);
+        ModuleType module = handle ? (ModuleType)dlsym(handle, "_ZN12capabilities2ct18getRadioModuleTypeEv") : NULL;
+        SupportsCell cell = handle ? (SupportsCell)dlsym(handle, "_ZN12capabilities2ct17supportsCellRadioEv") : NULL;
+        const int type = module ? module() : -1;
+        const int supported = cell ? (int)cell() : -1;
+        unavailable = type == 0 && supported == 0;
+        char line[112];
+        int n = snprintf(line, sizeof line, "Pong Settings: v301 telephony moduleType=%d supportsCellRadio=%d",
+                         type, supported);
+        if (n > 0 && (size_t)n < sizeof line)
+            (void)sysctlbyname("kern.pong_diagnostic", NULL, NULL, line, (size_t)n);
+    });
+    return unavailable;
+}
+
+static id<ThorSystemPINClient> thorNewPINClient(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        (void)dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY | RTLD_LOCAL);
+        cls = objc_lookUpClass("CoreTelephonyClient");
+    });
+    if (![cls instancesRespondToSelector:@selector(initWithQueue:)]) return nil;
+    return [(id<ThorSystemPINClient>)[cls alloc] initWithQueue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+}
+
+static char entryKey, snapshotKey, networkSnapshotKey, slotActionsKey, cellularActionKey;
 static void reportEntry(const char *stage) {
     char line[80];
     int n = snprintf(line, sizeof line, "Pong Settings: v295 SIM entry %s", stage);
@@ -111,6 +213,7 @@ static void reportEntry(const char *stage) {
 }
 
 @interface ThorSIMStatus : NSObject {
+    NSUInteger _refreshSerial;
     NSUInteger _promptSerial;
     BOOL _promptPending;
     NSString *_promptNotice; // Static localized messages; never holds user input.
@@ -152,6 +255,7 @@ static void reportEntry(const char *stage) {
     return vc;
 }
 - (void)deactivate {
+    ++_refreshSerial;
     ++_promptSerial;
     _promptPending = NO;
     _promptNotice = nil;
@@ -236,7 +340,7 @@ static void reportEntry(const char *stage) {
             }]) return;
         } else if ([visible.title isEqualToString:@"Thor SIM 状态"]) {
             UIAlertController *alert = (UIAlertController *)visible;
-            alert.message = notice;
+            [self updateSheet:alert snapshot:readSlots() network:readServingState()];
             return;
         }
     }
@@ -257,55 +361,79 @@ static void reportEntry(const char *stage) {
         [self finishPrompt:serial notice:@"请先关闭当前弹窗，再打开 SIM 卡与 PIN。"];
         return;
     }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        static id<ThorSystemPINClient> client;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            (void)dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY | RTLD_LOCAL);
-            Class cls = objc_lookUpClass("CoreTelephonyClient");
-            if ([cls instancesRespondToSelector:@selector(initWithQueue:)])
-                client = [(id<ThorSystemPINClient>)[cls alloc] initWithQueue:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
-        });
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-            if (!thorCanRequestPIN(readSlots(), slot) ||
-                ![(id)client respondsToSelector:@selector(getSubscriptionInfo:)] ||
-                ![(id)client respondsToSelector:@selector(promptForSIMUnlock:completion:)]) {
+    [self queryPIN:slot serial:serial retryAllowed:YES];
+}
+- (void)queryPIN:(unsigned)slot serial:(NSUInteger)serial retryAllowed:(BOOL)retry {
+    if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    if (!thorCanRequestPIN(readSlots(), slot)) {
+        [self finishPrompt:serial notice:@"卡状态已变化，请重新查看。"];
+        return;
+    }
+    [self reportService:retry ? "query-subscriptions" : "retry-subscriptions" slot:slot error:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        reportRadioPrerequisites();
+        BOOL noCellularModule = reportsNoCellularModule();
+        id<ThorSystemPINClient> client = [(id)thorNewPINClient() autorelease];
+        if (![(id)client respondsToSelector:@selector(getSubscriptionInfo:)] ||
+            ![(id)client respondsToSelector:@selector(promptForSIMUnlock:completion:)]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (serial != _promptSerial) return;
                 [self reportService:"unavailable" slot:slot error:nil];
-                [self finishPrompt:serial notice:@"卡状态已变化，或当前电话服务无法查询此卡。"];
-                return;
-            }
-            [self reportService:"query-subscriptions" slot:slot error:nil];
-            [client getSubscriptionInfo:^(id<ThorSubscriptionList> info, NSError *queryError) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-                    if (queryError) {
-                        [self reportService:"subscription-error" slot:slot error:queryError];
-                        [self finishPrompt:serial notice:@"电话服务读取订阅失败，未能打开系统 PIN 输入窗口。"];
+                [self finishPrompt:serial notice:@"当前电话服务无法查询此卡。"];
+            });
+            return;
+        }
+        [client getSubscriptionInfo:^(id<ThorSubscriptionList> info, NSError *queryError) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (serial != _promptSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+                if (queryError) {
+                    [self reportService:"subscription-error" slot:slot error:queryError];
+                    BOOL interrupted = [queryError.domain isEqualToString:NSCocoaErrorDomain] &&
+                                       queryError.code == NSXPCConnectionInterrupted;
+                    if (interrupted && noCellularModule) {
+                        [self reportService:"native-radio-unavailable" slot:slot error:queryError];
+                        [self finishPrompt:serial notice:@"卡槽需要 PIN。系统电话服务未启用蜂窝模块，当前无法打开系统密码窗口。"];
                         return;
                     }
-                    BOOL ambiguous = NO;
-                    id context = thorSubscriptionForSlot(info, slot, &ambiguous);
-                    if (!context || !thorCanRequestPIN(readSlots(), slot)) {
-                        const char *stage = context ? "state-changed" : (ambiguous ? "slot-ambiguous" : "slot-unlisted");
-                        [self reportService:stage slot:slot error:nil];
-                        NSString *notice = context ? @"卡状态已变化，请重新查看。" :
-                            (ambiguous ? @"电话服务为同一卡槽返回多个订阅，无法确定应解锁哪张卡。" :
-                             @"基带已识别此卡，但电话服务还未提供此卡槽的订阅，暂时无法打开系统 PIN 输入窗口。");
-                        [self finishPrompt:serial notice:notice];
-                        return;
-                    }
-                    [self reportService:"native-requested" slot:slot error:nil];
-                    [client promptForSIMUnlock:context completion:^(NSError *error) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [self reportService:error ? "native-error" : "acknowledged" slot:slot error:error];
-                            if (error && serial == _promptSerial)
-                                [self finishPrompt:serial notice:@"电话服务已找到此卡，但未能打开系统 PIN 输入窗口。"];
+                    if (interrupted && retry) {
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                            [self queryPIN:slot serial:serial retryAllowed:NO];
                         });
-                    }];
-                });
-            }];
-        });
+                        return;
+                    }
+                    [self finishPrompt:serial notice:interrupted ?
+                        @"卡槽等待输入 PIN，但电话服务连接中断，无法打开系统密码窗口。" :
+                        @"电话服务读取订阅失败，未能打开系统 PIN 输入窗口。"];
+                    return;
+                }
+                BOOL ambiguous = NO;
+                id context = thorSubscriptionForSlot(info, slot, &ambiguous);
+                if (!context || !thorCanRequestPIN(readSlots(), slot)) {
+                    const char *stage = context ? "state-changed" : (ambiguous ? "slot-ambiguous" : "slot-unlisted");
+                    [self reportService:stage slot:slot error:nil];
+                    NSString *notice = context ? @"卡状态已变化，请重新查看。" :
+                        (ambiguous ? @"电话服务为同一卡槽返回多个订阅，无法确定应解锁哪张卡。" :
+                         @"基带已识别此卡，但电话服务还未提供此卡槽的订阅，暂时无法打开系统 PIN 输入窗口。");
+                    [self finishPrompt:serial notice:notice];
+                    return;
+                }
+                [self reportService:"native-requested" slot:slot error:nil];
+                [client promptForSIMUnlock:context completion:^(NSError *error) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self reportService:error ? "native-error" : "acknowledged" slot:slot error:error];
+                        if (serial != _promptSerial) return;
+                        if (error) {
+                            [self finishPrompt:serial notice:@"电话服务已找到此卡，但未能打开系统 PIN 输入窗口。"];
+                        } else {
+                            // Acknowledgement ends our request. The system owns presentation.
+                            ++_promptSerial;
+                            _promptPending = NO;
+                            _promptNotice = nil;
+                        }
+                    });
+                }];
+            });
+        }];
     });
 }
 - (void)requestPIN:(unsigned)slot {
@@ -321,10 +449,9 @@ static void reportEntry(const char *stage) {
     });
     dispatch_async(dispatch_get_main_queue(), ^{ [self resolvePIN:slot serial:serial]; });
 }
-- (void)showStatus {
-    UIViewController *vc = [self visibleController];
-    if (!vc || [vc isKindOfClass:UIAlertController.class]) return;
-    NSData *snapshot = readSlots();
+- (void)updateSheet:(UIAlertController *)sheet snapshot:(NSData *)snapshot network:(NSData *)network {
+    objc_setAssociatedObject(sheet, &networkSnapshotKey, network, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(sheet, &snapshotKey, snapshot, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSMutableArray *lines = [NSMutableArray array];
     if (snapshot) {
         const uint8_t *bytes = snapshot.bytes;
@@ -332,34 +459,79 @@ static void reportEntry(const char *stage) {
             [lines addObject:[NSString stringWithFormat:@"逻辑卡槽 %u　%@", i+1, describeSlot(bytes+2+i*10)]];
     }
     if (!lines.count) [lines addObject:@"尚未收到有效的基带卡状态。请稍后再查看。"];
+    NSString *serving = describeServingState(network);
+    if (serving) [lines addObject:serving];
     if (_promptNotice) [lines addObject:_promptNotice];
     if (_promptPending) [lines addObject:@"正在请求系统打开 SIM PIN 输入窗口…"];
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Thor SIM 状态"
-                                    message:[lines componentsJoinedByString:@"\n\n"] preferredStyle:UIAlertControllerStyleAlert];
-    if (snapshot) {
-        const uint8_t *bytes = snapshot.bytes;
-        BOOL locked = NO;
-        for (unsigned i = 0; i < bytes[1]; ++i) {
-            unsigned slot = i+1;
-            if (!_promptPending && thorCanRequestPIN(snapshot, slot)) {
-                NSString *label = [NSString stringWithFormat:@"卡槽 %u · 输入 SIM PIN", slot];
-                [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault
-                    handler:^(__unused UIAlertAction *action) {
-                        [self requestPIN:slot];
-                    }]];
-            }
-            const uint8_t *s = bytes + 2 + i * 10;
-            if (s[0] == 1 && s[2] != 255 && s[7] != 5 &&
-                (s[4] == 2 || s[4] == 3 || s[7] == 1 || s[7] == 4)) locked = YES;
+    sheet.message = [lines componentsJoinedByString:@"\n\n"];
+    NSMutableDictionary *actions = objc_getAssociatedObject(sheet, &slotActionsKey);
+    if (!actions) {
+        actions = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(sheet, &slotActionsKey, actions, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    for (unsigned slot = 1; slot <= 2; ++slot) {
+        BOOL eligible = !_promptPending && thorCanRequestPIN(snapshot, slot);
+        UIAlertAction *action = actions[@(slot)];
+        if (eligible && !action) {
+            NSString *title = [NSString stringWithFormat:@"卡槽 %u · 输入 SIM PIN", slot];
+            action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *sender) { [self requestPIN:slot]; }];
+            actions[@(slot)] = action;
+            [sheet addAction:action];
         }
-        if (locked) [sheet addAction:[UIAlertAction actionWithTitle:@"打开系统蜂窝设置"
-            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        action.enabled = eligible;
+    }
+    BOOL locked = NO;
+    const uint8_t *bytes = snapshot.bytes;
+    for (unsigned i = 0; bytes && i < bytes[1]; ++i) {
+        const uint8_t *s = bytes + 2 + i * 10;
+        if (s[0] == 1 && s[2] != 255 && s[7] != 5 &&
+            (s[4] == 2 || s[4] == 3 || s[7] == 1 || s[7] == 4)) locked = YES;
+    }
+    UIAlertAction *cellular = objc_getAssociatedObject(sheet, &cellularActionKey);
+    if (locked && !cellular) {
+        cellular = [UIAlertAction actionWithTitle:@"打开系统蜂窝设置" style:UIAlertActionStyleDefault
+            handler:^(__unused UIAlertAction *action) {
                 NSURL *url = [NSURL URLWithString:@"prefs:root=MOBILE_DATA_SETTINGS_ID"];
                 [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
-            }]];
+            }];
+        [sheet addAction:cellular];
+        objc_setAssociatedObject(sheet, &cellularActionKey, cellular, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    cellular.enabled = locked;
+}
+- (void)refreshSheet:(UIAlertController *)sheet serial:(NSUInteger)serial {
+    if (serial != _refreshSerial || UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        [self visibleController] != sheet || sheet.isBeingDismissed) return;
+    NSData *next = readSlots();
+    NSData *last = objc_getAssociatedObject(sheet, &snapshotKey);
+    NSData *network = readServingState();
+    NSData *previousNetwork = objc_getAssociatedObject(sheet, &networkSnapshotKey);
+    if ((last != next && ![last isEqual:next]) ||
+        (previousNetwork != network && ![previousNetwork isEqual:network]))
+        [self updateSheet:sheet snapshot:next network:network];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [self refreshSheet:sheet serial:serial];
+    });
+}
+- (void)resumeSheet {
+    UIViewController *visible = [self visibleController];
+    if ([visible isKindOfClass:UIAlertController.class] && objc_getAssociatedObject(visible, &slotActionsKey)) {
+        UIAlertController *sheet = (UIAlertController *)visible;
+        [self updateSheet:sheet snapshot:readSlots() network:readServingState()];
+        [self refreshSheet:sheet serial:++_refreshSerial];
+    }
+}
+- (void)showStatus {
+    UIViewController *vc = [self visibleController];
+    if (!vc || [vc isKindOfClass:UIAlertController.class]) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Thor SIM 状态"
+                                    message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [self updateSheet:sheet snapshot:readSlots() network:readServingState()];
     [sheet addAction:[UIAlertAction actionWithTitle:@"完成" style:UIAlertActionStyleCancel handler:nil]];
-    [vc presentViewController:sheet animated:YES completion:nil];
+    [vc presentViewController:sheet animated:YES completion:^{
+        [self refreshSheet:sheet serial:++_refreshSerial];
+    }];
 }
 @end
 
@@ -379,6 +551,7 @@ void thorInstallSIMStatus(void) {
                 usingBlock:^(NSNotification *note) {
                     dispatch_async(dispatch_get_main_queue(), ^{ [status installButton]; });
                     if ([note.name isEqual:UIApplicationDidBecomeActiveNotification]) {
+                        [status resumeSheet];
                         // Settings can replace its launch controller after the scene is active.
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                             if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)

@@ -25,9 +25,19 @@ static NSData *readSlots(void) {
     return [NSData dataWithBytes:slots length:sizeof slots];
 }
 """ + source[end:]
-start = source.index("            (void)dlopen", source.index("static id<ThorSystemPINClient> client;"))
-end = source.index("        });", start)
-source = source[:start] + '            client = (id)[NSClassFromString(@"FixturePhone") new];\n' + source[end:]
+start = source.index("static id<ThorSystemPINClient> thorNewPINClient(void) {")
+end = source.index("static char entryKey", start)
+source = source[:start] + 'static id<ThorSystemPINClient> thorNewPINClient(void) { return (id)[NSClassFromString(@"FixturePhone") new]; }\n' + source[end:]
+start = source.index("static NSData *readServingState(void) {")
+end = source.index("static NSString *describeServingState", start)
+source = source[:start] + """static NSData *fixtureNetwork;
+static NSData *readServingState(void) { return fixtureNetwork; }
+""" + source[end:]
+start = source.index("static BOOL reportsNoCellularModule(void) {")
+end = source.index("static id<ThorSystemPINClient> thorNewPINClient", start)
+source = source[:start] + """static _Atomic(bool) fixtureNoRadio;
+static BOOL reportsNoCellularModule(void) { return fixtureNoRadio; }
+""" + source[end:]
 (out / "fixture.m").write_text(source)
 subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-target",
                 os.uname().machine + "-apple-ios18.0-simulator", "-fblocks", "-I", str(out),

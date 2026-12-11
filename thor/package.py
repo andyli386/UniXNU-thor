@@ -289,6 +289,10 @@ def verify(version, work, path, expected):
         assert payload.count(needle.encode()) >= 1 and old_payload.count(needle.encode()) == payload.count(needle.encode()), needle
     for needle in strings['new']:
         assert payload.count(needle.encode()) == 1 and old_payload.count(needle.encode()) == 0, needle
+    # A registry key shared by a kernel producer and its embedded client has two sites.
+    for needle, count in strings.get('new_counts', {}).items():
+        assert isinstance(count, int) and count > 1 and needle not in strings['new'], needle
+        assert payload.count(needle.encode()) == count and old_payload.count(needle.encode()) == 0, needle
     for needle in strings['gone']:
         assert payload.count(needle.encode()) == 0 and old_payload.count(needle.encode()) >= 1, needle
     # every library is embedded exactly once and is the one recorded for this version; the OS patch is a file of

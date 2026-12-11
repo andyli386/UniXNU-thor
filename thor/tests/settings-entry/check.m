@@ -1,23 +1,32 @@
 #import "fixture.m"
 
 // Stand in for the native service only. Use the production chooser and UIKit transitions.
-static unsigned queries, prompts;
-static BOOL omitSubscription;
+static _Atomic(unsigned) queries, prompts, clients, interruptions;
+static _Atomic(bool) omitSubscription, acceptPrompt, reusedClient, mainThreadQuery, removeOnInterrupt;
 @interface FixtureSubscription : NSObject <ThorSlotAddress> @end
 @implementation FixtureSubscription
 - (long long)slotID { return 1; }
 - (NSUUID *)uuid { return [[[NSUUID alloc] initWithUUIDString:@"00000000-0000-4000-8000-000000000001"] autorelease]; }
 @end
-@interface FixturePhone : NSObject <ThorSubscriptionList> @end
+@interface FixturePhone : NSObject <ThorSubscriptionList> { BOOL _queried; } @end
 @implementation FixturePhone
+- (id)init { self = [super init]; if (self) ++clients; return self; }
 - (NSArray *)subscriptions { return omitSubscription ? @[] : @[[[[FixtureSubscription alloc] init] autorelease]]; }
 - (void)getSubscriptionInfo:(void (^)(id<ThorSubscriptionList>, NSError *))reply {
-    queries++;
-    reply(self,nil);
+    ++queries;
+    if (_queried) reusedClient = true;
+    if ([NSThread isMainThread]) mainThreadQuery = true;
+    _queried = YES;
+    if (interruptions) {
+        --interruptions;
+        if (removeOnInterrupt) dispatch_async(dispatch_get_main_queue(), ^{ fixtureLocked = NO; });
+        reply(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:NSXPCConnectionInterrupted userInfo:nil]);
+    }
+    else reply(self,nil);
 }
 - (void)promptForSIMUnlock:(id)context completion:(void (^)(NSError *))reply {
     if ([context isKindOfClass:FixtureSubscription.class]) prompts++;
-    reply([NSError errorWithDomain:NSPOSIXErrorDomain code:5 userInfo:nil]);
+    reply(acceptPrompt ? nil : [NSError errorWithDomain:NSPOSIXErrorDomain code:5 userInfo:nil]);
 }
 @end
 
@@ -26,6 +35,11 @@ static BOOL omitSubscription;
 
 static NSMutableArray *observations;
 static void finish(NSString *reason) {
+    if ([reason hasPrefix:@"FAIL"]) {
+        [observations addObject:[NSString stringWithFormat:@"queries=%u clients=%u prompts=%u interrupts-left=%u card=%d reused=%d on-main=%d",
+                                 (unsigned)queries,(unsigned)clients,(unsigned)prompts,(unsigned)interruptions,
+                                 fixtureLocked,(int)reusedClient,(int)mainThreadQuery]];
+    }
     [observations addObject:reason];
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/result"];
     [[observations componentsJoinedByString:@"\n"] writeToFile:path atomically:YES
@@ -51,6 +65,32 @@ static UIButton *entry(UIWindow *window) {
 static void later(dispatch_block_t block) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), block);
 }
+static void waitForSheet(BOOL (^ready)(void), unsigned remaining, dispatch_block_t done, NSString *failure) {
+    if (ready()) { done(); return; }
+    if (!remaining) { finish(failure); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        waitForSheet(ready, remaining - 1, done, failure);
+    });
+}
+static UIAlertAction *slotOneAction(UIAlertController *sheet) {
+    for (UIAlertAction *action in sheet.actions)
+        if ([action.title isEqual:@"卡槽 1 · 输入 SIM PIN"]) return action;
+    return nil;
+}
+static void testLiveSheet(UIAlertController *sheet, dispatch_block_t done) {
+    fixtureLocked = YES;
+    waitForSheet(^BOOL{
+        return [sheet.message containsString:@"剩余 3 次"] && slotOneAction(sheet).enabled;
+    }, 50, ^{
+        fixtureLocked = NO;
+        waitForSheet(^BOOL{
+            return [sheet.message containsString:@"尚未收到"] && !slotOneAction(sheet).enabled;
+        }, 50, ^{
+            [observations addObject:@"open sheet follows absent -> PIN required -> removed; stale PIN action disabled"];
+            done();
+        }, @"FAIL stale live PIN action");
+    }, @"FAIL live PIN state");
+}
 @interface CheckScene : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, retain) UIWindow *window;
 @end
@@ -73,6 +113,7 @@ static void later(dispatch_block_t block) {
             UIAlertController *sheet = (id)self.window.rootViewController.presentedViewController;
             if (![sheet isKindOfClass:UIAlertController.class] || ![sheet.message containsString:@"尚未收到"] ||
                 sheet.actions.count != 1) { finish(@"FAIL missing snapshot"); return; }
+            testLiveSheet(sheet, ^{
             [sheet dismissViewControllerAnimated:NO completion:^{
                 fixtureLocked = YES;
                 UIWindow *replacement = [[[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene] autorelease];
@@ -116,13 +157,76 @@ static void later(dispatch_block_t block) {
                                     if (queries != 2 || prompts != 1 || ![absent isKindOfClass:UIAlertController.class] ||
                                         ![absent.message containsString:@"还未提供"]) { finish(@"FAIL missing subscription"); return; }
                                     [observations addObject:@"missing subscription visible / zero additional native prompts"];
-                                    finish(@"PASS");
+                                    interruptions = 2;
+                                    [status requestPIN:1];
+                                    [absent dismissViewControllerAnimated:YES completion:nil];
+                                    waitForSheet(^BOOL{
+                                        UIAlertController *sheet = (id)nav.presentedViewController;
+                                        return [sheet isKindOfClass:UIAlertController.class] && !sheet.isBeingPresented &&
+                                               [sheet.message containsString:@"电话服务连接中断"];
+                                    }, 55, ^{
+                                        UIAlertController *down = (id)nav.presentedViewController;
+                                        if (queries != 4 || prompts != 1 || ![down.message containsString:@"电话服务连接中断"]) {
+                                            finish(@"FAIL interrupted subscription query"); return;
+                                        }
+                                        [observations addObject:@"interrupted subscription / explicit notice / zero additional native prompts"];
+                                        omitSubscription = NO;
+                                        removeOnInterrupt = true;
+                                        interruptions = 1;
+                                        [status requestPIN:1];
+                                        [down dismissViewControllerAnimated:YES completion:nil];
+                                        waitForSheet(^BOOL{
+                                            UIAlertController *sheet = (id)nav.presentedViewController;
+                                            return [sheet isKindOfClass:UIAlertController.class] && !sheet.isBeingPresented &&
+                                                   [sheet.message containsString:@"卡状态已变化"];
+                                        }, 55, ^{
+                                            UIAlertController *changed = (id)nav.presentedViewController;
+                                            if (queries != 5 || prompts != 1 || ![changed.message containsString:@"卡状态已变化"]) {
+                                                finish(@"FAIL removed card retried"); return;
+                                            }
+                                            [observations addObject:@"card removed between attempts cancels retry"];
+                                            fixtureLocked = YES;
+                                            removeOnInterrupt = false;
+                                            interruptions = 1;
+                                            acceptPrompt = true;
+                                            [status requestPIN:1];
+                                            [changed dismissViewControllerAnimated:YES completion:nil];
+                                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                                                if (queries != 7 || clients != 7 || prompts != 2 || reusedClient ||
+                                                    mainThreadQuery || nav.presentedViewController) {
+                                                    finish(@"FAIL reconnect / native acknowledgement / timeout"); return;
+                                                }
+                                                [observations addObject:@"fresh connections / off-main subscription reads / one native request after recovery / no timeout alert after acknowledgement"];
+                                                fixtureNoRadio = true;
+                                                interruptions = 1;
+                                                const uint8_t searching[] = {1,2,2,2};
+                                                fixtureNetwork = [[NSData alloc] initWithBytes:searching length:sizeof searching];
+                                                [status requestPIN:1];
+                                                waitForSheet(^BOOL{
+                                                    UIAlertController *sheet = (id)nav.presentedViewController;
+                                                    return [sheet isKindOfClass:UIAlertController.class] && !sheet.isBeingPresented &&
+                                                        [sheet.message containsString:@"未启用蜂窝模块"] &&
+                                                        [sheet.message containsString:@"正在搜网。电路域未附着，分组域未附着"];
+                                                }, 55, ^{
+                                                    if (queries != 8 || prompts != 2) { finish(@"FAIL unsupported radio retry"); return; }
+                                                    [fixtureNetwork release]; fixtureNetwork = nil;
+                                                    waitForSheet(^BOOL{
+                                                        return ![((UIAlertController *)nav.presentedViewController).message containsString:@"基带网络"];
+                                                    }, 55, ^{
+                                                        [observations addObject:@"verified missing radio / one real lookup / independent live NAS / removed stale network"];
+                                                        finish(@"PASS");
+                                                    }, @"FAIL stale network retained");
+                                                }, @"FAIL true disabled radio or serving state missing");
+                                            });
+                                        }, @"FAIL removed-card response absent");
+                                    }, @"FAIL interruption did not settle");
                                 });
                             });
                         });
                     });
                 });
             }];
+            });
         });
     });
 }
