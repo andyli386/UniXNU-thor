@@ -1,0 +1,299 @@
+From aca938da272c96905b77f4bc024d072b79e9126a Mon Sep 17 00:00:00 2001
+From: andyli386 <1274619+andyli386@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 10:53:37 +0800
+Subject: [PATCH] Publish the AP-owned Thor modem SMP2P STOP endpoint under
+ shared arbitration
+
+---
+ PongAdsp.cpp              |  15 ++----
+ PongPlatformResources.cpp | 108 ++++++++++++++++++++++++++++++++------
+ PongPlatformResources.h   |   2 +
+ QcomSmem.c                |  67 +++++++++++++++++++++++
+ QcomSmem.h                |   4 ++
+ 5 files changed, 168 insertions(+), 28 deletions(-)
+
+diff --git a/PongAdsp.cpp b/PongAdsp.cpp
+index c3fa75a..0559472 100644
+--- a/PongAdsp.cpp
++++ b/PongAdsp.cpp
+@@ -147,20 +147,11 @@ void kickGlink(void *) {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)
+ void kickSmp2p() {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);}
+ 
+ // ---- SMEM helpers (allocation under the TCSR hardware mutex) ----
+-bool lockSmem() {
+-    // The mutex is held only for the few writes of one allocation by whichever processor has it; it is tried a bounded number of times.
+-    for (unsigned i = 0; i < 1000; ++i) {
+-        wr(gMutex, 0, 1);
+-        if (rd(gMutex, 0) == 1) return true;
+-        IODelay(10);
+-    }
+-    return false;
+-}
+-void unlockSmem() {wr(gMutex, 0, 0);}
+ int allocItem(uint16_t item, uint32_t size) {
+-    if (!lockSmem()) return -16;
++    auto *mutex = reinterpret_cast<volatile uint32_t *>(gMutex.va);
++    if (!pong_smem_lock(mutex)) return -16;
+     const int rc = qcom_smem_alloc(&gSmem, &gPart, item, size);
+-    unlockSmem();
++    pong_smem_unlock(mutex);
+     return rc == QcomSmemExists ? 0 : rc;
+ }
+ volatile uint8_t *item(uint16_t id, uint32_t *size) {
+diff --git a/PongPlatformResources.cpp b/PongPlatformResources.cpp
+index 329e42b..ce28cee 100644
+--- a/PongPlatformResources.cpp
++++ b/PongPlatformResources.cpp
+@@ -13,7 +13,7 @@
+ #include "ThorModemAossChannel.h"
+ 
+ namespace {
+-IOLock *powerLock, *smmuLeaseLock, *scmCallLock;
++IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
+ IOMemoryMap *rscMap;
+ volatile uint8_t *rsc;
+ 
+@@ -285,6 +285,59 @@ void thorModemAossPreflight()
+         status.state, status.version, status.box, status.boxBytes, status.aopUp, status.appsUp);
+ }
+ 
++IOMemoryMap *thorMapModemRange(uint64_t address, uint32_t bytes)
++{
++    auto memory = IODeviceMemory::withRange(address, bytes);
++    if (!memory) {
++        return nullptr;
++    }
++    auto mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
++    memory->release();
++    if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() != bytes)) {
++        mapping->release();
++        return nullptr;
++    }
++    return mapping;
++}
++
++/* Revalidate the AP/MSS partition under hardware mutex 3. Ring the stock
++ * (MSS, SMP2P) send doorbell only for a newly published and verified item. */
++void thorPublishMssStop()
++{
++    auto *smemMap = thorMapModemRange(0x80900000, 0x200000);
++    auto *lockMap = smemMap ? thorMapModemRange(0x1f43000, 0x1000) : nullptr;
++    auto *ipccMap = lockMap ? thorMapModemRange(0x0ed18000, 0x1000) : nullptr;
++    const char *state = "map-failed";
++    int status = kIOReturnNotReady;
++    uint32_t stop = UINT32_MAX;
++    if (ipccMap) {
++        QcomSmem smem{reinterpret_cast<volatile uint8_t *>(smemMap->getVirtualAddress()), 0x200000};
++        auto *mutex = reinterpret_cast<volatile uint32_t *>(lockMap->getVirtualAddress());
++        state = "mutex-unavailable";
++        if (pong_smem_lock(mutex)) {
++            status = qcom_smem_mss_publish_stop(&smem);
++            state = status == QcomSmemExists ? "existing" : "allocation-refused";
++            if (status == QcomSmemOk) {
++                status = qcom_smem_mss_host_stop(&smem, &stop);
++                state = "readback-failed";
++                if (status == QcomSmemOk && stop == 0) {
++                    auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
++                    __asm__ volatile("dsb oshst" ::: "memory");
++                    *send = qcom_ipcc_id(2, QCOM_IPCC_SIGNAL_SMP2P);
++                    __asm__ volatile("dsb oshst" ::: "memory");
++                    state = "published-and-notified";
++                }
++            }
++            pong_smem_unlock(mutex);
++        }
++    }
++    if (ipccMap) ipccMap->release();
++    if (lockMap) lockMap->release();
++    if (smemMap) smemMap->release();
++    IOLog("THOR SMP2P V183: item=428 state=%s status=%d stop_bit=%d\n",
++          state, status, status == QcomSmemOk && stop != UINT32_MAX ? (int)stop : -1);
++}
++
+ /* Thor's stock FDT routes AOSS messages to IPCC (0,0). Poll the shared
+  * descriptor for ACKs, so this owner does not mask or clear receiver IRQs. */
+ void thorModemAossOpenChannel()
+@@ -298,21 +351,8 @@ void thorModemAossOpenChannel()
+     constexpr uint64_t aossAddress = 0x0c300000;
+     constexpr uint64_t ipccAddress = 0x0ed18000;
+     constexpr uint32_t ipccBytes = 0x1000;
+-    const auto map = [](uint64_t address, uint32_t bytes) -> IOMemoryMap * {
+-        auto memory = IODeviceMemory::withRange(address, bytes);
+-        if (!memory) {
+-            return nullptr;
+-        }
+-        auto mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+-        memory->release();
+-        if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() != bytes)) {
+-            mapping->release();
+-            return nullptr;
+-        }
+-        return mapping;
+-    };
+-    auto aossMap = map(aossAddress, kThorAossRamBytes);
+-    auto ipccMap = aossMap ? map(ipccAddress, ipccBytes) : nullptr;
++    auto aossMap = thorMapModemRange(aossAddress, kThorAossRamBytes);
++    auto ipccMap = aossMap ? thorMapModemRange(ipccAddress, ipccBytes) : nullptr;
+     ThorAossChannelResult result{"map-failed", 0, 0};
+     uint64_t ackMs = 0;
+     if (aossMap && ipccMap) {
+@@ -370,7 +410,13 @@ void thorModemAossOpenChannel()
+                   (unsigned long long)ackMs, (unsigned long long)now(),
+                   mss_smp2p_state(hostStatus), hostStatus, hostStatus == QcomSmemOk ? (int)stop : -1,
+                   mss_smp2p_state(status), status, status == QcomSmemOk ? (int)ready : -1);
++            if (hostStatus == QcomSmemMissing && status == QcomSmemMissing)
++                thorPublishMssStop();
+         }
++    } else if (!strcmp(result.state, "existing-open")) {
++        // Both endpoints already completed this handshake. The locked check
++        // preserves inherited items and only publishes into an empty link.
++        thorPublishMssStop();
+     }
+ }
+ 
+@@ -528,6 +574,36 @@ extern "C" void pong_thor_rmtfs_preflight(void)
+     }
+ }
+ 
++/* Qualcomm hardware uses the same APPS token for all AP threads. */
++extern "C" bool pong_smem_lock(volatile uint32_t *mutex)
++{
++    initLock(&smemLock);
++    IOLock *local = __atomic_load_n(&smemLock, __ATOMIC_ACQUIRE);
++    if (!local || !mutex) return false;
++    IOLockLock(local);
++    for (unsigned i = 0; i < 1000; ++i) {
++        if (*mutex == 0) {
++            *mutex = 1;
++            __asm__ volatile("dsb sy" ::: "memory");
++            if (*mutex == 1) {
++                __asm__ volatile("dmb osh" ::: "memory");
++                return true;
++            }
++        }
++        IODelay(10);
++    }
++    IOLockUnlock(local);
++    return false;
++}
++
++extern "C" void pong_smem_unlock(volatile uint32_t *mutex)
++{
++    __asm__ volatile("dsb osh" ::: "memory");
++    *mutex = 0;
++    __asm__ volatile("dsb sy" ::: "memory");
++    IOLockUnlock(smemLock);
++}
++
+ extern "C" void pong_rpmh_init(void) {
+     initLock(&powerLock); initLock(&smmuLeaseLock);
+ }
+diff --git a/PongPlatformResources.h b/PongPlatformResources.h
+index 73550c0..3660a42 100644
+--- a/PongPlatformResources.h
++++ b/PongPlatformResources.h
+@@ -6,6 +6,8 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++bool pong_smem_lock(volatile uint32_t *mutex);
++void pong_smem_unlock(volatile uint32_t *mutex);
+ void pong_rpmh_init(void);
+ bool pong_scm_call_lock(void);
+ void pong_scm_call_unlock(void);
+diff --git a/QcomSmem.c b/QcomSmem.c
+index c0ed99e..9c593d9 100644
+--- a/QcomSmem.c
++++ b/QcomSmem.c
+@@ -261,6 +261,73 @@ int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop)
+     return snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", 0, stop);
+ }
+ 
++/* The remote discovers uncached entries through the free mark. Build the
++ * fixed v1 item in unused space, then publish the free mark exactly once.
++ * Feature bits remain zero until the modem SSR protocol has a consumer. */
++int qcom_smem_mss_publish_stop(const QcomSmem *smem)
++{
++    QcomSmemPartition part;
++    int rc = qcom_smem_partition(smem, QCOM_SMEM_HOST_APPS, 1, &part);
++    if (rc) return rc;
++    const uint32_t toc = smem->size - 0x1000;
++    const uint32_t count = rd(smem, toc + 8);
++    if (count > (0x1000 - TOC_HEADER) / TOC_ENTRY) return QcomSmemNoTable;
++    unsigned target_rows = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t row = toc + TOC_HEADER + i * TOC_ENTRY;
++        const uint32_t start = rd(smem, row), size = rd(smem, row + 4);
++        if (!size || !start) continue;
++        const uint32_t hosts = rd(smem, row + 12);
++        if ((hosts == 1 || hosts == (1u << 16)) && start != part.offset)
++            return QcomSmemBadPartition;
++        if (start == part.offset && size == part.size) {
++            ++target_rows;
++        } else if (start < (uint64_t)part.offset + part.size &&
++                   part.offset < (uint64_t)start + size) {
++            return QcomSmemBadPartition;
++        }
++    }
++    if (target_rows != 1) return QcomSmemBadPartition;
++
++    const uint32_t free = rd(smem, part.offset + 12), cached = rd(smem, part.offset + 16);
++    if ((free & 7) || free < PART_HEADER || free > cached || cached > part.size)
++        return QcomSmemCorrupt;
++    uint32_t offset, length;
++    rc = find_mss_uncached(smem, &part, free, 428, &offset, &length);
++    if (rc == QcomSmemMissing)
++        rc = find_mss_cached(smem, &part, cached, 428, &offset, &length);
++    if (rc != QcomSmemMissing) return rc == QcomSmemOk ? QcomSmemExists : rc;
++
++    // A remote endpoint appearing since preflight indicates a different link
++    // lifecycle. Preserve inherited state and leave its negotiation to the owner.
++    uint32_t ready;
++    rc = qcom_smem_mss_ready(smem, &ready);
++    if (rc != QcomSmemMissing) return rc == QcomSmemOk ? QcomSmemUnstable : rc;
++
++    const uint32_t padded = align_up(QCOM_SMP2P_ITEM_BYTES, 8);
++    if (ENTRY + padded > cached - free) return QcomSmemNoSpace;
++    const uint32_t entry = part.offset + free;
++    const uint32_t data = entry + ENTRY;
++    qcom_smem_write32(smem, entry, CANARY | (428u << 16));
++    qcom_smem_write32(smem, entry + 4, padded);
++    qcom_smem_write32(smem, entry + 8, padded - QCOM_SMP2P_ITEM_BYTES);
++    qcom_smem_write32(smem, entry + 12, 0);
++    for (uint32_t i = 0; i < padded; i += 4) qcom_smem_write32(smem, data + i, 0);
++    qcom_smem_write32(smem, data, QCOM_SMP2P_MAGIC);
++    qcom_smem_write32(smem, data + 8, 1u << 16);
++    qcom_smem_write32(smem, data + 12, (1u << 16) | QCOM_SMP2P_MAX_ENTRIES);
++    const char name[16] = "master-kernel";
++    for (unsigned i = 0; i < sizeof(name); i += 4) {
++        uint32_t word = 0;
++        for (unsigned j = 0; j < 4; ++j)
++            word |= (uint32_t)(uint8_t)name[i + j] << (8 * j);
++        qcom_smem_write32(smem, data + 20 + i, word);
++    }
++    qcom_smem_write32(smem, data + 4, QCOM_SMP2P_VERSION);
++    qcom_smem_write32(smem, part.offset + 12, free + ENTRY + padded);
++    return QcomSmemOk;
++}
++
+ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t size)
+ {
+     uint32_t at;
+diff --git a/QcomSmem.h b/QcomSmem.h
+index e5d29ca..cc9a6ff 100644
+--- a/QcomSmem.h
++++ b/QcomSmem.h
+@@ -51,6 +51,10 @@ int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready);
+ /* Snapshot Thor's APSS-owned item 428 and decode master-kernel bit 0. */
+ int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop);
+ 
++/* Called under the AP-local and TCSR SMEM locks. Publishes a new AP-owned
++ * item only after the entire master-kernel entry is initialized. */
++int qcom_smem_mss_publish_stop(const QcomSmem *smem);
++
+ uint32_t qcom_smem_read32(const QcomSmem *smem, uint32_t offset);
+ void qcom_smem_write32(const QcomSmem *smem, uint32_t offset, uint32_t value);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

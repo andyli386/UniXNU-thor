@@ -1,0 +1,36 @@
+From 5341e8fb679a7bcd8d4cb2b5f5bc7c34fe96a6ba Mon Sep 17 00:00:00 2001
+From: andyli386 <1274619+andyli386@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 13:50:35 +0800
+Subject: [PATCH] Enforce firmware load deadline through the last BSS write
+
+---
+ ModemFirmwareAccess.h | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/ModemFirmwareAccess.h b/ModemFirmwareAccess.h
+index 83d6903..5f14eee 100644
+--- a/ModemFirmwareAccess.h
++++ b/ModemFirmwareAccess.h
+@@ -288,6 +288,8 @@ static const char *modemFirmwareTransfer(ModemFirmwareProbe &probe,
+     if (write) {
+       // Limit individual stores and leave padding/gaps between segments alone.
+       for (uint32_t done = 0; done != zeroBytes;) {
++        if (mach_absolute_time() >= probe.deadline)
++          return "deadline";
+         const uint32_t left = zeroBytes - done;
+         const uint32_t n = left < 65536 ? left : 65536;
+         if (!write(context, offset + fileBytes + done, nullptr, n))
+@@ -300,7 +302,9 @@ static const char *modemFirmwareTransfer(ModemFirmwareProbe &probe,
+   }
+   if (!error && (counts.loads != 30 || counts.pieces != 27 || counts.bytes != 109060028))
+     error = "segment-coverage-mismatch";
+-  if (error && mach_absolute_time() >= probe.deadline)
++  // The final destination callback may consume the remaining time after
++  // the last UFS read. Never acknowledge an overdue load as complete.
++  if (mach_absolute_time() >= probe.deadline)
+     error = "deadline";
+   else if (error && probe.reads > probe.readBudget)
+     error = "read-budget";
+-- 
+2.54.0 (Apple Git-157)
+

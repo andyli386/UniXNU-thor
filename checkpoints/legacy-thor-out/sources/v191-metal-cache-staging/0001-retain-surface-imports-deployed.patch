@@ -1,0 +1,28 @@
+diff --git a/drivers/PongMetal/NativeBridgeMetalFrontend.mm b/drivers/PongMetal/NativeBridgeMetalFrontend.mm
+index c451719..668b7da 100644
+--- a/drivers/PongMetal/NativeBridgeMetalFrontend.mm
++++ b/drivers/PongMetal/NativeBridgeMetalFrontend.mm
+@@ -275,14 +275,21 @@ void finish() {
+ 
+ struct HeldImport {NBBuffer *buffer;uint64_t usedUs,bytes;};
+ static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
++// Ordinary completion must not evict a surface after a single idle second.
++// During a swipe the same IOSurface is commonly reused after a short producer
++// gap; dropping the BO then forces a fresh IOSurface import and wire/prewarm.
++// Keep the bounded cache and make only pressure/idle paths unconditional.
++static constexpr uint64_t kHeldImportIdleTtlUs=5000000;
++static constexpr size_t kHeldImportMaxEntries=64;
++static constexpr uint64_t kHeldImportMaxBytes=64u*1024u*1024u;
+ static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+  const uint64_t now=nowUs();uint64_t bytes=0;
+  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
+-  if(all || now-it->second.usedUs>1000000) {
++  if(all || now-it->second.usedUs>kHeldImportIdleTtlUs) {
+    gone.push_back(it->second.buffer);it=gHeldImports.erase(it);
+   }else {bytes+=it->second.bytes;++it;}
+  }
+- while(gHeldImports.size()>64 || bytes>64u*1024u*1024u) {
++ while(gHeldImports.size()>kHeldImportMaxEntries || bytes>kHeldImportMaxBytes) {
+   auto oldest=gHeldImports.begin();
+   for(auto it=gHeldImports.begin();it!=gHeldImports.end();++it)
+    if(it->second.usedUs<oldest->second.usedUs)oldest=it;

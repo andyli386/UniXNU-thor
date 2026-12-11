@@ -1,0 +1,284 @@
+--- a/device/drivers/PongPower/PongPlatformResources.cpp
++++ b/device/drivers/PongPower/PongPlatformResources.cpp
+@@ -26,6 +26,7 @@
+ static void thorModemRequestLoadState(ThorAossPrerequisite);
+ IOLock *aossLock;
+ IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
++uint32_t pasFreshStop, pasMethodsAvailable;
+ ThorModemArc modemArc{};
+ ThorModemCmdDb modemArcInputs{};
+ // The modem ICC paths share APSS BCM/TCS state with other consumers. Until
+@@ -716,6 +717,9 @@
+                     *send = qcom_ipcc_id(2, QCOM_IPCC_SIGNAL_SMP2P);
+                     __asm__ volatile("dsb oshst" ::: "memory");
+                     state = "published-and-notified";
++                    uint32_t location = 0;
++                    if (!qcom_smem_mss_owned_stop(&smem, &location, -1))
++                        __atomic_store_n(&pasFreshStop, location, __ATOMIC_RELEASE);
+                 }
+             }
+             pong_smem_unlock(mutex);
+@@ -901,6 +905,7 @@
+     for (unsigned i = 0; i < checked; ++i) {
+         allMethods = allMethods && thorPasQueryTrue(commandResults[i]);
+     }
++    __atomic_store_n(&pasMethodsAvailable, unsigned(allMethods), __ATOMIC_RELEASE);
+     IOLog("THOR PAS V174: pas=4 support-indicator=%s pas13-control=%s "
+         "methods=%s auth=not-attempted\n",
+         checkSupport ? thorPasQueryState(modem, "bit-set", "bit-clear") : "unqueried",
+--- a/device/drivers/PongPower/QcomSmem.c
++++ b/device/drivers/PongPower/QcomSmem.c
+@@ -180,7 +180,7 @@
+ }
+ 
+ static int snapshot_mss_signal(const QcomSmem *smem, uint16_t item,
+-    uint32_t expected_pids, const char *name, uint32_t *signal)
++    uint32_t expected_pids, const char *name, uint32_t *signal, uint32_t *location)
+ {
+     if (!signal) {
+         return QcomSmemInvalidSignal;
+@@ -230,11 +230,12 @@
+         return QcomSmemInvalidSignal;
+     }
+ 
+-    uint32_t matches = 0, value = 0;
++    uint32_t matches = 0, value = 0, word_offset = 0;
+     for (uint32_t i = 0; i < valid; ++i) {
+         const uint32_t at = data + header_bytes + i * entry_bytes;
+         if (mss_signal_name(smem, at, name)) {
+-            value = rd(smem, at + 16);
++            word_offset = at + 16;
++            value = rd(smem, word_offset);
+             ++matches;
+         }
+     }
+@@ -246,13 +247,14 @@
+     if (matches != 1) {
+         return matches ? QcomSmemInvalidSignal : QcomSmemNoSignal;
+     }
++    if (location) *location = word_offset;
+     *signal = value;
+     return QcomSmemOk;
+ }
+ 
+ int qcom_smem_mss_inbound(const QcomSmem *smem, uint32_t *word)
+ {
+-    return snapshot_mss_signal(smem, 435, 1, "slave-kernel", word);
++    return snapshot_mss_signal(smem, 435, 1, "slave-kernel", word, 0);
+ }
+ 
+ int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready)
+@@ -264,9 +266,29 @@
+ 
+ int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop)
+ {
+-    int rc = snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", stop);
++    int rc = snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", stop, 0);
+     if (rc == QcomSmemOk) *stop &= 1u;
+     return rc;
++}
++
++/* Caller owns the AP entry it published this boot and holds the SMEM mutex.
++ * Bind mutations to the same checked entry address and preserve other signals. */
++int qcom_smem_mss_owned_stop(const QcomSmem *smem, uint32_t *location, int requested)
++{
++    if (!location || requested < -1 || requested > 1) return QcomSmemInvalidSignal;
++    uint32_t at = 0, word = 0;
++    int rc = snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", &word, &at);
++    if (rc) return rc;
++    if (requested == -1) {
++        if (*location || (word & 1u)) return QcomSmemInvalidSignal;
++        *location = at;
++        return QcomSmemOk;
++    }
++    if (!*location || *location != at || (word & 1u) == (unsigned)requested)
++        return QcomSmemInvalidSignal;
++    const uint32_t updated = (word & ~1u) | (unsigned)requested;
++    qcom_smem_write32(smem, at, updated);
++    return rd(smem, at) == updated ? QcomSmemOk : QcomSmemUnstable;
+ }
+ 
+ /* The remote discovers uncached entries through the free mark. Build the
+--- a/device/drivers/PongPower/QcomSmem.h
++++ b/device/drivers/PongPower/QcomSmem.h
+@@ -64,6 +64,9 @@
+ /* Called under the AP-local and TCSR SMEM locks. Publishes a new AP-owned
+  * item only after the entire master-kernel entry is initialized. */
+ int qcom_smem_mss_publish_stop(const QcomSmem *smem);
++/* Must hold SMEM mutex. requested=-1 captures this boot's newly published
++ * AP entry; 1 and 0 assert/clear STOP only at the captured address. */
++int qcom_smem_mss_owned_stop(const QcomSmem *smem, uint32_t *location, int requested);
+ 
+ uint32_t qcom_smem_read32(const QcomSmem *smem, uint32_t offset);
+ void qcom_smem_write32(const QcomSmem *smem, uint32_t offset, uint32_t value);
+--- a/device/drivers/PongPower/ThorPas4Kernel.inc
++++ b/device/drivers/PongPower/ThorPas4Kernel.inc
+@@ -5,6 +5,7 @@
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include "ThorPas4Session.h"
++#include "ThorPasProbe.h"
+ 
+ extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+ using ThorPas4Write = bool (*)(void *, uint64_t, const uint8_t *, uint32_t);
+@@ -183,6 +184,107 @@
+           state, (unsigned long long)(elapsed / 1000000), samples);
+     return accepted;
+ }
++static bool pasProbeRequested()
++{
++    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++    auto p = chosen ? OSDynamicCast(OSData, chosen->getProperty("thor-pas4-probe")) : nullptr;
++    uint32_t value = 0;
++    if (p && p->getLength() == sizeof(value)) memcpy(&value,p->getBytesNoCopy(),sizeof(value));
++    if (chosen) chosen->release();
++    int arg = 0;
++    if (PE_parse_boot_argn("pas4trial", &arg, sizeof(arg))) return arg == 1;
++    return value == 1;
++}
++
++// No ownership is released after a failed or indeterminate secure call.
++// The dedicated test image never restarts the remote or registers a consumer.
++struct PasProbeOps {
++    IOMemoryMap *smemMap, *mutexMap, *ipccMap;
++    uint32_t stopOffset;
++
++    bool changeStop(bool set) {
++        QcomSmem smem{reinterpret_cast<volatile uint8_t *>(smemMap->getVirtualAddress()),0x200000};
++        auto *mutex = reinterpret_cast<volatile uint32_t *>(mutexMap->getVirtualAddress());
++        int rc = QcomSmemUnstable;
++        if (pong_smem_lock(mutex)) {
++            uint32_t word = 0;
++            rc = set ? qcom_smem_mss_inbound(&smem,&word) : QcomSmemOk;
++            if (!rc && set && (word & (QcomMssStopAck | QcomMssFatal))) rc = QcomSmemInvalidSignal;
++            if (!rc) rc = qcom_smem_mss_owned_stop(&smem,&stopOffset,set ? 1 : 0);
++            if (!rc) {
++                auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
++                __asm__ volatile("dsb oshst" ::: "memory");
++                *send = qcom_ipcc_id(2, QCOM_IPCC_SIGNAL_SMP2P);
++                __asm__ volatile("dsb oshst" ::: "memory");
++            }
++            pong_smem_unlock(mutex);
++        }
++        IOLog("THOR PAS4 PROBE: stop=%s rc=%d\n",set?"assert":"clear",rc);
++        return rc == QcomSmemOk;
++    }
++    bool authenticate() { return pasCommand(QCOM_SCM_PAS_AUTH_AND_RESET,ThorPas4::authAndReset(4)); }
++    void observeReady() { (void)pasWaitReady(); }
++    bool requestStop() { return changeStop(true); }
++    bool clearStop() { return changeStop(false); }
++    void waitStopAck() {
++        uint64_t deadline = 0; clock_interval_to_deadline(5,NSEC_PER_SEC,&deadline);
++        int host, remote; uint32_t stop, word;
++        do {
++            thorReadMssWords(smemMap,host,stop,remote,word);
++            if (host != QcomSmemOk || !stop || remote != QcomSmemOk || (word & (QcomMssFatal|QcomMssStopAck))) break;
++            IOSleep(20);
++        } while (mach_absolute_time() < deadline);
++        pasLogMss("probe-stop",host,stop,remote,word);
++    }
++    bool shutdown() {
++        return pasCommand(QCOM_SCM_PAS_SHUTDOWN,{qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_SHUTDOWN),
++                         qcom_scm_args(1,QCOM_SCM_VAL,0,0),4,0,0});
++    }
++    bool loadOff() {
++        constexpr char off[64] = "{class: image, res: load_state, name: modem, val: off}";
++        bool published = false;
++        auto failure = thorAossRequest(off, published);
++        IOLog("THOR PAS4 PROBE: aoss-off=%s published=%u\n",failure ? failure : "acked",unsigned(published));
++        return !failure && published;
++    }
++};
++
++static void pasRunProbe()
++{
++    auto r = thorModemIccSnapshot();
++    const auto offset = __atomic_load_n(&pasFreshStop,__ATOMIC_ACQUIRE);
++    bool rails = false;
++    if (powerLock) {
++        IOLockLock(powerLock);
++        rails = true;
++        for (const auto &v : modemArc.votes)
++            rails = rails && v.known && v.retainedFloor && v.ack >= v.retainedFloor;
++        IOLockUnlock(powerLock);
++    }
++    const bool absent = r.diagnosticOnly && !r.authAllowed && r.baselineSources == 0 &&
++                        !__atomic_load_n(&modemIccHeld,__ATOMIC_ACQUIRE);
++    ThorPasProbe::Admission admission{true, bool(__atomic_load_n(&pasMethodsAvailable,__ATOMIC_ACQUIRE)), bool(offset),
++        r.description == ThorIccDescriptionState::Complete && r.validatedPlans == 3, rails, absent};
++    IOLog("THOR PAS4 PROBE: methods=%u fresh_stop=%u routes=%u rails=%u provider_absent=%u\n",
++          unsigned(admission.methods),unsigned(admission.newOutbound),unsigned(admission.routes),unsigned(rails),unsigned(absent));
++    if (!admission.allowed()) return;
++    auto smem = thorMapModemRange(0x80900000,0x200000);
++    auto mutex = smem ? thorMapModemRange(0x1f43000,0x1000) : nullptr;
++    auto ipcc = mutex ? thorMapModemRange(0x0ed18000,0x1000) : nullptr;
++    if (ipcc && pasCheckColdMss("probe-pre-auth")) {
++        PasProbeOps ops{smem,mutex,ipcc,offset};
++        auto outcome = ThorPasProbe::run(ops);
++        IOLog("THOR PAS4 PROBE: final=%s rails=boot-retained carveout=boot-retained retry=none\n",
++              outcome == ThorPasProbe::End::Stopped ? "shutdown-accepted-load-off" :
++              outcome == ThorPasProbe::End::AuthUnknown ? "auth-not-confirmed" :
++              outcome == ThorPasProbe::End::ShutdownUnknown ? "shutdown-not-confirmed" :
++              outcome == ThorPasProbe::End::StopBitUnconfirmed ? "shutdown-accepted-stop-bit-unconfirmed" : "shutdown-accepted-load-off-unconfirmed");
++    } else IOLog("THOR PAS4 PROBE: state=stop-transport-or-cold-owner-unavailable\n");
++    if (ipcc) ipcc->release();
++    if (mutex) mutex->release();
++    if (smem) smem->release();
++}
++
+ struct PasWindow {
+     IOMemoryMap *map;
+     uint64_t offset, bytes, file, zero;
+@@ -291,6 +393,11 @@
+     IOLog("THOR PAS4 V188: state=segments-loaded-owned file=%llu zero=%llu rc=0 "
+           "icc=deferred-no-inherited-baseline\n",
+         (unsigned long long)window.file,(unsigned long long)window.zero);
++    if (pasProbeRequested()) {
++        thorLogStagedBcm();
++        pasRunProbe();
++        return;
++    }
+     if (!thorModemIccHeld()) {
+         // Do not authenticate a modem while the shared APSS ICC baseline is
+         // unknown. Keep the PAS session, metadata and carveout owned for this
+--- /dev/null
++++ b/device/drivers/PongPower/ThorPasProbe.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++namespace ThorPasProbe {
++// Successful local characterization of the six resource paths is distinct
++// from registering an ICC writer. Only this one-shot diagnostic can use
++// Cape's absent-provider path and it requests no BCM transactions.
++struct Admission {
++    bool requested, methods, newOutbound, routes, railsHeld, noProvider;
++    bool allowed() const { return requested && methods && newOutbound && routes && railsHeld && noProvider; }
++};
++
++enum class End { AuthUnknown, ShutdownUnknown, OffUnknown, StopBitUnconfirmed, Stopped };
++template<class Ops> End run(Ops &ops)
++{
++    // Missing ACK or FATAL cannot invalidate ownership established by a
++    // successful AUTH. Always issue one owned SHUTDOWN on that path.
++    if (!ops.authenticate()) return End::AuthUnknown;
++    ops.observeReady();
++    bool stopSent = ops.requestStop();
++    bool cleared = true;
++    if (stopSent) { ops.waitStopAck(); cleared = ops.clearStop(); }
++    bool shut = ops.shutdown();
++    if (!shut) return End::ShutdownUnknown;
++    if (!ops.loadOff()) return End::OffUnknown;
++    return cleared ? End::Stopped : End::StopBitUnconfirmed;
++}
++}
+--- a/device/drivers/PongPower/README.md
++++ b/device/drivers/PongPower/README.md
+@@ -85,3 +85,7 @@
+ ### Thor v206 staged BCM sampling
+ 
+ At the PAS auth gate the shared power driver samples enabled sleep and wake commands from APSS DRV2 TCS3–6. It validates the observed v2.7 geometry and the six CMD DB addresses, reads commands twice under the AP power lock, and reports unstable, unsupported and duplicate entries. An unobserved resource has unknown state. This samples queued messages only. The active vote and owner admission continue to use their own inputs.
++
++### Thor one-shot signed PAS4 probe
++
++The standalone modem trial selects this path with /chosen/thor-pas4-probe (one little-endian uint32 equal to 1) or pas4trial=1. It follows the Cape downstream consumer behavior when no ICC provider is registered. It does not claim the board lacks interconnects. The trial requires all PAS methods, both resolved paths, genuinely held rails and the STOP entry allocated by this kernel. It authenticates the staged signed image once, observes READY/FATAL, and if authentication succeeded sends STOP when a valid peer is present, attempts one secure shutdown, then releases the AOSS load vote only on confirmed shutdown. Unknown completion retains the session; there is no automatic restart. The shared ARC floor and reserved regions live until reboot. This is a boot/stop diagnostic.

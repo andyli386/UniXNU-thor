@@ -1,0 +1,24 @@
+--- a/swipe_stack.h
++++ b/swipe_stack.h
+@@ -8,6 +8,7 @@
+ #include <sys/types.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
++#include <stddef.h>
+ #include <stdlib.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -54,9 +55,11 @@
+     task_dyld_info_data_t di = {0};
+     mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
+     struct dyld_all_image_infos dyld = {0};
++    const size_t prefix = offsetof(struct dyld_all_image_infos, sharedCacheBaseAddress) +
++                          sizeof(dyld.sharedCacheBaseAddress);
+     if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&di, &count) == KERN_SUCCESS &&
+-        di.all_image_info_size >= sizeof(dyld) &&
+-        thor_stack_read((vm_address_t)di.all_image_info_addr, &dyld, sizeof(dyld))) {
++        di.all_image_info_size >= prefix &&
++        thor_stack_read((vm_address_t)di.all_image_info_addr, &dyld, prefix) && dyld.version >= 15) {
+         char uuid[37];
+         uuid_unparse_upper(dyld.sharedCacheUUID, uuid);
+         if (!thor_stack_line(fd, "CACHE uuid=%s slide=%llx base=%llx\n", uuid,

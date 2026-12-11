@@ -1,0 +1,124 @@
+--- a/device/drivers/NativeUfs/ModemFirmwareAccess.h
++++ b/device/drivers/NativeUfs/ModemFirmwareAccess.h
+@@ -257,7 +257,7 @@
+ static uint32_t gModemFirmwareLoading;
+ 
+ static const char *modemFirmwareTransfer(ModemFirmwareProbe &probe,
+-    ModemFirmwareLoadCounts &counts, ThorModemWrite write, void *context, bool *gptAdmitted = nullptr)
++    ModemFirmwareLoadCounts &counts, ThorModemWrite write, void *context)
+ {
+   const unsigned slot = THOR_MODEM_PREFLIGHT_SLOT;
+   probe.slot = slot;
+@@ -268,7 +268,6 @@
+   const char *error = nullptr;
+   ThorModemFat::Volume volume{};
+   const bool admitted = modemFirmwareAdmit(probe) == 0;
+-  if (gptAdmitted) *gptAdmitted = admitted;
+   if (!admitted)
+     error = "gpt-unavailable";
+   else
+@@ -411,13 +410,14 @@
+   if (map) map->release();
+ }
+ 
+-// Use the existing verified, read-only GPT lease on the low-priority worker.
+-// No additional GPT owner or kernel-resident copy of the firmware is needed.
++constexpr unsigned kThorWifiVerifySeconds = 3;
++
++// The scheduled worker holds its own validated slot lease during all reads.
+ static void thorWifiFirmwareVerify(ModemFirmwareProbe &probe)
+ {
+   modemFirmwareResetReads(probe);
+   probe.readBudget = 2048;
+-  clock_interval_to_deadline(3, NSEC_PER_SEC, &probe.deadline);
++  clock_interval_to_deadline(kThorWifiVerifySeconds, NSEC_PER_SEC, &probe.deadline);
+   ThorModemFat::Volume volume{};
+   volume.read = modemFirmwareSlotRead;
+   volume.context = &probe;
+@@ -460,8 +460,7 @@
+     return;
+   }
+   ModemFirmwareLoadCounts counts{};
+-  bool gptAdmitted = false;
+-  const char *error = modemFirmwareTransfer(*probe, counts, nullptr, nullptr, &gptAdmitted);
++  const char *error = modemFirmwareTransfer(*probe, counts, nullptr, nullptr);
+   if (!error)
+     IOLog("THOR MODEM FW V186: layout=verified loads=%u file=%u zero=%llu gap=%llu\n",
+           counts.loads, counts.bytes, static_cast<unsigned long long>(counts.zeroBytes),
+@@ -475,10 +474,6 @@
+           'a' + slot, state, static_cast<unsigned long long>(metadataPhysical),
+           metadataPhysical ? sizeof(probe->metadata.mdt) : size_t(0));
+   }
+-  if (gptAdmitted) {
+-    thorWifiObservePcieClocks();
+-    thorWifiFirmwareVerify(*probe);
+-  }
+   modemFirmwareFinish(probe);
+   // Staging sets its output address only after readback of the whole image.
+   if (metadataPhysical) {
+@@ -486,6 +481,40 @@
+     if (pong_thor_mss_after_metadata)
+       pong_thor_mss_after_metadata();
+   }
++}
++
++// Schedule both phases on a single non-reentrant call. Finish all WLAN I/O
++// and transient power votes before exposing modem metadata to the PAS worker.
++struct ThorFirmwareBootWork {
++  thread_call_t call;
++  uint64_t modemDeadline;
++};
++
++static void thorFirmwareBootWorker(thread_call_param_t context, thread_call_param_t modemPhase)
++{
++  auto *work = static_cast<ThorFirmwareBootWork *>(context);
++  if (modemPhase) {
++    modemFirmwareFullVerify(nullptr, nullptr);
++    thread_call_free(work->call);
++    work->call = nullptr;
++    return;
++  }
++
++  auto *probe = static_cast<ModemFirmwareProbe *>(IOMallocData(sizeof(ModemFirmwareProbe)));
++  if (probe) {
++    probe->slot = THOR_MODEM_PREFLIGHT_SLOT;
++    const int status = modemFirmwareAdmit(*probe);
++    if (!status) {
++      thorWifiObservePcieClocks();
++      thorWifiFirmwareVerify(*probe);
++    } else {
++      IOLog("THOR WLAN V222: firmware=gpt-unavailable status=%d\n", status);
++    }
++    modemFirmwareFinish(probe);
++  } else {
++    IOLog("THOR WLAN V222: firmware=allocation-failed\n");
++  }
++  thread_call_enter1_delayed(work->call, work, work->modemDeadline);
+ }
+ #endif
+ 
+@@ -529,15 +558,19 @@
+ #if defined(THOR_MODEM_PREFLIGHT_SLOT) && (THOR_MODEM_PREFLIGHT_SLOT == 0 || THOR_MODEM_PREFLIGHT_SLOT == 1)
+   if (status)
+     return;
+-  auto call = thread_call_allocate_with_options(modemFirmwareFullVerify, nullptr,
++  static ThorFirmwareBootWork work{};
++  work.call = thread_call_allocate_with_options(thorFirmwareBootWorker, &work,
+       THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+-  if (!call) {
++  if (!work.call) {
+     IOLog("THOR MODEM FW V174: state=worker-unavailable\n");
+     return;
+   }
+-  uint64_t deadline = 0;
+-  clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
+-  thread_call_enter_delayed(call, deadline);
++  constexpr unsigned modemDelaySeconds = 30;
++  static_assert(modemDelaySeconds > kThorWifiVerifySeconds);
++  uint64_t wlanDeadline = 0;
++  clock_interval_to_deadline(modemDelaySeconds - kThorWifiVerifySeconds, NSEC_PER_SEC, &wlanDeadline);
++  clock_interval_to_deadline(modemDelaySeconds, NSEC_PER_SEC, &work.modemDeadline);
++  thread_call_enter_delayed(work.call, wlanDeadline);
+   IOLog("THOR MODEM FW V174: slot=%c state=scheduled\n", 'a' + THOR_MODEM_PREFLIGHT_SLOT);
+ #endif
+ }

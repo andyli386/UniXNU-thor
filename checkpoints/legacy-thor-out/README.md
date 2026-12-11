@@ -2,7 +2,7 @@
 
 这里保留早期显示、输入、功耗、启动、蜂窝及诊断工具的试验版本。目录名称沿用原始实验工作目录。它们不参与当前构建。优先从主线的 thor/versions、驱动仓库和正式检查点还原版本。
 
-本目录共收录 2184 份材料，按内容去重。旧脚本仅供研究，部分依赖私有输入，可能包含历史设备操作。请勿批量执行。私有路径用 /__THOR_ARCHIVE__/ 下的标记替代，设备标识用 THOR_SERIAL_NOT_SET 表示。源文件保持非可执行。SHA256SUMS 对应本目录的公开文件。
+本目录共收录 2209 份材料，按内容去重。旧脚本仅供研究，部分依赖私有输入，可能包含历史设备操作。请勿批量执行。私有路径用 /__THOR_ARCHIVE__/ 下的标记替代，设备标识用 THOR_SERIAL_NOT_SET 表示。源文件保持非可执行。SHA256SUMS 对应本目录的公开文件。
 
 ## 调试时从哪里开始
 
@@ -10,6 +10,10 @@
 - v225 至 v227 的实测区分扫描频率、动画时钟、提交完成和真实画面变化。v226 的 105 段连续窗口平均约 121 Hz，同期每秒完成 40.34 次呈现。最后一个窗口中，等待写入方释放平均耗时 10.479 ms。数据只描述当时的版本。
 - v233 至 v235 的定格调查以正式记录为准。参阅 [v236 检查点](../../docs/thor-v236-source-checkpoint.md) 和 [v247 检查点](../../docs/thor-v247-source-checkpoint.md)。
 - v247 首次启动的照片在约 44 秒显示同步异常。图像及恢复快照保留在设备所有者的旧目录中。v248 与 v249 的诊断改动见对应检查点。
+
+## v247 到 v249 的安装与采集脚本
+
+这些版本的 intake 目录直接下属的 shell 脚本已加入提前退出保护。它们依赖旧分区布局，仅用于查阅。相同内容只保留一份。v248 和 v249 的 read-gpt.sh 均可参考 v247-intake/read-gpt.sh。v209 的渲染阴影索引补丁保存在 v209-metal-display/prepare/ 下。
 
 ## 实验目录
 
@@ -31,6 +35,7 @@
 | [v159-cell-staging.kmRBhGCW](sources/v159-cell-staging.kmRBhGCW/) | 5 | .c × 2, .py × 1, .cpp × 1, .h × 1 |
 | [v159-fence-modem](sources/v159-fence-modem/) | 8 | .py × 4, .sh × 2, .h × 1, .defconfig × 1 |
 | [v159-metal-staging](sources/v159-metal-staging/) | 5 | .sh × 2, .py × 2, .patch × 1 |
+| [v159-turnip-staging](sources/v159-turnip-staging/) | 1 | .patch × 1 |
 | [v160-cell-staging.qaqFaefj](sources/v160-cell-staging.qaqFaefj/) | 6 | .c × 3, .py × 2, .cpp × 1 |
 | [v160-dma-staging](sources/v160-dma-staging/) | 5 | .c × 2, .py × 2, .patch × 1 |
 | [v160-gpu-submit-reject](sources/v160-gpu-submit-reject/) | 4 | .py × 2, .cpp × 1, .h × 1 |
@@ -106,24 +111,24 @@
 | [v181-display-trace](sources/v181-display-trace/) | 7 | .py × 4, .sh × 2, .h × 1 |
 | [v182-cellular](sources/v182-cellular/) | 6 | .py × 3, .sh × 2, .h × 1 |
 | [v182-cellular-staging](sources/v182-cellular-staging/) | 2 | .sh × 1, .cpp × 1 |
-| [v182-smp2p-staging](sources/v182-smp2p-staging/) | 1 | .cpp × 1 |
+| [v182-smp2p-staging](sources/v182-smp2p-staging/) | 2 | .patch × 1, .cpp × 1 |
 | [v183-cellular](sources/v183-cellular/) | 7 | .py × 4, .sh × 2, .h × 1 |
 | [v183-gpu-progress](sources/v183-gpu-progress/) | 2 | .inc × 1, .cpp × 1 |
 | [v183-metal-staging](sources/v183-metal-staging/) | 1 | .cpp × 1 |
-| [v183-smp2p-staging](sources/v183-smp2p-staging/) | 2 | .cpp × 1, .c × 1 |
+| [v183-smp2p-staging](sources/v183-smp2p-staging/) | 3 | .patch × 1, .cpp × 1, .c × 1 |
 | [v184-cellular](sources/v184-cellular/) | 7 | .py × 4, .sh × 2, .h × 1 |
-| [v184-modem-staging](sources/v184-modem-staging/) | 4 | .cpp × 4 |
+| [v184-modem-staging](sources/v184-modem-staging/) | 5 | .cpp × 4, .patch × 1 |
 | [v184-touch-staging](sources/v184-touch-staging/) | 3 | .c × 2, .inc × 1 |
 | [v184-ufs-staging](sources/v184-ufs-staging/) | 2 | .sh × 1, .cpp × 1 |
 | [v185-board-review](sources/v185-board-review/) | 4 | .cpp × 3, .inc × 1 |
 | [v185-cellular](sources/v185-cellular/) | 7 | .py × 4, .sh × 2, .h × 1 |
-| [v185-modem-staging](sources/v185-modem-staging/) | 2 | .sh × 1, .cpp × 1 |
+| [v185-modem-staging](sources/v185-modem-staging/) | 3 | .patch × 1, .sh × 1, .cpp × 1 |
 | [v185-presenter-staging](sources/v185-presenter-staging/) | 2 | .inc × 1, .cpp × 1 |
 | [v185-settings-staging](sources/v185-settings-staging/) | 2 | .c × 1, .m × 1 |
-| [v186-aoss-staging](sources/v186-aoss-staging/) | 2 | .sh × 2 |
+| [v186-aoss-staging](sources/v186-aoss-staging/) | 3 | .sh × 2, .patch × 1 |
 | [v186-cellular](sources/v186-cellular/) | 12 | .py × 7, .sh × 4, .h × 1 |
 | [v186-touch-staging](sources/v186-touch-staging/) | 3 | .c × 2, .inc × 1 |
-| [v186-ufs-staging](sources/v186-ufs-staging/) | 2 | .sh × 1, .cpp × 1 |
+| [v186-ufs-staging](sources/v186-ufs-staging/) | 4 | .patch × 2, .sh × 1, .cpp × 1 |
 | [v187-bofree-review](sources/v187-bofree-review/) | 2 | .patch × 1, .py × 1 |
 | [v187-cellular](sources/v187-cellular/) | 3 | .sh × 1, .py × 1, .h × 1 |
 | [v187-display-staging](sources/v187-display-staging/) | 7 | .py × 3, .inc × 2, .cpp × 2 |
@@ -135,10 +140,10 @@
 | [v188-candidate](sources/v188-candidate/) | 1 | .h × 1 |
 | [v189-cellular-admission-staging](sources/v189-cellular-admission-staging/) | 8 | .md × 3, .py × 2, .patch × 1, .cpp × 1 |
 | [v189-cellular-candidate](sources/v189-cellular-candidate/) | 1 | .h × 1 |
-| [v190-metal-cache-staging](sources/v190-metal-cache-staging/) | 2 | .md × 1, .py × 1 |
+| [v190-metal-cache-staging](sources/v190-metal-cache-staging/) | 3 | .patch × 1, .md × 1, .py × 1 |
 | [v190-scanout-retry-staging](sources/v190-scanout-retry-staging/) | 3 | .patch × 1, .md × 1, .py × 1 |
 | [v191-metal-build-20261119b](sources/v191-metal-build-20261119b/) | 1 | .h × 1 |
-| [v191-metal-cache-staging](sources/v191-metal-cache-staging/) | 1 | .h × 1 |
+| [v191-metal-cache-staging](sources/v191-metal-cache-staging/) | 2 | .patch × 1, .h × 1 |
 | [v191-ttl-retry-candidate](sources/v191-ttl-retry-candidate/) | 1 | .h × 1 |
 | [v192-gpu-ttl-candidate](sources/v192-gpu-ttl-candidate/) | 2 | .py × 2 |
 | [v194-gpu-cellular-candidate](sources/v194-gpu-cellular-candidate/) | 119 | .py × 58, .patch × 48, .sh × 7, .cpp × 2 |
@@ -157,6 +162,7 @@
 | [v201-capture-diagnostics](sources/v201-capture-diagnostics/) | 12 | .py × 4, .h × 4, .sh × 2, .c × 2 |
 | [v201-desktop-freeze](sources/v201-desktop-freeze/) | 9 | .patch × 3, .py × 2, .sh × 1, .inc × 1 |
 | [v201-metal-resource-wait](sources/v201-metal-resource-wait/) | 6 | .py × 3, .mm × 3 |
+| [v201-stack-followup](sources/v201-stack-followup/) | 1 | .patch × 1 |
 | [v202-capture-diagnostics](sources/v202-capture-diagnostics/) | 8 | .h × 4, .sh × 2, .py × 2 |
 | [v202-image-identity](sources/v202-image-identity/) | 4 | .c × 3, .py × 1 |
 | [v202-present-observer](sources/v202-present-observer/) | 7 | .py × 4, .cpp × 2, .patch × 1 |
@@ -175,7 +181,7 @@
 | [v205-software-display](sources/v205-software-display/) | 12 | .py × 7, .patch × 2, .sh × 1, .h × 1 |
 | [v205-ufs-poll](sources/v205-ufs-poll/) | 6 | .inc × 2, .sh × 2, .patch × 1, .cc × 1 |
 | [v206-cadence](sources/v206-cadence/) | 4 | .py × 4 |
-| [v206-cellular](sources/v206-cellular/) | 12 | .py × 4, .patch × 2, .inc × 2, .cpp × 2 |
+| [v206-cellular](sources/v206-cellular/) | 13 | .py × 4, .patch × 3, .inc × 2, .cpp × 2 |
 | [v206-metal-analysis](sources/v206-metal-analysis/) | 10 | .py × 4, .sh × 3, .mm × 2, .h × 1 |
 | [v206-modem-trial-build](sources/v206-modem-trial-build/) | 4 | .sh × 2, .py × 1, .h × 1 |
 | [v206-optimized](sources/v206-optimized/) | 7 | .py × 3, .sh × 2, .patch × 1, .h × 1 |
@@ -275,7 +281,7 @@
 | [v221-pack-work](sources/v221-pack-work/) | 6 | .py × 5, .sh × 1 |
 | [v221-unified](sources/v221-unified/) | 20 | .py × 12, .patch × 3, .sh × 3, .inc × 1 |
 | [v221-wifi-work](sources/v221-wifi-work/) | 10 | .py × 6, .patch × 3, .cpp × 1 |
-| [v222-board-work](sources/v222-board-work/) | 7 | .py × 4, .patch × 1, .sh × 1, .c × 1 |
+| [v222-board-work](sources/v222-board-work/) | 8 | .py × 4, .patch × 2, .sh × 1, .c × 1 |
 | [v222-cadence-work](sources/v222-cadence-work/) | 6 | .py × 3, .patch × 1, .cpp × 1, .inc × 1 |
 | [v222-channel-work](sources/v222-channel-work/) | 3 | .py × 3 |
 | [v222-graphics-work](sources/v222-graphics-work/) | 7 | .py × 4, .cpp × 2, .patch × 1 |
@@ -320,7 +326,7 @@
 | [v225-settings-sampler](sources/v225-settings-sampler/) | 9 | .py × 4, .sh × 2, .patch × 1, .c × 1 |
 | [v225-unified](sources/v225-unified/) | 14 | .py × 9, .sh × 3, .patch × 1, .h × 1 |
 | [v225-wifi-work](sources/v225-wifi-work/) | 6 | .py × 3, .cpp × 2, .patch × 1 |
-| [v226-adsp-work](sources/v226-adsp-work/) | 5 | .py × 4, .cpp × 1 |
+| [v226-adsp-work](sources/v226-adsp-work/) | 6 | .py × 4, .patch × 1, .cpp × 1 |
 | [v226-battery-work](sources/v226-battery-work/) | 9 | .patch × 4, .cpp × 4, .h × 1 |
 | [v226-display-work](sources/v226-display-work/) | 8 | .cpp × 4, .py × 3, .patch × 1 |
 | [v226-fence-work](sources/v226-fence-work/) | 4 | .py × 3, .patch × 1 |
@@ -381,7 +387,7 @@
 | [v245-unified](sources/v245-unified/) | 2 | .sh × 1, .h × 1 |
 | [v246-intake](sources/v246-intake/) | 2 | .sh × 2 |
 | [v246-unified](sources/v246-unified/) | 2 | .sh × 1, .h × 1 |
-| [v247-intake](sources/v247-intake/) | 3 | .sh × 2, .py × 1 |
+| [v247-intake](sources/v247-intake/) | 8 | .sh × 7, .py × 1 |
 | [v247-unified](sources/v247-unified/) | 2 | .sh × 1, .h × 1 |
-| [v248-intake](sources/v248-intake/) | 1 | .sh × 1 |
-| [v249-intake](sources/v249-intake/) | 1 | .sh × 1 |
+| [v248-intake](sources/v248-intake/) | 4 | .sh × 4 |
+| [v249-intake](sources/v249-intake/) | 4 | .sh × 4 |

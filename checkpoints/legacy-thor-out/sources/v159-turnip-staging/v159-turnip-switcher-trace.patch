@@ -1,0 +1,104 @@
+--- a/src/freedreno/vulkan/tu_frame_diagnostic.h
++++ b/src/freedreno/vulkan/tu_frame_diagnostic.h
+@@ -10,6 +10,41 @@
+    struct {uint64_t seq,us;uint32_t event,pid;uint64_t v[12];} rec={0,0,event,0,{a,b,c,d,e,f,g,h,i,j,k,l}};
+    (void)tu_darwin_frame_diagnostic(0x7102,&rec,sizeof(rec));
+ }
++/* Scoped receipts carry only actual command-buffer and fence identities, and
++ * query the kernel once for each same-thread Vulkan submission. Keep the
++ * previous scope for a reentrant submit and unrelated generic diagnostics. */
++extern "C" bool tu_darwin_switcher_trace_armed(void);
++class tu_switcher_submit_trace {
++   static inline thread_local const void *current = nullptr;
++   const void *previous = current;
++public:
++   tu_switcher_submit_trace() { current = nullptr; }
++   void begin(const void *submit) {
++      current = tu_darwin_switcher_trace_armed() ? submit : nullptr;
++   }
++   ~tu_switcher_submit_trace() { current = previous; }
++   tu_switcher_submit_trace(const tu_switcher_submit_trace &) = delete;
++   tu_switcher_submit_trace &operator=(const tu_switcher_submit_trace &) = delete;
++
++   static void event(uint32_t tag,const void *submit,uint64_t b,uint64_t c,
++                     uint64_t d,uint64_t total=0,uint64_t waits=0,uint64_t signals=0) {
++      const uint64_t id = reinterpret_cast<uintptr_t>(submit);
++      if (submit && submit == current) {
++         struct {uint64_t seq,us;uint32_t event,pid;uint64_t v[12];} rec={
++            0,0,tag,0,{id,b,c,d,total,0,waits,signals}};
++         static_assert(sizeof(rec)==120);
++         (void)tu_darwin_frame_diagnostic(0x7102,&rec,sizeof(rec));
++      } else {
++         tu_frame_event(tag,id,b,c,d,0,0,waits,signals);
++      }
++   }
++};
+ #else
++class tu_switcher_submit_trace {
++public:
++   void begin(const void *) {}
++   static void event(uint32_t,const void *,uint64_t,uint64_t,uint64_t,
++                     uint64_t=0,uint64_t=0,uint64_t=0) {}
++};
+ static inline void tu_frame_event(uint32_t,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0) {}
+ #endif
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -163,6 +163,26 @@
+  if(!dw.open || !data || (method!=0x7102 && method!=0x7103) ||
+    (method==0x7102 && bytes!=120) || (method==0x7103 && bytes!=1144))return false;
+  return dw_call(method,data,bytes,NULL,0)==KERN_SUCCESS;
++}
++
++/* A single cached query per ~4.2 ms is enough for switcher tracing. The
++ * kernel still authoritatively admits every record. Other clients and older
++ * kernels continue normal submits even when this diagnostic is unavailable. */
++extern "C" __attribute__((visibility("default")))
++bool tu_darwin_switcher_trace_armed(void)
++{
++   static const bool is_compositor = getprogname() && !strcmp(getprogname(),"backboardd");
++   if (!is_compositor || !dw.open)
++      return false;
++   static uint64_t cache;
++   const uint64_t epoch = (os_time_get_nano() >> 22) + 1;
++   const uint64_t sampled = __atomic_load_n(&cache,__ATOMIC_RELAXED);
++   if ((sampled >> 1) == epoch)
++      return (sampled & 1) != 0;
++   uint64_t armed = 0;
++   const bool active = dw_call(0x7104,nullptr,0,&armed,sizeof(armed)) == KERN_SUCCESS && armed == 1;
++   __atomic_store_n(&cache,(epoch << 1) | active,__ATOMIC_RELAXED);
++   return active;
+ }
+ 
+ /* Finds an admitted selector: the driver answers a tunnel probe (method 0xffffffff) with success for every selector the sandbox lets through. */
+@@ -1467,7 +1487,7 @@
+          if (result != VK_SUCCESS)
+             return result;
+          fence = chunk_fence; // published atomically with the accepted chunk
+-         tu_frame_event(38,(uintptr_t)submit,chunk_fence,at,count,0,0,wait_count,signal_count);
++         tu_switcher_submit_trace::event(38,submit,chunk_fence,at,count,total,wait_count,signal_count);
+       }
+       p_atomic_set(&queue->fence, fence);
+    } else {
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -414,6 +414,7 @@
+ static VkResult
+ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+ {
++   tu_switcher_submit_trace switcher_trace;
+    MESA_TRACE_FUNC();
+    struct tu_queue *queue = list_entry(_queue, struct tu_queue, vk);
+    struct tu_device *device = queue->device;
+@@ -475,9 +476,10 @@
+          device, cmd_buffers, cmdbuf_count, &u_trace_submission_data);
+    }
+ 
++   switcher_trace.begin(submit);
+    for (uint32_t i = 0; i < cmdbuf_count; i++) {
+       struct tu_cmd_buffer *cmd_buffer = cmd_buffers[i];
+-      tu_frame_event(42,(uintptr_t)submit,(uintptr_t)cmd_buffer,i,cmdbuf_count);
++      tu_switcher_submit_trace::event(42,submit,(uintptr_t)cmd_buffer,i,cmdbuf_count);
+       struct tu_cs *cs = &cmd_buffer->cs;
+ 
+       if (perf_pass_index != ~0) {

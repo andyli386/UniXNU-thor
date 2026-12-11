@@ -1,4 +1,7 @@
 #!/bin/bash
+# Inactive historical transcript. It assumes a legacy partition layout.
+echo "Archived device script, not an installation entry point" >&2
+exit 64
 # Capture only.  Waits (48 h) for Thor to appear in FASTBOOT, then runs collect-full.sh (tag v249): RAM-boots TWRP (nothing is flashed), dumps the log
 # directories raw and read-only, returns the phone to fastboot and stops.  It only lives while the Claude Code session is open.
 set -uo pipefail

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Inactive historical transcript. It assumes a legacy partition layout.
+echo "Archived device script, not an installation entry point" >&2
+exit 64
 # Keep the fastboot session busy with a read-only query every 15 s while a build is prepared:
 # on 2026-11-26 the phone left an idle fastboot by itself after 13-25 minutes.  Stops when the phone
 # has not answered for 3 minutes or after 150 minutes (v243 copy).
